@@ -1,0 +1,7 @@
+/target/
+*.profraw
+*.profdata
+perf.data
+perf.data.old
+*.qbin
+*.tmp

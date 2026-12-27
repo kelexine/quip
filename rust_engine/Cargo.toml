@@ -1,0 +1,28 @@
+[package]
+name = "quip-engine"
+version = "0.3.0"
+edition = "2024"
+authors = ["kelexine <https://github.com/kelexine>"]
+license = "MIT"
+description = "Native Rust MXFP4 W4A8 inference engine for Quip-1M / CalcSeek-K3 models"
+
+[lib]
+name = "quip_engine"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "quip"
+path = "src/bin/quip.rs"
+
+[dependencies]
+libc = "0.2"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# Keep unwind so catch_unwind guards every extern "C" FFI boundary safely.
+panic = "unwind"
+strip = "symbols"

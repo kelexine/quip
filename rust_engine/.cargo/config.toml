@@ -1,0 +1,6 @@
+# Author: kelexine <https://github.com/kelexine>
+# Purpose: Enable native CPU codegen (AVX2/FMA on x86_64, NEON on aarch64) for local builds
+#          without breaking Android cross-compilation via `cargo ndk`.
+
+[target.'cfg(not(target_os = "android"))']
+rustflags = ["-C", "target-cpu=native"]
