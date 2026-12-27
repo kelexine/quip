@@ -277,9 +277,8 @@ pub(super) fn mxfp4_matvec_fused(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        let x_scale = super::math::quantize_act_i8(&x[..cols], xq);
         // SAFETY: compile-time target feature guarantees NEON and all slices are bounds-checked above.
-        unsafe { neon::mxfp4_matvec_neon(nib, exp, xq, y, rows, blks_per_row, x_scale) }
+        unsafe { neon::mxfp4_matvec_neon(nib, exp, x, xq, y, rows, blks_per_row) }
     }
     #[cfg(not(any(
         all(

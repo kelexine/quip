@@ -29,10 +29,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-unknown-linux-gnu
 
-      - name: Run Rust clippy
+      - name: Run Rust clippy (host x86_64 & cross aarch64 NEON)
         working-directory: rust_engine
-        run: cargo clippy --release --all-targets -- -D warnings
+        run: |
+          cargo clippy --release --all-targets -- -D warnings
+          RUSTFLAGS="" cargo clippy --release --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
 
       - name: Run Rust unit, FFI, fuzz & C-parity tests
         working-directory: rust_engine
