@@ -1,0 +1,105 @@
+/* Author: kelexine <https://github.com/kelexine> */
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "quip_chat.h"
+
+static void test_calc(void) {
+    int64_t v = 0;
+    assert(quip_calc("47*83", &v) && v == 3901);
+    assert(quip_calc("-7/2", &v) && v == -3);
+    assert(quip_calc("-12+30", &v) && v == 18);
+    assert(quip_calc("9*1234", &v) && v == 11106);
+    assert(quip_calc("2+2*3", &v) && v == 8);
+    assert(quip_calc("(2+2)*3", &v) && v == 12);
+    assert(quip_calc("100-5*12+4", &v) && v == 44);
+    assert(quip_calc("-12+30/5", &v) && v == -6);
+    assert(quip_calc("-(2+3)*4", &v) && v == -20);
+    assert(quip_calc("0*-999999999999999999", &v) && v == 0);
+    assert(quip_calc("-999999999999999999*1", &v) && v == -999999999999999999LL);
+    assert(!quip_calc("1/0", &v));
+    assert(!quip_calc("42", &v));
+    assert(!quip_calc("(1+2", &v));
+    assert(!quip_calc("()", &v));
+    assert(!quip_calc("2**8", &v));
+    assert(!quip_calc("100000000000000000*100000000000000000", &v));
+    assert(!quip_calc("-100000000000000000*100000000000000000", &v));
+    assert(!quip_calc("1+2;rm", &v));
+}
+
+static int mock_timer_ok(int64_t secs, void *user) {
+    *(int64_t *)user = secs;
+    return 0;
+}
+
+static int mock_timer_fail(int64_t secs, void *user) {
+    (void)secs;
+    (void)user;
+    return -1;
+}
+
+static void test_protocol_and_exec(void) {
+    QuipCall c;
+    char out[64];
+    assert(quip_parse_call("<|t|>calc 47*83", &c) && c.kind == QUIP_TOOL_CALC);
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "3901") == 0);
+
+    assert(quip_parse_call("<|t|>calc 10/0", &c));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "error") == 0);
+
+    struct tm fixed = {0};
+    fixed.tm_hour = 9;
+    fixed.tm_min = 5;
+    QuipToolHooks time_hooks = {.fixed_now = &fixed};
+    assert(quip_parse_call("<|t|>time", &c) && c.kind == QUIP_TOOL_TIME);
+    quip_exec_call(&c, out, sizeof(out), &time_hooks);
+    assert(strcmp(out, "09:05") == 0);
+
+    int64_t scheduled = 0;
+    QuipToolHooks timer_hooks = {.on_timer = mock_timer_ok, .user = &scheduled};
+    assert(quip_parse_call("<|t|>timer 5m", &c) && c.kind == QUIP_TOOL_TIMER);
+    quip_exec_call(&c, out, sizeof(out), &timer_hooks);
+    assert(strcmp(out, "300") == 0 && scheduled == 300);
+
+    assert(quip_parse_call("<|t|>timer 2h", &c) && c.kind == QUIP_TOOL_TIMER);
+    quip_exec_call(&c, out, sizeof(out), &timer_hooks);
+    assert(strcmp(out, "7200") == 0 && scheduled == 7200);
+
+    QuipToolHooks fail_hooks = {.on_timer = mock_timer_fail};
+    quip_exec_call(&c, out, sizeof(out), &fail_hooks);
+    assert(strcmp(out, "error") == 0);
+
+    assert(!quip_parse_call("<|t|>shell ls", &c));
+    assert(!quip_parse_call("<|t|>calc 1+1<|r|>9", &c));
+}
+
+static void test_metrics(void) {
+    assert(quip_rate(0, 100) == 0.0);
+    assert(quip_rate(5, 0) == 0.0);
+    assert(fabs(quip_rate(4, 2000000000ull) - 2.0) < 1e-9);
+
+    double xs[5] = {50.0, 10.0, 40.0, 20.0, 30.0};
+    assert(fabs(quip_percentile(xs, 5, 0.0) - 10.0) < 1e-9);
+    assert(fabs(quip_percentile(xs, 5, 50.0) - 30.0) < 1e-9);
+    assert(fabs(quip_percentile(xs, 5, 100.0) - 50.0) < 1e-9);
+
+    QuipSessionStats s = {0};
+    QuipTurnStats t1 = {.prompt_tokens = 4, .reply_tokens = 2, .decode_steps = 2, .ttft_ns = 1000000};
+    QuipTurnStats t2 = {.prompt_tokens = 4, .reply_tokens = 0, .decode_steps = 0, .ttft_ns = 0};
+    quip_metrics_add(&s, &t1);
+    quip_metrics_add(&s, &t2);
+    assert(s.turns == 2 && s.ttft_turns == 1 && s.sum.ttft_ns == 1000000);
+}
+
+int main(void) {
+    test_calc();
+    test_protocol_and_exec();
+    test_metrics();
+    printf("c unit tests passed [SIMD=%s]\n", quip_simd_name());
+    return 0;
+}
