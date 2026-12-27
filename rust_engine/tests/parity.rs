@@ -3,18 +3,18 @@
 // Purpose: Integration tests verifying C11 parity, malformed .qbin rejection, and C-ABI FFI safety.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quip_engine::chat::{QuipChat, QuipChatConfig, QuipChatStatus};
 use quip_engine::engine::{bpe_encode, sample, step};
 use quip_engine::ffi::{
-    QuipFfiCallbacks, quip_ffi_calc, quip_ffi_chat_close, quip_ffi_chat_default_config,
-    quip_ffi_chat_open, quip_ffi_chat_reset, quip_ffi_chat_turn, quip_ffi_session_stats,
-    quip_ffi_simd_name, quip_ffi_state_bytes,
+    QuipFfiCallbacks, quip_ffi_calc, quip_ffi_chat_cancel, quip_ffi_chat_close,
+    quip_ffi_chat_default_config, quip_ffi_chat_open, quip_ffi_chat_reset, quip_ffi_chat_turn,
+    quip_ffi_session_stats, quip_ffi_simd_name, quip_ffi_state_bytes,
 };
 use quip_engine::metrics::{QuipSessionStats, QuipTurnStats};
-use quip_engine::model::{QUIP_TOK_END, QuipModel, load_from_bytes};
+use quip_engine::model::{QUIP_MAGIC, QUIP_TOK_END, QUIP_VERSION, QuipModel, load_from_bytes};
 use quip_engine::tools::QuipToolKind;
 
 fn repo_root() -> PathBuf {
@@ -25,6 +25,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn real_qbin_path() -> PathBuf {
+    if let Ok(p) = std::env::var("QUIP_TEST_QBIN") {
+        return PathBuf::from(p);
+    }
     repo_root().join("artifacts/v0.2.0/quip-1m.qbin")
 }
 
@@ -32,24 +35,143 @@ fn c_binary_path() -> PathBuf {
     repo_root().join("c_engine/quip")
 }
 
-#[test]
-fn c_engine_exact_parity_on_real_qbin() {
-    let qbin = real_qbin_path();
-    let c_bin = c_binary_path();
-    if !qbin.exists() || !c_bin.exists() {
-        return;
+/// Build a tiny, valid self-contained `.qbin` (2 unique layers: 1 KDA + 1 GQA, 2 loops = 4 passes)
+/// so malformed-file fuzz tests, FFI tests, and C-vs-Rust parity always execute in CI.
+fn build_synthetic_qbin() -> Vec<u8> {
+    let vocab_size: u32 = 128;
+    let d_emb: u32 = 32;
+    let d_model: u32 = 32;
+    let d_ff: u32 = 32;
+    let n_unique_layers: u32 = 2;
+    let n_loops: u32 = 2;
+    let n_q_heads: u32 = 2;
+    let n_kv_heads: u32 = 2;
+    let max_seq_len: u32 = 64;
+    let n_specials: u32 = 7;
+    let kda_mask: u32 = 0b01; // layer 0 = KDA, layer 1 = GQA
+
+    let d_head = d_model / n_q_heads;
+    let d_kv = n_kv_heads * d_head;
+    let n_eff_layers = n_unique_layers * n_loops;
+
+    // Exact block count matching loader::compute_layout
+    let mut n_blks: u32 = (vocab_size * d_emb) / 32 + (d_model * d_emb) / 32;
+    let mut n_fp16: u32 = 0;
+    for i in 0..n_unique_layers {
+        n_blks += (d_model * d_model) / 32
+            + (d_kv * d_model) / 32
+            + (d_kv * d_model) / 32
+            + (d_model * d_model) / 32
+            + (d_ff * d_model) / 32
+            + (d_ff * d_model) / 32
+            + (d_model * d_ff) / 32;
+        if ((kda_mask >> i) & 1) != 0 {
+            n_fp16 += 4 * d_model + d_model + 3 * n_q_heads * (d_model + 1);
+        } else {
+            n_fp16 += n_q_heads * (d_model + 1);
+        }
     }
+    for _ in 0..n_eff_layers {
+        n_fp16 += d_model + d_model + d_head + d_head + d_model + d_model + 1 + 2 + 2;
+    }
+    n_fp16 += d_model; // final_norm
 
-    let mut chat = QuipChat::open(&qbin, QuipChatConfig::with_seed(1)).expect("load real qbin");
-    let prompts = [
-        "<|u|>what is 47 times 83?<|a|>",
-        "<|u|>what is -12 + 30?<|a|><|t|>calc -12+30<|r|>18<|a|>",
-        "<|u|>Hello! How's it going?<|a|>",
-        "<|u|>set a timer for 5 minutes<|a|>",
+    // Vocab: 7 specials + printable ASCII + padding tokens
+    let specials = [
+        "<|pad|>", "<|bos|>", "<|e|>", "<|u|>", "<|a|>", "<|t|>", "<|r|>",
     ];
+    let mut vocab_blob = Vec::<u8>::new();
+    let mut vocab_off = Vec::<u32>::with_capacity(vocab_size as usize);
+    let mut vocab_len = Vec::<u16>::with_capacity(vocab_size as usize);
+    let mut byte_to_tok = [-1i16; 128];
 
+    for sp in specials {
+        vocab_off.push(vocab_blob.len() as u32);
+        vocab_len.push(sp.len() as u16);
+        vocab_blob.extend_from_slice(sp.as_bytes());
+    }
+    for b in 32u8..127u8 {
+        let tid = vocab_off.len() as i16;
+        byte_to_tok[b as usize] = tid;
+        vocab_off.push(vocab_blob.len() as u32);
+        vocab_len.push(1);
+        vocab_blob.push(b);
+    }
+    // Add one multi-char merged token ("hi") for BPE merge testing
+    let hi_tid = vocab_off.len() as u16;
+    vocab_off.push(vocab_blob.len() as u32);
+    vocab_len.push(2);
+    vocab_blob.extend_from_slice(b"hi");
+    while vocab_off.len() < vocab_size as usize {
+        vocab_off.push(vocab_blob.len() as u32);
+        vocab_len.push(1);
+        vocab_blob.push(b'?');
+    }
+    let merges: [[u16; 3]; 1] = [[
+        byte_to_tok[b'h' as usize] as u16,
+        byte_to_tok[b'i' as usize] as u16,
+        hi_tid,
+    ]];
+
+    let mut buf = Vec::new();
+    let hdr = [
+        QUIP_MAGIC,
+        QUIP_VERSION,
+        vocab_size,
+        d_emb,
+        d_model,
+        d_ff,
+        n_unique_layers,
+        n_loops,
+        n_q_heads,
+        n_kv_heads,
+        max_seq_len,
+        n_specials,
+        n_blks,
+        n_fp16,
+        vocab_blob.len() as u32,
+        merges.len() as u32,
+        kda_mask,
+    ];
+    for w in hdr {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    // Deterministic non-zero MXFP4 nibbles & exponents
+    let mut rng = 0x9E37_79B9u32;
+    for _ in 0..(n_blks as usize * 16) {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        buf.push((rng >> 24) as u8);
+    }
+    for i in 0..(n_blks as usize) {
+        buf.push((-3i8 + (i % 3) as i8) as u8);
+    }
+    // FP16 params: 0x3C00 = 1.0f16 (safe for norms/gates)
+    for i in 0..(n_fp16 as usize) {
+        let h: u16 = if i % 5 == 0 { 0x3800 } else { 0x3C00 };
+        buf.extend_from_slice(&h.to_le_bytes());
+    }
+    buf.extend_from_slice(&vocab_blob);
+    for off in vocab_off {
+        buf.extend_from_slice(&off.to_le_bytes());
+    }
+    for len in vocab_len {
+        buf.extend_from_slice(&len.to_le_bytes());
+    }
+    for b2t in byte_to_tok {
+        buf.extend_from_slice(&b2t.to_le_bytes());
+    }
+    for m in merges {
+        for x in m {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn check_c_parity_on_qbin(qbin: &Path, c_bin: &Path, prompts: &[&str]) {
+    let mut chat = QuipChat::open(qbin, QuipChatConfig::with_seed(1)).expect("load qbin");
     for prompt in prompts {
-        let out = Command::new(&c_bin)
+        let out = Command::new(c_bin)
             .args(["-m", qbin.to_str().unwrap(), "-P", prompt, "-n", "12"])
             .output()
             .expect("run c_engine parity");
@@ -110,13 +232,38 @@ fn c_engine_exact_parity_on_real_qbin() {
 }
 
 #[test]
-fn malformed_qbin_rejected_safely() {
-    let qbin = real_qbin_path();
-    if !qbin.exists() {
-        return;
+fn c_engine_exact_parity_on_synthetic_and_real_qbin() {
+    let c_bin = c_binary_path();
+    let synth_path = std::env::temp_dir().join(format!("quip_synth_parity_{}.qbin", std::process::id()));
+    std::fs::write(&synth_path, build_synthetic_qbin()).expect("write synthetic qbin");
+    if c_bin.exists() {
+        check_c_parity_on_qbin(
+            &synth_path,
+            &c_bin,
+            &["<|u|>hi there<|a|>", "<|u|>what is 47*83?<|a|>"],
+        );
     }
-    let good = std::fs::read(&qbin).expect("read good qbin");
-    let model = load_from_bytes(&good).expect("good qbin loads");
+    let _ = std::fs::remove_file(&synth_path);
+
+    let qbin = real_qbin_path();
+    if qbin.exists() && c_bin.exists() {
+        check_c_parity_on_qbin(
+            &qbin,
+            &c_bin,
+            &[
+                "<|u|>what is 47 times 83?<|a|>",
+                "<|u|>what is -12 + 30?<|a|><|t|>calc -12+30<|r|>18<|a|>",
+                "<|u|>Hello! How's it going?<|a|>",
+                "<|u|>set a timer for 5 minutes<|a|>",
+            ],
+        );
+    }
+}
+
+#[test]
+fn malformed_qbin_rejected_safely() {
+    let good = build_synthetic_qbin();
+    let model = load_from_bytes(&good).expect("synthetic qbin loads");
     let h = model.header;
 
     let patch_u32 = |buf: &mut [u8], idx: usize, val: u32| {
@@ -128,7 +275,7 @@ fn malformed_qbin_rejected_safely() {
     patch_u32(&mut b, 0, 0xDEAD_BEEF);
     assert!(load_from_bytes(&b).is_err());
 
-    // 2. n_loops = 20 (> 128 effective layers with 6 unique layers -> wait: 6*20=120, mismatch layout!)
+    // 2. n_loops = 20 (layout mismatch / loop bound)
     let mut b = good.clone();
     patch_u32(&mut b, 7, 20);
     assert!(load_from_bytes(&b).is_err());
@@ -164,16 +311,18 @@ fn malformed_qbin_rejected_safely() {
     assert!(load_from_bytes(&b).is_err());
 
     // 8. Out-of-bounds BPE merge id
-    if h.n_merges > 0 {
-        let merges_pos = b2t_pos + 128 * 2;
-        let mut b = good.clone();
-        b[merges_pos..merges_pos + 2].copy_from_slice(&((h.vocab_size + 1) as u16).to_le_bytes());
-        assert!(load_from_bytes(&b).is_err());
-    }
+    assert!(h.n_merges > 0);
+    let merges_pos = b2t_pos + 128 * 2;
+    let mut b = good.clone();
+    b[merges_pos..merges_pos + 2].copy_from_slice(&((h.vocab_size + 1) as u16).to_le_bytes());
+    assert!(load_from_bytes(&b).is_err());
 }
 
 #[test]
-fn ffi_round_trip_and_null_safety() {
+fn ffi_round_trip_cancel_and_null_safety() {
+    let synth_path = std::env::temp_dir().join(format!("quip_synth_ffi_{}.qbin", std::process::id()));
+    std::fs::write(&synth_path, build_synthetic_qbin()).expect("write synthetic qbin");
+
     // SAFETY: exercising C-ABI with valid pointers and intentional null probes.
     unsafe {
         let simd = CStr::from_ptr(quip_ffi_simd_name()).to_str().unwrap();
@@ -184,15 +333,13 @@ fn ffi_round_trip_and_null_safety() {
         assert_eq!(val, 60);
         assert_eq!(quip_ffi_calc(std::ptr::null(), &mut val), 0);
         assert_eq!(quip_ffi_state_bytes(std::ptr::null()), 0);
+        quip_ffi_chat_cancel(std::ptr::null());
         quip_ffi_chat_close(std::ptr::null_mut());
 
-        let qbin = real_qbin_path();
-        if !qbin.exists() {
-            return;
-        }
-        let path_c = CString::new(qbin.to_str().unwrap()).unwrap();
+        let path_c = CString::new(synth_path.to_str().unwrap()).unwrap();
         let mut cfg = quip_ffi_chat_default_config(42);
         cfg.temperature = 0.0;
+        cfg.max_new = 8;
         let handle = quip_ffi_chat_open(path_c.as_ptr(), &cfg);
         assert!(!handle.is_null());
         assert!(quip_ffi_state_bytes(handle) > 0);
@@ -200,11 +347,15 @@ fn ffi_round_trip_and_null_safety() {
         struct Collector {
             text: String,
             tools: usize,
+            cancel_handle: *const quip_engine::ffi::QuipFfiHandle,
         }
         unsafe extern "C" fn on_tok(piece: *const c_char, user: *mut c_void) {
             let col = unsafe { &mut *(user.cast::<Collector>()) };
             let s = unsafe { CStr::from_ptr(piece) }.to_str().unwrap_or("");
             col.text.push_str(s);
+            if !col.cancel_handle.is_null() {
+                unsafe { quip_ffi_chat_cancel(col.cancel_handle) };
+            }
         }
         unsafe extern "C" fn on_tool(
             _kind: QuipToolKind,
@@ -219,6 +370,7 @@ fn ffi_round_trip_and_null_safety() {
         let mut col = Collector {
             text: String::new(),
             tools: 0,
+            cancel_handle: std::ptr::null(),
         };
         let cb = QuipFfiCallbacks {
             on_token: Some(on_tok),
@@ -229,32 +381,35 @@ fn ffi_round_trip_and_null_safety() {
             user: (&raw mut col).cast::<c_void>(),
         };
         let mut turn_stats = QuipTurnStats::default();
-        let st = quip_ffi_chat_turn(
-            handle,
-            c"what is 47 times 83?".as_ptr(),
-            &cb,
-            &mut turn_stats,
-        );
+        let st = quip_ffi_chat_turn(handle, c"hi there".as_ptr(), &cb, &mut turn_stats);
         assert_eq!(st, QuipChatStatus::Ok);
         assert!(turn_stats.prompt_tokens > 0);
-        assert!(turn_stats.reply_tokens > 0);
-        assert!(!col.text.is_empty());
+
+        // Verify cooperative cancellation from inside a callback does not UB or run past max_new
+        col.cancel_handle = handle;
+        let mut cancel_stats = QuipTurnStats::default();
+        let st2 = quip_ffi_chat_turn(handle, c"hi again".as_ptr(), &cb, &mut cancel_stats);
+        assert!(matches!(st2, QuipChatStatus::Ok | QuipChatStatus::OkAfterReset));
+        assert!(cancel_stats.decode_steps <= 1);
 
         let mut sess = QuipSessionStats::default();
         assert_eq!(quip_ffi_session_stats(handle, &mut sess), 1);
-        assert_eq!(sess.turns, 1);
+        assert_eq!(sess.turns, 2);
 
         quip_ffi_chat_reset(handle);
         quip_ffi_chat_close(handle);
     }
+    let _ = std::fs::remove_file(&synth_path);
 }
 
 #[test]
 fn model_loads_with_expected_param_count() {
+    let synth = load_from_bytes(&build_synthetic_qbin()).expect("load synthetic model");
+    assert!(synth.header.total_params() > 0);
+
     let qbin = real_qbin_path();
-    if !qbin.exists() {
-        return;
+    if qbin.exists() {
+        let m = QuipModel::load(&qbin).expect("load real model");
+        assert_eq!(m.header.total_params(), 1_008_116);
     }
-    let m = QuipModel::load(&qbin).expect("load model");
-    assert_eq!(m.header.total_params(), 1_008_116);
 }

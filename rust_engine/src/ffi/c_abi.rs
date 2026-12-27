@@ -2,6 +2,7 @@
 // Date: 2026-12-27
 // Purpose: Panic-safe C-ABI facade matching c_engine/quip_chat.h for Android JNI / C callers.
 
+use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +13,12 @@ use crate::metrics::{QuipSessionStats, QuipTurnStats};
 use crate::tools::{QuipToolKind, calc};
 
 /// Opaque handle representing a heap-allocated `QuipChat` session across FFI.
+///
+/// `chat` is wrapped in `UnsafeCell` so `quip_ffi_chat_cancel` can legally touch `stop`
+/// concurrently from another thread while `quip_ffi_chat_turn` holds `&mut QuipChat`,
+/// without ever creating aliasing `&QuipFfiHandle` / `&mut QuipFfiHandle` references.
 pub struct QuipFfiHandle {
-    chat: QuipChat,
+    chat: UnsafeCell<QuipChat>,
     stop: AtomicBool,
 }
 
@@ -128,7 +133,7 @@ pub unsafe extern "C" fn quip_ffi_chat_open(
         };
         match QuipChat::open(path_str, rust_cfg) {
             Ok(chat) => Box::into_raw(Box::new(QuipFfiHandle {
-                chat,
+                chat: UnsafeCell::new(chat),
                 stop: AtomicBool::new(false),
             })),
             Err(_) => std::ptr::null_mut(),
@@ -140,6 +145,7 @@ pub unsafe extern "C" fn quip_ffi_chat_open(
 ///
 /// # Safety
 /// `handle` must be null or a pointer previously returned by `quip_ffi_chat_open` and not yet freed.
+/// No other thread may access `handle` concurrently (including `quip_ffi_chat_cancel`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quip_ffi_chat_close(handle: *mut QuipFfiHandle) {
     ffi_guard((), || {
@@ -153,13 +159,16 @@ pub unsafe extern "C" fn quip_ffi_chat_close(handle: *mut QuipFfiHandle) {
 /// Reset conversation context while preserving the RNG stream.
 ///
 /// # Safety
-/// `handle` must be a valid non-null pointer returned by `quip_ffi_chat_open`.
+/// `handle` must be a valid non-null pointer returned by `quip_ffi_chat_open`, with no concurrent turn.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quip_ffi_chat_reset(handle: *mut QuipFfiHandle) {
     ffi_guard((), || {
-        if let Some(h) = unsafe { handle.as_mut() } {
-            h.stop.store(false, Ordering::Relaxed);
-            h.chat.reset();
+        if !handle.is_null() {
+            // SAFETY: caller guarantees valid pointer and exclusive access to `chat`.
+            unsafe {
+                (*handle).stop.store(false, Ordering::Relaxed);
+                (*(*handle).chat.get()).reset();
+            }
         }
     });
 }
@@ -167,12 +176,16 @@ pub unsafe extern "C" fn quip_ffi_chat_reset(handle: *mut QuipFfiHandle) {
 /// Request cooperative cancellation of an in-flight `quip_ffi_chat_turn`.
 ///
 /// # Safety
-/// `handle` must be a valid pointer to a live `QuipFfiHandle`.
+/// `handle` must be a valid pointer to a live `QuipFfiHandle` (safe to call from another thread
+/// concurrently with `quip_ffi_chat_turn`, as long as `quip_ffi_chat_close` is not called yet).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quip_ffi_chat_cancel(handle: *const QuipFfiHandle) {
     ffi_guard((), || {
-        if let Some(h) = unsafe { handle.as_ref() } {
-            h.stop.store(true, Ordering::Relaxed);
+        if !handle.is_null() {
+            // SAFETY: only accesses the atomic `stop` field via raw projection, never aliasing `chat`.
+            unsafe {
+                (*std::ptr::addr_of!((*handle).stop)).store(true, Ordering::Relaxed);
+            }
         }
     });
 }
@@ -180,33 +193,33 @@ pub unsafe extern "C" fn quip_ffi_chat_cancel(handle: *const QuipFfiHandle) {
 /// Return persistent recurrent/KV state bytes for `handle`.
 ///
 /// # Safety
-/// `handle` must be null or a valid pointer to a live `QuipFfiHandle`.
+/// `handle` must be null or a valid pointer to a live `QuipFfiHandle` with no concurrent turn/reset.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quip_ffi_state_bytes(handle: *const QuipFfiHandle) -> usize {
     ffi_guard(0, || {
-        unsafe { handle.as_ref() }
-            .map(|h| h.chat.state.state_bytes())
-            .unwrap_or(0)
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY: caller guarantees valid pointer and no concurrent mutation of `chat`.
+        unsafe { (*(*handle).chat.get()).state.state_bytes() }
     })
 }
 
 /// Copy cumulative session statistics into `out`. Returns `1` on success, `0` on null pointers.
 ///
 /// # Safety
-/// `handle` and `out` must be valid pointers if non-null.
+/// `handle` and `out` must be valid pointers if non-null, with no concurrent turn/reset.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quip_ffi_session_stats(
     handle: *const QuipFfiHandle,
     out: *mut QuipSessionStats,
 ) -> c_int {
     ffi_guard(0, || {
-        let Some(h) = (unsafe { handle.as_ref() }) else {
-            return 0;
-        };
-        if out.is_null() {
+        if handle.is_null() || out.is_null() {
             return 0;
         }
-        unsafe { *out = h.chat.session };
+        // SAFETY: caller guarantees valid pointers and no concurrent mutation of `chat`.
+        unsafe { *out = (*(*handle).chat.get()).session };
         1
     })
 }
@@ -215,6 +228,7 @@ pub unsafe extern "C" fn quip_ffi_session_stats(
 ///
 /// # Safety
 /// `handle` and `msg` must be valid; `cb` and `out_stats` may be null.
+/// No concurrent call may mutate `chat` (`quip_ffi_chat_cancel` from another thread is safe).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn quip_ffi_chat_turn(
     handle: *mut QuipFfiHandle,
@@ -223,16 +237,21 @@ pub unsafe extern "C" fn quip_ffi_chat_turn(
     out_stats: *mut QuipTurnStats,
 ) -> QuipChatStatus {
     ffi_guard(QuipChatStatus::TooLong, || {
-        let Some(h) = (unsafe { handle.as_mut() }) else {
-            return QuipChatStatus::TooLong;
-        };
-        if msg.is_null() {
+        if handle.is_null() || msg.is_null() {
             return QuipChatStatus::TooLong;
         }
         let Ok(msg_str) = (unsafe { CStr::from_ptr(msg) }).to_str() else {
             return QuipChatStatus::TooLong;
         };
-        h.stop.store(false, Ordering::Relaxed);
+        // SAFETY: project disjoint fields via raw pointers so `stop` can be shared concurrently
+        // with `quip_ffi_chat_cancel` while `chat` is uniquely borrowed for this turn.
+        let (chat, stop) = unsafe {
+            (
+                &mut *(*handle).chat.get(),
+                &*std::ptr::addr_of!((*handle).stop),
+            )
+        };
+        stop.store(false, Ordering::Relaxed);
 
         let (status, stats) = if let Some(c_cb) = unsafe { cb.as_ref() } {
             let user = c_cb.user;
@@ -275,9 +294,9 @@ pub unsafe extern "C" fn quip_ffi_chat_turn(
                 on_timer: on_timer_fn.map(|_| &mut timer_closure as &mut dyn FnMut(i64) -> bool),
                 fixed_now,
             };
-            h.chat.turn(msg_str, Some(&mut rust_cb), Some(&h.stop))
+            chat.turn(msg_str, Some(&mut rust_cb), Some(stop))
         } else {
-            h.chat.turn(msg_str, None, Some(&h.stop))
+            chat.turn(msg_str, None, Some(stop))
         };
 
         if !out_stats.is_null() {

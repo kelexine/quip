@@ -54,12 +54,13 @@ Quip-1M is an edge-sized hybrid language model trained from scratch with native 
 | Field | Value |
 |---|---|
 | **Author** | Franklin Kelechi ([kelexine](https://github.com/kelexine)) |
+| **Source code & engines** | [github.com/kelexine/quip](https://github.com/kelexine/quip) |
 | **Architecture** | Hybrid looped transformer (`4 KDA + 2 GQA`, 2 loops = 12 effective layers) with AttnRes depth attention, mHC doubly-stochastic residual mixing, and tied factorized embeddings — scaled from [USTM-1](https://github.com/Mingaycat/USTM-1) (Apache-2.0) |
 | **Total parameters** | `1,008,116` |
 | **Precision / Quantization** | Native MXFP4 (`E2M1` + `E8M0` block-32) weights, INT8 per-token activations (W4A8 QAT), FP16 adapters/norms |
 | **Packed binary size** | `585,040 B` (`571.3 KiB`, `quip-1m.qbin` — weights + tokenizer) |
 | **Runtime KV + recurrent state** | `658.0 KiB` (at `max_seq_len = 256`) |
-| **Vocabulary** | `1,536` byte-level BPE tokens (`7` special protocol tokens: `<\|p\|>`, `<\|b\|>`, `<\|e\|>`, `<\|u\|>`, `<\|a\|>`, `<\|t\|>`, `<\|r\|>`) |
+| **Vocabulary** | `1,536` byte-level BPE tokens (`7` special protocol tokens: `<\|pad\|>`, `<\|bos\|>`, `<\|e\|>`, `<\|u\|>`, `<\|a\|>`, `<\|t\|>`, `<\|r\|>`) |
 | **Context length** | `256` tokens |
 | **Language** | English |
 | **License** | Dual: **MIT** for original code, engines, and weights (`LICENSE-MIT`); **Apache-2.0** for vendored USTM-1 architecture code (`LICENSE-APACHE`) |
@@ -151,9 +152,11 @@ Quip: I have one million parameters. Lower your hopes.
 
 ## Quickstart
 
-### Download weights
+### Clone the engines & download weights
 
 ```bash
+git clone https://github.com/kelexine/quip.git
+cd quip
 hf download kelexine/quip-1m quip-1m.qbin --local-dir .
 ```
 
