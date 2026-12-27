@@ -1,4 +1,4 @@
-# Vendored from Mingaycat/USTM-1 (Apache-2.0). Changed: quant import path & %3 GQA cadence.
+# Vendored from Mingaycat/USTM-1 (Apache-2.0). Changed: quant import path, %3 GQA cadence, fp32 mHC/residual stream.
 """
 CalcSeek-K3-150k: Modular 150k-parameter conversational LLM architecture
 combining DeepSeek-V4 & Kimi K3 innovations scaled for calculator deployment:
@@ -483,11 +483,14 @@ class CalcSeekModel(nn.Module):
         if e_early is not None and self.cfg.engram_inject == "input":
             x = self.engram.inject_early(x, e_early)
 
-        # mHC maintains 2 parallel residual streams (s0, s1) initialized from x
-        s0 = x
-        s1 = x
+        # mHC maintains 2 parallel residual streams (s0, s1) initialized from x.
+        # Keep residual streams and scalar mHC/AttnRes mixing in fp32 so fp16 autocast
+        # cannot overflow s0 + s1 or 0-D scalar mhc_p/mhc_out backward reductions.
+        x_f = x.float()
+        s0 = x_f
+        s1 = x_f
         # AttnRes stores a compact list of past depth checkpoints (initial + each layer output)
-        history = [x]
+        history = [x_f]
         inv_sqrt_d = 1.0 / math.sqrt(self.cfg.d_model)
         v_first = None
 
@@ -500,26 +503,26 @@ class CalcSeekModel(nn.Module):
 
                 if adp.use_mhc:
                     # Exact 2x2 doubly-stochastic mixing (Birkhoff manifold)
-                    p = torch.sigmoid(adp.mhc_p)
+                    p = torch.sigmoid(adp.mhc_p.float())
                     ns0 = p * s0 + (1.0 - p) * s1
                     ns1 = (1.0 - p) * s0 + p * s1
                     s0, s1 = ns0, ns1
-                    win = torch.softmax(adp.mhc_in, dim=0)
+                    win = torch.softmax(adp.mhc_in.float(), dim=0)
                     h_stream = win[0] * s0 + win[1] * s1
                 else:
                     h_stream = s0
 
                 if adp.use_attn_res:
                     # Kimi K3 AttnRes over depth history
-                    S = torch.stack(history, dim=0)  # (K, B, T, C)
-                    scores = (S.float() * adp.attn_res_q.float()).sum(dim=-1, keepdim=True) * inv_sqrt_d
-                    weights = torch.softmax(scores, dim=0).to(S.dtype)
+                    S = torch.stack(history, dim=0)  # (K, B, T, C) fp32
+                    scores = (S * adp.attn_res_q.float()).sum(dim=-1, keepdim=True) * inv_sqrt_d
+                    weights = torch.softmax(scores, dim=0)
                     h_in = 0.5 * h_stream + 0.5 * (weights * S).sum(dim=0)
                 else:
                     h_in = h_stream
 
                 if adp.loop_bias is not None:
-                    h_in = h_in + adp.loop_bias
+                    h_in = h_in + adp.loop_bias.float()
 
                 # DeepSeek-V4 Layer-1 context-gated Engram injection (right after Layer 0!)
                 if e_early is not None and cur_pass == 1 and self.cfg.engram_inject in ("layer1", "dual"):
@@ -533,13 +536,14 @@ class CalcSeekModel(nn.Module):
                 )
                 if cur_pass == 0 and self.cfg.use_v_res:
                     v_first = v_raw
-                h_mid = h_in + attn_out
+                attn_f = attn_out.float()
+                h_mid = h_in + attn_f
                 # Sub-block 2: FFN
                 ffn_out = body.ffn(adp.norm2(h_mid))
-                delta = attn_out + ffn_out
+                delta = attn_f + ffn_out.float()
 
                 if adp.use_mhc:
-                    wout = torch.sigmoid(adp.mhc_out) * 2.0  # centered around ~1.0
+                    wout = torch.sigmoid(adp.mhc_out.float()) * 2.0  # centered around ~1.0
                     s0 = s0 + wout[0] * delta
                     s1 = s1 + wout[1] * delta
                     layer_out = 0.5 * (s0 + s1)

@@ -87,3 +87,77 @@ def test_rejects_wrong_config_and_length(tmp_path):
         train(make_args(tmp_path, "a"), QuipConfig())
     with pytest.raises(ValueError, match="seq_len"):
         train(make_args(tmp_path, "c", seq_len=40), TINY)
+
+
+def test_compiled_fp16_kda_and_mhc_stay_finite():
+    """Regression: torch.compile + outer fp16 autocast silently downcast KDA backward bmm
+    to fp16 (driving GradScaler scale to 0.0), and fp16 mHC scalar mixing overflowed on
+    converged weights. _AmpModule + fp32 residual streams must keep scale=65536 and 0 skips."""
+    from quip.model import HybridMuonAdamW, set_qat_enabled
+    from quip.train.loop import _AmpModule
+
+    cfg = QuipConfig(vocab_size=64, d_emb=32, d_model=32, n_unique_layers=2, n_loops=2, d_ff=32)
+    torch.manual_seed(0)
+    raw = build_model(cfg)
+    with torch.no_grad():
+        # Stress mHC/residual dynamic range similar to bf16-pretrained checkpoints
+        for p in raw.passes:
+            p.mhc_p.fill_(6.0)
+            p.mhc_out.fill_(1.5)
+    set_qat_enabled(raw, True)
+    init_state = {k: v.clone() for k, v in raw.state_dict().items()}
+
+    model = torch.compile(_AmpModule(raw, "cpu", torch.float16), backend="aot_eager")
+    opt = HybridMuonAdamW(raw, adam_lr=1e-3, muon_lr=5e-3, weight_decay=0.01, use_muon=True)
+    scaler = torch.amp.GradScaler("cpu", enabled=True)
+    x = torch.randint(0, 64, (4, 32))
+    y = torch.randint(0, 64, (4, 32))
+
+    skipped = 0
+    for _ in range(6):
+        opt.zero_grad()
+        logits, _ = model(x)
+        loss = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), y.flatten())
+        scaler.scale(loss).backward()
+        for o in opt.optimizers:
+            scaler.unscale_(o)
+        total_norm = torch.nn.utils.clip_grad_norm_(raw.parameters(), 1.0)
+        if torch.isfinite(total_norm):
+            for o in opt.optimizers:
+                scaler.step(o)
+        else:
+            skipped += 1
+        scaler.update()
+
+    assert skipped == 0
+    assert scaler.get_scale() == 65536.0
+    assert all(torch.isfinite(p).all() for p in raw.parameters())
+    # Verify both AdamW and Muon parameter groups actually updated
+    adam_changed = any(
+        not torch.equal(raw.state_dict()[k], init_state[k])
+        for k, p in raw.named_parameters()
+        if p.ndim < 2 or "emb" in k or min(p.shape) < 16
+    )
+    muon_changed = any(
+        not torch.equal(raw.state_dict()[k], init_state[k])
+        for k, p in raw.named_parameters()
+        if p.ndim == 2 and "emb" not in k and min(p.shape) >= 16
+    )
+    assert adam_changed and muon_changed
+
+
+def test_train_fails_fast_on_persistent_nonfinite_grads(tmp_path, monkeypatch):
+    """If grads stay non-finite for 50 consecutive steps, train() must raise instead of
+    silently burning the entire step budget with zero weight updates."""
+    import quip.train.loop as loop
+
+    orig_clip = torch.nn.utils.clip_grad_norm_
+
+    def fake_nan_clip(params, max_norm):
+        orig_clip(params, max_norm)
+        return torch.tensor(float("nan"))
+
+    monkeypatch.setattr(loop.torch.nn.utils, "clip_grad_norm_", fake_nan_clip)
+    args = make_args(tmp_path, "nan_run", steps=60, eval_every=60, log_every=60)
+    with pytest.raises(RuntimeError, match="skipped 50 times in a row"):
+        train(args, TINY)
