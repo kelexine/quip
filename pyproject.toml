@@ -1,0 +1,32 @@
+# Author: kelexine <https://github.com/kelexine>
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quip-1m"
+version = "0.3.0"
+description = "A ~1M-parameter sarcastic tool-calling model: data, training, eval, and native Rust/C11 MXFP4 engines"
+readme = "README.md"
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+requires-python = ">=3.10"
+authors = [{ name = "kelexine" }]
+# torch is deliberately unpinned so Kaggle's GPU build is kept
+dependencies = ["torch", "numpy", "tokenizers>=0.20,<1", "datasets"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Author = "https://github.com/kelexine"
+
+[project.scripts]
+quip-data = "quip.data.build:main"
+quip-tokenizer = "quip.tokenizer:main"
+quip-train = "quip.train.__main__:main"
+quip-eval = "quip.eval:main"
+quip-export = "quip.export_c:main"
+
+[tool.setuptools.packages.find]
+include = ["quip*"]
