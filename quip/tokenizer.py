@@ -1,0 +1,79 @@
+# Author: kelexine <https://github.com/kelexine>
+"""ASCII byte-level BPE with fixed special ids and one token per digit.
+python -m quip.tokenizer --data data"""
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Iterable
+from pathlib import Path
+
+import numpy as np
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+
+from quip.config import QuipConfig
+from quip.tools import SPECIALS
+
+ALPHABET = ["\u0120" if i == 32 else chr(i) for i in range(32, 127)]
+
+
+def train(lines: Iterable[str], vocab_size: int) -> Tokenizer:
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(r"<\|[a-z]+\|>"), "isolated"),
+        pre_tokenizers.Digits(individual_digits=True),  # makes argument copying easier
+        pre_tokenizers.ByteLevel(add_prefix_space=False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    import re
+    _strip_specials = re.compile(r"<\|[a-z]+\|>")
+    clean_lines = (_strip_specials.sub(" ", line) for line in lines)
+    tok.train_from_iterator(clean_lines, trainers.BpeTrainer(
+        vocab_size=vocab_size, special_tokens=list(SPECIALS),
+        initial_alphabet=ALPHABET, show_progress=False))
+    for index, name in enumerate(SPECIALS):
+        if tok.token_to_id(name) != index:
+            raise RuntimeError(f"special token {name} is not id {index}")
+    if tok.get_vocab_size() > vocab_size:
+        raise RuntimeError("vocabulary exceeds model size")
+    return tok
+
+
+def read_docs(path: Path) -> Iterable[str]:
+    with path.open(encoding="ascii") as handle:
+        for line in handle:
+            yield line.rstrip("\n")
+
+
+def encode_file(tok: Tokenizer, src: Path, dst: Path) -> int:
+    """Flat little-endian uint16 stream for memory mapping during training."""
+    total = 0
+    tmp = dst.with_name(dst.name + ".tmp")
+    with tmp.open("wb") as out:
+        for doc in read_docs(src):
+            ids = np.asarray(tok.encode(doc).ids, dtype="<u2")
+            out.write(ids.tobytes())
+            total += len(ids)
+    tmp.replace(dst)
+    return total
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--data", type=Path, default=Path("data"))
+    ap.add_argument("--use", type=Path, help="encode with an existing tokenizer.json")
+    args = ap.parse_args()
+    if args.use:
+        tok = Tokenizer.from_file(str(args.use))
+    else:
+        tok = train(read_docs(args.data / "train.txt"), QuipConfig().vocab_size)
+    tok.save(str(args.data / "tokenizer.json"))
+    stats = {s: encode_file(tok, args.data / f"{s}.txt", args.data / f"{s}.bin")
+             for s in ("train", "val")}
+    stats["vocab"] = tok.get_vocab_size()
+    (args.data / "stats.json").write_text(json.dumps(stats))
+    print(stats)
+
+
+if __name__ == "__main__":
+    main()
