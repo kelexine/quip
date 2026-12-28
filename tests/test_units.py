@@ -49,3 +49,37 @@ def test_protocol_and_execute():
     assert execute_call(Call("timer", "2h")) == "7200"
     assert execute_call(Call("timer", "0s")) == "error"
     assert execute_call(Call("timer", "0h")) == "error"
+
+
+def test_eval_disables_rep_penalty_in_tool_mode():
+    torch = pytest.importorskip("torch")
+
+    from quip.eval import _TOOL, _generate_until
+
+    tok_zero, tok_alt = 10, 11
+
+    class _FixedLogitsModel(torch.nn.Module):
+        def __init__(self, first_tok: int) -> None:
+            super().__init__()
+            self.first_tok = first_tok
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            logits = torch.full((x.shape[0], x.shape[1], 16), -5.0)
+            # Step 0 emits first_tok; subsequent steps prefer tok_zero (1.05) over tok_alt (1.00).
+            logits[:, 0, self.first_tok] = 5.0
+            logits[:, 1:, tok_zero] = 1.05
+            logits[:, 1:, tok_alt] = 1.00
+            return logits, None
+
+    device = torch.device("cpu")
+    tool_out = _generate_until(
+        _FixedLogitsModel(_TOOL), [3], {2}, max_new=4, max_seq=32,
+        temp=0.0, top_p=1.0, rep_penalty=1.12, device=device,
+    )
+    assert tool_out == [_TOOL, tok_zero, tok_zero, tok_zero]
+
+    chat_out = _generate_until(
+        _FixedLogitsModel(8), [3], {2}, max_new=4, max_seq=32,
+        temp=0.0, top_p=1.0, rep_penalty=1.12, device=device,
+    )
+    assert chat_out == [8, tok_zero, tok_alt, tok_zero]

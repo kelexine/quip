@@ -83,15 +83,15 @@ def _next_logits(model: torch.nn.Module, ids: list[int], max_seq: int,
 
 def _sample(logits: torch.Tensor, history: list[int], temp: float, top_p: float,
             rep_penalty: float) -> int:
-    l = logits.clone()
-    l[_PAD] = -1e9
-    l[_BOS] = -1e9
+    scores = logits.clone()
+    scores[_PAD] = -1e9
+    scores[_BOS] = -1e9
     if rep_penalty > 1.0 and history:
         for tid in set(history[-24:]):
-            l[tid] = l[tid] / rep_penalty if l[tid] > 0 else l[tid] * rep_penalty
+            scores[tid] = scores[tid] / rep_penalty if scores[tid] > 0 else scores[tid] * rep_penalty
     if temp <= 0.0:
-        return int(l.argmax().item())
-    probs = torch.softmax(l / temp, dim=-1)
+        return int(scores.argmax().item())
+    probs = torch.softmax(scores / temp, dim=-1)
     sp, si = torch.sort(probs, descending=True)
     cum = torch.cumsum(sp, dim=-1)
     keep = (cum - sp) <= top_p
@@ -109,7 +109,9 @@ def _generate_until(model: torch.nn.Module, ids: list[int], stops: set[int], max
     for _ in range(max_new):
         if len(ids) >= max_seq:
             break
-        nxt = _sample(_next_logits(model, ids, max_seq, device), out, temp, top_p, rep_penalty)
+        # Tool-call args must be copied verbatim; a penalty on repeated digits drops zeros.
+        eff_rep = 1.0 if (out and out[0] == _TOOL) else rep_penalty
+        nxt = _sample(_next_logits(model, ids, max_seq, device), out, temp, top_p, eff_rep)
         if nxt in stops:
             break
         out.append(nxt)
