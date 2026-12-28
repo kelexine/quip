@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import MISSING, fields
 from pathlib import Path
 
@@ -24,7 +25,9 @@ def main() -> None:
         else:
             kind = Path if f.default is None else type(f.default)
             ap.add_argument(flag, type=kind, default=f.default)
-    print(train(TrainArgs(**vars(ap.parse_args()))))
+    summary = train(TrainArgs(**vars(ap.parse_args())))
+    if os.environ.get("RANK", "0") == "0":
+        print(summary, flush=True)
 
 
 if __name__ == "__main__":

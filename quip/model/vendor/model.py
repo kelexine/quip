@@ -205,6 +205,10 @@ class KimiDeltaAttention(nn.Module):
             self.w_abg.bias[0 : self.n_q].fill_(2.4)
             self.w_abg.bias[self.n_q : 2 * self.n_q].fill_(-1.1)
             self.w_abg.bias[2 * self.n_q : 3 * self.n_q].fill_(1.0)
+        idx_c = torch.arange(self.chunk_size)
+        self.register_buffer("tril_mask", idx_c[:, None] >= idx_c[None, :], persistent=False)
+        self.register_buffer("strict_tril", idx_c[:, None] > idx_c[None, :], persistent=False)
+        self.register_buffer("chunk_eye", torch.eye(self.chunk_size, dtype=torch.float32), persistent=False)
 
     def forward(
         self,
@@ -260,12 +264,9 @@ class KimiDeltaAttention(nn.Module):
             # Cumulative log-decay always in fp32 for exact decay accuracy
             log_a = torch.log(alpha.clamp(min=1e-4)).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk)
             g = torch.cumsum(log_a, dim=-1)  # (B, H, n_chunks, C)
-            idx_c = torch.arange(C_chk, device=h.device)
-            tril_mask = idx_c[:, None] >= idx_c[None, :]
-            strict_tril = idx_c[:, None] > idx_c[None, :]
             g_diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
-            L_causal = torch.where(tril_mask, torch.exp(g_diff), torch.zeros_like(g_diff)).to(dt)
-            L_strict = torch.where(strict_tril, torch.exp(g_diff), torch.zeros_like(g_diff)).to(dt)
+            L_causal = torch.where(self.tril_mask, torch.exp(g_diff), torch.zeros_like(g_diff)).to(dt)
+            L_strict = torch.where(self.strict_tril, torch.exp(g_diff), torch.zeros_like(g_diff)).to(dt)
 
             q_c = q_n.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
             k_c = k_n.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
@@ -276,7 +277,7 @@ class KimiDeltaAttention(nn.Module):
             # C=16 -> M^16=0 (4 steps); C=32 -> M^32=0 (5 steps)
             kk = torch.matmul(k_c, k_c.transpose(-1, -2))  # (B, H, n_chunks, C, C)
             M = (b_c.unsqueeze(-1) * L_strict) * kk
-            eye = torch.eye(C_chk, device=h.device, dtype=dt)
+            eye = self.chunk_eye if dt == torch.float32 else self.chunk_eye.to(dt)
             M2 = M @ M
             M4 = M2 @ M2
             M8 = M4 @ M4

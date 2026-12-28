@@ -3,18 +3,66 @@
 from __future__ import annotations
 
 import math
+import os
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from quip.config import QuipConfig
 from quip.model import HybridMuonAdamW, build_model, set_qat_enabled
 
 from . import checkpoint
 from .batching import IGNORE, Batcher
+
+
+class _Prefetcher:
+    """Overlaps CPU batch construction and pinned-memory staging with GPU execution."""
+
+    def __init__(self, batcher: Batcher, start_step: int, end_step: int, pin: bool) -> None:
+        self.batcher = batcher
+        self.end_step = end_step
+        self.pin = pin
+        self._pool = ThreadPoolExecutor(max_workers=1)
+        self._next_step = start_step
+        self._future: Future[tuple[torch.Tensor, torch.Tensor]] | None = (
+            self._submit(start_step) if start_step < end_step else None
+        )
+
+    def _load(self, step: int) -> tuple[torch.Tensor, torch.Tensor]:
+        x_np, y_np = self.batcher.get(step)
+        x, y = torch.from_numpy(x_np), torch.from_numpy(y_np)
+        return (x.pin_memory(), y.pin_memory()) if self.pin else (x, y)
+
+    def _submit(self, step: int) -> Future[tuple[torch.Tensor, torch.Tensor]]:
+        return self._pool.submit(self._load, step)
+
+    def get(self, step: int) -> tuple[torch.Tensor, torch.Tensor]:
+        fut = self._future if (self._future is not None and self._next_step == step) else self._submit(step)
+        self._next_step = step + 1
+        self._future = self._submit(step + 1) if (step + 1) < self.end_step else None
+        return fut.result()
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _init_runtime() -> tuple[torch.device, int, int, int, bool]:
+    """Initialize single-device or torchrun DDP runtime; returns (device, rank, local_rank, world, ddp)."""
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world > 1 and torch.cuda.is_available():
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl")
+        return torch.device(f"cuda:{local_rank}"), rank, local_rank, world, True
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return device, 0, 0, 1, False
 
 
 class _AmpModule(torch.nn.Module):
@@ -78,20 +126,44 @@ def learning_rate(step: int, args: TrainArgs) -> float:
 
 
 def _loss(model, batch, device) -> torch.Tensor:
-    x, y = (torch.from_numpy(a).to(device) for a in batch)
+    x, y = batch
+    if not isinstance(x, torch.Tensor):
+        x, y = torch.from_numpy(x), torch.from_numpy(y)
+    nb = device.type == "cuda"
+    x = x.to(device, non_blocking=nb)
+    y = y.to(device, non_blocking=nb)
     logits, _ = model(x)
     flat_y = y.flatten()
-    if not (flat_y != IGNORE).any():
-        return logits.sum() * 0.0
-    return F.cross_entropy(logits.float().flatten(0, 1), flat_y, ignore_index=IGNORE)
+    valid = (flat_y != IGNORE).sum().clamp_min(1)
+    return F.cross_entropy(
+        logits.float().flatten(0, 1), flat_y, ignore_index=IGNORE, reduction="sum"
+    ) / valid
+
+
+def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
+                   ddp: bool, world: int) -> float:
+    model.eval()
+    with torch.no_grad():
+        total = sum(_loss(model, val.get(i), device).item() for i in range(eval_batches))
+    if ddp:
+        t = torch.tensor(total, device=device)
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+        return float(t.item()) / (eval_batches * world)
+    return total / eval_batches
 
 
 def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     args.validate()
     cfg = cfg or QuipConfig()
-    torch.manual_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device, rank, local_rank, world, ddp = _init_runtime()
+    is_main = rank == 0
     cuda = device.type == "cuda"
+    torch.manual_seed(args.seed + rank)
+    if cuda:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
     # Turing (sm_75, e.g. Kaggle Tesla T4) lacks native BF16 Tensor Cores and causes
     # torch.compile/Inductor to skip bf16 compilation; require Ampere+ (major >= 8) for bf16.
     use_bf16 = (
@@ -127,94 +199,142 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         if state.get("scaler"):
             scaler.load_state_dict(state["scaler"])
         step, best = state["step"], state["best"]
-        print(f"resumed {source} at step {step}", flush=True)
-        sibling = source.with_name("best.pt")
-        if source != last and sibling.exists():  # carry the best model into this session
-            checkpoint.save(args.out / "best.pt", checkpoint.load(sibling, vars(cfg)))
+        if is_main:
+            print(f"resumed {source} at step {step}", flush=True)
+            sibling = source.with_name("best.pt")
+            if source != last and sibling.exists():  # carry the best model into this session
+                checkpoint.save(args.out / "best.pt", checkpoint.load(sibling, vars(cfg)))
     elif args.init:
         raw_model.load_state_dict(checkpoint.load(args.init, vars(cfg))["model"])
 
+    local_batch = max(1, args.batch_size // world)
     amp_label = "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32")
-    print(f"device={device} amp={amp_label} compile={bool(args.compile and cuda)} "
-          f"muon={opt.n_muon_params:,} adam={opt.n_adam_params:,}", flush=True)
+    if is_main:
+        print(
+            f"device={device} world={world} amp={amp_label} compile={bool(args.compile and cuda)} "
+            f"batch={local_batch * world} ({local_batch}/gpu) "
+            f"muon={opt.n_muon_params:,} adam={opt.n_adam_params:,}",
+            flush=True,
+        )
+
     wrapped = _AmpModule(raw_model, device.type, amp_dtype)
+    base_mod: torch.nn.Module = DDP(wrapped, device_ids=[local_rank]) if ddp else wrapped
     if args.compile and cuda:
         # MXFP4 QAT invokes mxfp4_quantize_ste on >8 distinct weight shapes; raise the
         # dynamo cache limit so later layers stay compiled instead of falling back to eager.
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        model = torch.compile(wrapped)
+        model: torch.nn.Module = torch.compile(base_mod)
     else:
-        model = wrapped
+        model = base_mod
 
-    batches = Batcher(args.data / "train.bin", args.seq_len, args.batch_size, args.seed, args.sft)
-    val = Batcher(args.data / "val.bin", args.seq_len, args.batch_size, args.seed + 1, args.sft)
+    batches = Batcher(
+        args.data / "train.bin", args.seq_len, local_batch, args.seed, args.sft, rank, world
+    )
+    val = Batcher(
+        args.data / "val.bin", args.seq_len, local_batch, args.seed + 1, args.sft, rank, world
+    )
+    prefetch = _Prefetcher(batches, step, args.steps, pin=cuda)
 
     def snapshot() -> dict:
         return {"model": raw_model.state_dict(), "opt": opt.state_dict(), "step": step,
                 "scaler": scaler.state_dict(), "best": best, "config": vars(cfg)}
 
     started = mark = time.monotonic()
-    since, bad, val_loss = 0, 0, math.nan
+    since, val_loss, last_saved_step = 0, math.nan, -1
     skipped, consec_skipped, total_skipped = 0, 0, 0
+    prev_scale = scaler.get_scale() if use_fp16 else 1.0
     prev_quantized: bool | None = None
-    while step < args.steps and time.monotonic() - started < args.max_hours * 3600:
-        quantized = step >= args.qat_start
-        if prev_quantized is not None and quantized != prev_quantized:
-            set_qat_enabled(raw_model, quantized)
-            if args.compile and cuda:
-                torch._dynamo.reset()
-                model = torch.compile(wrapped)
-        elif prev_quantized is None:
-            set_qat_enabled(raw_model, quantized)
-        prev_quantized = quantized
+    try:
+        while step < args.steps:
+            over_time = (time.monotonic() - started) >= args.max_hours * 3600
+            if ddp:
+                flag = torch.tensor(int(over_time), device=device)
+                dist.broadcast(flag, src=0)
+                over_time = bool(flag.item())
+            if over_time:
+                break
 
-        model.train()
-        opt.set_lr_mult(lr_multiplier(step, args))
-        opt.zero_grad()
-        loss = _loss(model, batches.get(step), device)
-        if torch.isfinite(loss):
-            scaler.scale(loss).backward()
-            for o in opt.optimizers:
-                scaler.unscale_(o)
-            total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-            if torch.isfinite(total_norm):
+            quantized = step >= args.qat_start
+            if prev_quantized is not None and quantized != prev_quantized:
+                set_qat_enabled(raw_model, quantized)
+                if args.compile and cuda:
+                    torch._dynamo.reset()
+                    model = torch.compile(base_mod)
+            elif prev_quantized is None:
+                set_qat_enabled(raw_model, quantized)
+            prev_quantized = quantized
+
+            model.train()
+            opt.set_lr_mult(lr_multiplier(step, args))
+            opt.zero_grad()
+            loss = _loss(model, prefetch.get(step), device)
+            if use_fp16:
+                scaler.scale(loss).backward()
+                for o in opt.optimizers:
+                    scaler.unscale_(o)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
                 for o in opt.optimizers:
                     scaler.step(o)
-                consec_skipped = 0
+                scaler.update()
             else:
-                skipped += 1
-                consec_skipped += 1
-                total_skipped += 1
-            scaler.update()
-            bad = 0
-            if (use_fp16 and scaler.get_scale() == 0.0) or consec_skipped >= 50:
-                raise RuntimeError(
-                    f"optimizer step skipped {consec_skipped} times in a row "
-                    f"(amp={amp_label}, scale={scaler.get_scale()})"
-                )
-        else:
-            bad += 1
-            if bad >= 50:
-                raise RuntimeError("loss was not finite for 50 steps in a row")
-        step += 1
-        since += args.batch_size * args.seq_len
-        if step % args.log_every == 0:
-            now = time.monotonic()
-            extra = f" scale={scaler.get_scale():g} skip={skipped}" if use_fp16 else (
-                f" skip={skipped}" if skipped else ""
-            )
-            print(f"step {step}/{args.steps} loss {loss.item():.3f} "
-                  f"{since / max(now - mark, 1e-9):,.0f} tok/s qat={quantized}{extra}", flush=True)
-            mark, since, skipped = now, 0, 0
-        if step % args.eval_every == 0 or step == args.steps:
-            model.eval()
-            with torch.no_grad():
-                val_loss = sum(_loss(model, val.get(i), device).item()
-                               for i in range(args.eval_batches)) / args.eval_batches
-            print(f"step {step} val {val_loss:.4f} qat={quantized}", flush=True)
-            if quantized and val_loss < best:  # only deployable weights can be "best"
-                best = val_loss
-                checkpoint.save(args.out / "best.pt", snapshot())
+                loss.backward()
+                total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                if torch.isfinite(total_norm):
+                    opt.step()
+                    consec_skipped = 0
+                else:
+                    skipped += 1
+                    consec_skipped += 1
+                    total_skipped += 1
+                    if consec_skipped >= 50:
+                        raise RuntimeError(
+                            f"optimizer step skipped {consec_skipped} times in a row "
+                            f"(amp={amp_label}, scale={scaler.get_scale()})"
+                        )
+
+            step += 1
+            since += local_batch * world * args.seq_len
+            if step % args.log_every == 0:
+                now = time.monotonic()
+                loss_val = loss.item()
+                if use_fp16:
+                    cur_scale = scaler.get_scale()
+                    if cur_scale < prev_scale:
+                        skipped += 1
+                        total_skipped += 1
+                    prev_scale = cur_scale
+                    if cur_scale == 0.0:
+                        raise RuntimeError(f"fp16 GradScaler collapsed to 0.0 at step {step}")
+                if not math.isfinite(loss_val):
+                    raise RuntimeError(f"loss became non-finite ({loss_val}) at step {step}")
+                if is_main:
+                    extra = f" scale={prev_scale:g} skip={skipped}" if use_fp16 else (
+                        f" skip={skipped}" if skipped else ""
+                    )
+                    print(
+                        f"step {step}/{args.steps} loss {loss_val:.3f} "
+                        f"{since / max(now - mark, 1e-9):,.0f} tok/s qat={quantized}{extra}",
+                        flush=True,
+                    )
+                mark, since, skipped = now, 0, 0
+            if step % args.eval_every == 0 or step == args.steps:
+                val_loss = _eval_val_loss(model, val, args.eval_batches, device, ddp, world)
+                if is_main:
+                    print(f"step {step} val {val_loss:.4f} qat={quantized}", flush=True)
+                    if quantized and val_loss < best:  # only deployable weights can be "best"
+                        best = val_loss
+                        checkpoint.save(args.out / "best.pt", snapshot())
+                    checkpoint.save(last, snapshot())
+                    last_saved_step = step
+                if ddp:
+                    dist.barrier()
+                mark, since = time.monotonic(), 0
+        if is_main and last_saved_step != step:
             checkpoint.save(last, snapshot())
-    checkpoint.save(last, snapshot())
+        if ddp:
+            dist.barrier()
+    finally:
+        prefetch.close()
+        if ddp:
+            dist.destroy_process_group()
     return {"step": step, "best": best, "val": val_loss, "skipped": total_skipped}
