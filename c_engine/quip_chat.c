@@ -93,7 +93,9 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
     uint64_t decode_start = 0;
 
     while (count < cfg->max_new && !stopped(stop)) {
-        int tok = quip_sample(st, reply, count, cfg->temperature, cfg->top_p, cfg->rep_penalty);
+        /* Tool-call args must be copied verbatim; a penalty on repeated digits drops zeros. */
+        float rep_penalty = tool_mode ? 1.0f : cfg->rep_penalty;
+        int tok = quip_sample(st, reply, count, cfg->temperature, cfg->top_p, rep_penalty);
         if (count == 0) {
             decode_start = quip_now_ns();
             t->ttft_ns = decode_start - t0;
