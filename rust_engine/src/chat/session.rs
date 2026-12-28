@@ -158,12 +158,14 @@ impl QuipChat {
         let mut decode_start = 0u64;
 
         while reply.len() < max_new && !is_stopped() {
+            // Tool-call args must be copied verbatim; a penalty on repeated digits drops zeros.
+            let rep_penalty = if tool_mode { 1.0 } else { self.cfg.rep_penalty };
             let tok = sample(
                 &mut self.state,
                 &reply,
                 self.cfg.temperature,
                 self.cfg.top_p,
-                self.cfg.rep_penalty,
+                rep_penalty,
             );
             if reply.is_empty() {
                 decode_start = now_ns();
