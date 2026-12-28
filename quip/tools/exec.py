@@ -20,7 +20,7 @@ def execute_call(
 ) -> str:
     if call.name == "calc":
         try:
-            return str(calculate(call.arg))
+            return calculate(call.arg)
         except CalcError:
             return "error"
     if call.name == "time":

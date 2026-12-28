@@ -3,7 +3,15 @@ import datetime as dt
 import pytest
 
 from quip.config import QuipConfig
-from quip.tools import CalcError, Call, calculate, execute_call, format_call, parse_call
+from quip.tools import (
+    CalcError,
+    Call,
+    calculate,
+    execute_call,
+    format_call,
+    parse_call,
+    tool_args_grounded,
+)
 
 
 def test_size_is_about_one_million():
@@ -22,17 +30,66 @@ def test_bad_config():
 
 
 def test_calculator():
-    assert calculate("47*83") == 3901
-    assert calculate("-7/2") == -3
-    assert calculate("-12+30") == 18
-    assert calculate("2+2*3") == 8
-    assert calculate("(2+2)*3") == 12
-    assert calculate("100-5*12+4") == 44
-    assert calculate("-12+30/5") == -6
-    assert calculate("-(2+3)*4") == -20
-    for bad in ("1/0", "42", "(1+2", "()", "2**8", "__import__('os')", f"{10**17}*{10**17}"):
+    assert calculate("47*83") == "3901"
+    assert calculate("-7/2") == "-3.5"
+    assert calculate("1000/9000") == "0.1111"
+    assert calculate("2000/3000") == "0.6667"
+    assert calculate("(90-40)/4") == "12.5"
+    assert calculate("10/2") == "5"
+    assert calculate("(1/3)*3") == "1"
+    assert calculate("0.1111+5") == "5.1111"
+    assert calculate("2.5*4") == "10"
+    assert calculate("-1/100000") == "0"
+    assert calculate("99999/100000") == "1"
+    assert calculate("-12+30") == "18"
+    assert calculate("2+2*3") == "8"
+    assert calculate("(2+2)*3") == "12"
+    assert calculate("100-5*12+4") == "44"
+    assert calculate("-12+30/5") == "-6"
+    assert calculate("-(2+3)*4") == "-20"
+    for bad in ("1/0", "42", "(1+2", "()", "1.+2", "1.2.3+1", "2**8", "__import__('os')",
+                f"{10**17}*{10**17}"):
         with pytest.raises(CalcError):
             calculate(bad)
+
+
+def test_number_grounding_guard():
+    assert not tool_args_grounded(Call("calc", "5000+6000"), "50000+60000")
+    assert tool_args_grounded(Call("calc", "5000+6000"), "5000+6000")
+    assert not tool_args_grounded(Call("calc", "45-4"), "timer 45 sec")
+    assert not tool_args_grounded(Call("calc", "10-1"), "set a timer for 10 min")
+    assert not tool_args_grounded(Call("calc", "144+6"), "now add 6")
+    assert tool_args_grounded(Call("calc", "144+6"), "now add 6", prev_result="144")
+    assert tool_args_grounded(Call("calc", "0.1111+5"), "now add 5", prev_result="0.1111")
+    assert tool_args_grounded(Call("calc", "5+7"), "what is five plus seven?")
+    assert tool_args_grounded(Call("calc", "500/2"), "half of 500")
+    assert tool_args_grounded(Call("timer", "1h"), "remind me in an hour")
+    assert not tool_args_grounded(Call("timer", "1h"), "set a timer for 10 min")
+    assert tool_args_grounded(Call("timer", "30m"), "half an hour timer")
+    assert tool_args_grounded(Call("timer", "45m"), "set a timer for forty five minutes")
+
+
+def test_vectorized_batching_parity(tmp_path):
+    import numpy as np
+
+    from quip.train.batching import Batcher, assistant_targets, assistant_targets_batch
+
+    doc1 = np.array([3, 10, 4, 5, 6, 9, 4, 11, 2], dtype="<u2")
+    doc2 = np.array([3, 20, 21, 4, 22, 23, 2], dtype="<u2")
+    p = tmp_path / "sft.bin"
+    np.concatenate([doc1, doc2] * 20).tofile(p)
+    b = Batcher(p, seq_len=32, batch_size=8, seed=7, sft=True)
+    xs, ys = b.get(0)
+    assert xs.shape == (8, 32) and ys.shape == (8, 32)
+    windows = np.concatenate([xs, np.zeros((8, 1), dtype=np.int64)], axis=1)
+    assert np.array_equal(
+        assistant_targets_batch(windows),
+        np.stack([assistant_targets(row) for row in windows]),
+    )
+    # Multi-rank batches differ across ranks and are deterministic per rank
+    r0 = Batcher(p, seq_len=32, batch_size=4, seed=7, sft=False, rank=0, world_size=2).get(3)
+    r1 = Batcher(p, seq_len=32, batch_size=4, seed=7, sft=False, rank=1, world_size=2).get(3)
+    assert not np.array_equal(r0[0], r1[0])
 
 
 def test_protocol_and_execute():

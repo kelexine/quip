@@ -44,6 +44,7 @@ typedef struct {
     QuipState state;
     QuipChatConfig cfg;
     QuipSessionStats session;
+    char last_tool_result[64];
 } QuipChat;
 
 QuipChatConfig quip_chat_default_config(uint32_t seed);

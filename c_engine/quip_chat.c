@@ -1,6 +1,7 @@
 /* Author: kelexine <https://github.com/kelexine> */
 #include "quip_chat.h"
 
+#include <stdio.h>
 #include <string.h>
 
 QuipChatConfig quip_chat_default_config(uint32_t seed) {
@@ -39,6 +40,7 @@ void quip_chat_close(QuipChat *c) {
 void quip_chat_reset(QuipChat *c) {
     /* Preserve RNG stream so resets do not replay identical samples */
     quip_state_reset(&c->state, c->state.rng_state);
+    c->last_tool_result[0] = '\0';
 }
 
 static int stopped(const volatile sig_atomic_t *stop) {
@@ -136,7 +138,13 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
             .user      = cb ? cb->user      : NULL
         };
         if (quip_parse_call(call_buf, &call)) {
-            quip_exec_call(&call, result, sizeof(result), &hooks);
+            const char *prev = c->last_tool_result[0] ? c->last_tool_result : NULL;
+            if (quip_tool_args_grounded(&call, msg, prev)) {
+                quip_exec_call(&call, result, sizeof(result), &hooks);
+                if (call.kind == QUIP_TOOL_CALC && strcmp(result, "error") != 0) {
+                    snprintf(c->last_tool_result, sizeof(c->last_tool_result), "%s", result);
+                }
+            }
         }
         t->tool_ns += quip_now_ns() - tt0;
         t->tool_calls++;

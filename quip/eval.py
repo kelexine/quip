@@ -14,7 +14,7 @@ from tokenizers import Tokenizer
 
 from quip.config import QuipConfig
 from quip.model import build_model, set_qat_enabled
-from quip.tools import SPECIALS, Call, execute_call, parse_call
+from quip.tools import SPECIALS, Call, execute_call, parse_call, tool_args_grounded
 
 _PAD, _BOS, _END, _USER, _ASST, _TOOL, _RES = range(len(SPECIALS))
 
@@ -123,7 +123,8 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
              max_seq: int = 256, max_new: int = 48, temp: float = 0.0, top_p: float = 0.85,
              rep_penalty: float = 1.12, device: torch.device = torch.device("cpu"),
              now: dt.datetime | None = None,
-             on_timer: Callable[[int], bool | None] | None = None) -> tuple[Call | None, str | None, str]:
+             on_timer: Callable[[int], bool | None] | None = None,
+             prev_result: str | None = None) -> tuple[Call | None, str | None, str]:
     """Run one turn with automatic single-step tool execution.
     Does NOT append <|e|> between turns so multi-turn history matches training format."""
     enc = tok.encode(prompt).ids
@@ -140,7 +141,10 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
     if first and first[0] == _TOOL:
         raw = tok.decode(first, skip_special_tokens=False)
         call = parse_call(raw)
-        result = execute_call(call, now=now, on_timer=on_timer) if call else "error"
+        if call and tool_args_grounded(call, prompt, prev_result=prev_result):
+            result = execute_call(call, now=now, on_timer=on_timer)
+        else:
+            result = "error"
         history.append(_RES)
         history.extend(tok.encode(result).ids)
         history.append(_ASST)
@@ -168,10 +172,14 @@ def run_suite(model: torch.nn.Module, tok: Tokenizer, cfg: QuipConfig,
         print(f"[{tag}] {prompt!r} -> call={call} res={result!r} reply={reply!r}")
     for conv_idx, turns in enumerate(MULTI_TURN_SUITE, 1):
         history: list[int] = []
+        last_calc: str | None = None
         for turn_idx, (prompt, expected) in enumerate(turns, 1):
             total += 1
             call, result, reply = run_turn(model, tok, history, prompt, max_seq=cfg.max_seq_len,
-                                           temp=0.0, device=device, now=fixed_now)
+                                           temp=0.0, device=device, now=fixed_now,
+                                           prev_result=last_calc)
+            if call and call.name == "calc" and result and result != "error":
+                last_calc = result
             ok = (call == expected)
             if ok and result is not None and result != "error":
                 ok = result in reply
@@ -210,6 +218,7 @@ def main() -> None:
         return True
 
     history: list[int] = []
+    last_calc: str | None = None
     print("Quip-1M PyTorch chat (/reset, /quit)")
     try:
         while True:
@@ -223,10 +232,14 @@ def main() -> None:
                 continue
             if line == "/reset":
                 history.clear()
+                last_calc = None
                 print("(cleared)")
                 continue
             call, res, reply = run_turn(model, tok, history, line, max_seq=cfg.max_seq_len,
-                                        temp=args.temp, device=device, on_timer=schedule_timer)
+                                        temp=args.temp, device=device, on_timer=schedule_timer,
+                                        prev_result=last_calc)
+            if call and call.name == "calc" and res and res != "error":
+                last_calc = res
             if call:
                 print(f"[tool: {call.name}({call.arg}) -> {res}]")
             print(f"Quip: {reply}")

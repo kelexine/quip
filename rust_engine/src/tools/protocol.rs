@@ -1,10 +1,35 @@
 // Author: kelexine <https://github.com/kelexine>
 // Date: 2026-12-27
-// Purpose: Tool-call protocol parser and executor matching quip/tools/{protocol,exec}.py and c_engine/quip_tools.c.
+// Purpose: Tool-call protocol parser, number-grounding guard, and executor matching
+//          quip/tools/{protocol,exec}.py and c_engine/quip_tools.c.
 
-use super::calc::calc;
+use super::calc::calc_fmt;
 
 const MAX_TOOL_ARG_LEN: usize = 63;
+
+const WORD_NUMS: &[(&str, &str)] = &[
+    ("zero", "0"),
+    ("one", "1"),
+    ("two", "2"),
+    ("three", "3"),
+    ("four", "4"),
+    ("five", "5"),
+    ("six", "6"),
+    ("seven", "7"),
+    ("eight", "8"),
+    ("nine", "9"),
+    ("ten", "10"),
+    ("eleven", "11"),
+    ("twelve", "12"),
+    ("fifteen", "15"),
+    ("twenty", "20"),
+    ("thirty", "30"),
+    ("forty", "40"),
+    ("fifty", "50"),
+    ("sixty", "60"),
+    ("ninety", "90"),
+    ("hundred", "100"),
+];
 
 /// Supported Quip-1M tool types.
 #[repr(C)]
@@ -73,6 +98,118 @@ pub fn parse_call(text: &str) -> Option<QuipCall> {
     })
 }
 
+fn msg_has_exact_num(msg: &str, tok: &str) -> bool {
+    let b = msg.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if &msg[s..i] == tok {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn msg_has_word(msg: &str, word: &str) -> bool {
+    let b = msg.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if msg[s..i].eq_ignore_ascii_case(word) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn num_grounded_by_words(kind: QuipToolKind, msg: &str, tok: &str) -> bool {
+    for &(w, num) in WORD_NUMS {
+        if num == tok && msg_has_word(msg, w) {
+            return true;
+        }
+    }
+    if tok == "45" && msg_has_word(msg, "forty") && msg_has_word(msg, "five") {
+        return true;
+    }
+    match kind {
+        QuipToolKind::Timer => {
+            if tok == "1"
+                && !msg.bytes().any(|c| c.is_ascii_digit())
+                && (msg_has_word(msg, "a") || msg_has_word(msg, "an"))
+            {
+                return true;
+            }
+            (tok == "30" && msg_has_word(msg, "half"))
+                || (tok == "15" && msg_has_word(msg, "quarter"))
+        }
+        QuipToolKind::Calc => {
+            (tok == "2" && msg_has_word(msg, "half"))
+                || (tok == "4" && msg_has_word(msg, "quarter"))
+        }
+        _ => false,
+    }
+}
+
+/// Verify every numeric literal in `call.arg` is grounded in `user_msg`, `prev_result`,
+/// or known English word-number/duration phrases.
+#[must_use]
+pub fn tool_args_grounded(call: &QuipCall, user_msg: &str, prev_result: Option<&str>) -> bool {
+    match call.kind {
+        QuipToolKind::Time => return true,
+        QuipToolKind::None => return false,
+        QuipToolKind::Calc | QuipToolKind::Timer => {}
+    }
+    let prev_abs = prev_result.map(|s| s.strip_prefix('-').unwrap_or(s));
+    let b = call.arg.as_bytes();
+    let mut i = 0;
+    let mut found_any = false;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let tok = &call.arg[s..i];
+            found_any = true;
+            let ok = msg_has_exact_num(user_msg, tok)
+                || prev_abs.is_some_and(|p| p == tok)
+                || num_grounded_by_words(call.kind, user_msg, tok);
+            if !ok {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    found_any
+}
+
 fn local_hh_mm() -> (u8, u8) {
     // SAFETY: `libc::time` and `libc::localtime_r` operate on stack-owned POD structs.
     unsafe {
@@ -113,9 +250,7 @@ fn parse_timer_seconds(arg: &str) -> Option<i64> {
 #[must_use]
 pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
     match call.kind {
-        QuipToolKind::Calc => calc(&call.arg)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "error".to_string()),
+        QuipToolKind::Calc => calc_fmt(&call.arg).unwrap_or_else(|| "error".to_string()),
         QuipToolKind::Time => {
             let (hour, min) = hooks.and_then(|h| h.fixed_now).unwrap_or_else(local_hh_mm);
             format!("{hour:02}:{min:02}")
@@ -138,13 +273,16 @@ pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{QuipToolKind, ToolHooks, exec_call, parse_call};
+    use super::{QuipToolKind, ToolHooks, exec_call, parse_call, tool_args_grounded};
 
     #[test]
     fn protocol_and_exec_parity() {
         let c = parse_call("<|t|>calc 47*83").expect("valid calc");
         assert_eq!(c.kind, QuipToolKind::Calc);
         assert_eq!(exec_call(&c, None), "3901");
+
+        let c = parse_call("<|t|>calc 1000/9000").expect("valid fractional calc");
+        assert_eq!(exec_call(&c, None), "0.1111");
 
         let c = parse_call("<|t|>calc 10/0").expect("valid calc syntax");
         assert_eq!(exec_call(&c, None), "error");
@@ -182,5 +320,53 @@ mod tests {
 
         assert!(parse_call("<|t|>shell ls").is_none());
         assert!(parse_call("<|t|>calc 1+1<|r|>9").is_none());
+    }
+
+    #[test]
+    fn number_grounding_guard() {
+        let trunc = parse_call("<|t|>calc 5000+6000").expect("calc");
+        assert!(!tool_args_grounded(&trunc, "50000+60000", None));
+        assert!(tool_args_grounded(&trunc, "5000+6000", None));
+
+        let bad_timer = parse_call("<|t|>calc 45-4").expect("calc");
+        assert!(!tool_args_grounded(&bad_timer, "timer 45 sec", None));
+
+        let bad_a = parse_call("<|t|>calc 10-1").expect("calc");
+        assert!(!tool_args_grounded(&bad_a, "set a timer for 10 min", None));
+
+        let followup = parse_call("<|t|>calc 144+6").expect("calc");
+        assert!(!tool_args_grounded(&followup, "now add 6", None));
+        assert!(tool_args_grounded(&followup, "now add 6", Some("144")));
+
+        let dec_followup = parse_call("<|t|>calc 0.1111+5").expect("calc");
+        assert!(tool_args_grounded(
+            &dec_followup,
+            "now add 5",
+            Some("0.1111")
+        ));
+
+        let words = parse_call("<|t|>calc 5+7").expect("calc");
+        assert!(tool_args_grounded(&words, "what is five plus seven?", None));
+
+        let half_calc = parse_call("<|t|>calc 500/2").expect("calc");
+        assert!(tool_args_grounded(&half_calc, "half of 500", None));
+
+        let an_hour = parse_call("<|t|>timer 1h").expect("timer");
+        assert!(tool_args_grounded(&an_hour, "remind me in an hour", None));
+        assert!(!tool_args_grounded(
+            &an_hour,
+            "set a timer for 10 min",
+            None
+        ));
+
+        let half_hr = parse_call("<|t|>timer 30m").expect("timer");
+        assert!(tool_args_grounded(&half_hr, "half an hour timer", None));
+
+        let forty_five = parse_call("<|t|>timer 45m").expect("timer");
+        assert!(tool_args_grounded(
+            &forty_five,
+            "set a timer for forty five minutes",
+            None
+        ));
     }
 }

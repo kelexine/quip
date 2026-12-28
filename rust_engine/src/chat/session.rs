@@ -11,7 +11,7 @@ use crate::metrics::{QuipSessionStats, QuipTurnStats, now_ns};
 use crate::model::{
     QUIP_TOK_ASST, QUIP_TOK_END, QUIP_TOK_RES, QUIP_TOK_TOOL, QUIP_TOK_USER, QuipModel,
 };
-use crate::tools::{QuipToolKind, ToolHooks, exec_call, parse_call};
+use crate::tools::{QuipToolKind, ToolHooks, exec_call, parse_call, tool_args_grounded};
 
 pub const QUIP_CHAT_MAX_INPUT: usize = 256;
 pub const QUIP_CHAT_MAX_NEW: usize = 128;
@@ -72,6 +72,7 @@ pub struct QuipChat {
     pub state: QuipState,
     pub cfg: QuipChatConfig,
     pub session: QuipSessionStats,
+    pub last_tool_result: String,
 }
 
 impl QuipChat {
@@ -91,6 +92,7 @@ impl QuipChat {
             state,
             cfg,
             session: QuipSessionStats::default(),
+            last_tool_result: String::new(),
         }
     }
 
@@ -98,6 +100,7 @@ impl QuipChat {
     pub fn reset(&mut self) {
         let rng = self.state.rng_state;
         self.state.reset(rng);
+        self.last_tool_result.clear();
     }
 
     /// Execute one user turn with optional streaming callbacks, tool execution, and cancellation.
@@ -206,7 +209,7 @@ impl QuipChat {
         stats.reply_tokens += reply.len() as i32;
 
         if tool_mode && !is_stopped() {
-            self.run_tool_followup(&call_buf, max_new, cb, stop, &mut stats);
+            self.run_tool_followup(msg, &call_buf, max_new, cb, stop, &mut stats);
         }
 
         self.session.add(&stats);
@@ -215,6 +218,7 @@ impl QuipChat {
 
     fn run_tool_followup(
         &mut self,
+        user_msg: &str,
         call_buf: &str,
         max_new: usize,
         mut cb: Option<&mut ChatCallbacks<'_>>,
@@ -225,27 +229,35 @@ impl QuipChat {
 
         let tt0 = now_ns();
         let parsed = parse_call(call_buf);
+        let prev = (!self.last_tool_result.is_empty()).then_some(self.last_tool_result.as_str());
         let (kind, arg, result) = if let Some(call) = parsed {
-            let res = if let Some(cbs) = cb.as_deref_mut() {
-                let fixed_now = cbs.fixed_now;
-                if let Some(ref mut timer_fn) = cbs.on_timer {
-                    let mut fwd = |secs: i64| timer_fn(secs);
-                    let mut hooks = ToolHooks {
-                        on_timer: Some(&mut fwd),
-                        fixed_now,
-                    };
-                    exec_call(&call, Some(&mut hooks))
-                } else {
-                    let mut hooks = ToolHooks {
-                        on_timer: None,
-                        fixed_now,
-                    };
-                    exec_call(&call, Some(&mut hooks))
-                }
+            if !tool_args_grounded(&call, user_msg, prev) {
+                (call.kind, call.arg, "error".to_string())
             } else {
-                exec_call(&call, None)
-            };
-            (call.kind, call.arg, res)
+                let res = if let Some(cbs) = cb.as_deref_mut() {
+                    let fixed_now = cbs.fixed_now;
+                    if let Some(ref mut timer_fn) = cbs.on_timer {
+                        let mut fwd = |secs: i64| timer_fn(secs);
+                        let mut hooks = ToolHooks {
+                            on_timer: Some(&mut fwd),
+                            fixed_now,
+                        };
+                        exec_call(&call, Some(&mut hooks))
+                    } else {
+                        let mut hooks = ToolHooks {
+                            on_timer: None,
+                            fixed_now,
+                        };
+                        exec_call(&call, Some(&mut hooks))
+                    }
+                } else {
+                    exec_call(&call, None)
+                };
+                if call.kind == QuipToolKind::Calc && res != "error" {
+                    self.last_tool_result.clone_from(&res);
+                }
+                (call.kind, call.arg, res)
+            }
         } else {
             (QuipToolKind::None, String::new(), "error".to_string())
         };

@@ -9,8 +9,20 @@
 
 static void test_calc(void) {
     int64_t v = 0;
+    char s[64];
     assert(quip_calc("47*83", &v) && v == 3901);
     assert(quip_calc("-7/2", &v) && v == -3);
+    assert(quip_calc_fmt("47*83", s, sizeof(s)) && strcmp(s, "3901") == 0);
+    assert(quip_calc_fmt("-7/2", s, sizeof(s)) && strcmp(s, "-3.5") == 0);
+    assert(quip_calc_fmt("1000/9000", s, sizeof(s)) && strcmp(s, "0.1111") == 0);
+    assert(quip_calc_fmt("2000/3000", s, sizeof(s)) && strcmp(s, "0.6667") == 0);
+    assert(quip_calc_fmt("(90-40)/4", s, sizeof(s)) && strcmp(s, "12.5") == 0);
+    assert(quip_calc_fmt("10/2", s, sizeof(s)) && strcmp(s, "5") == 0);
+    assert(quip_calc_fmt("(1/3)*3", s, sizeof(s)) && strcmp(s, "1") == 0);
+    assert(quip_calc_fmt("0.1111+5", s, sizeof(s)) && strcmp(s, "5.1111") == 0);
+    assert(quip_calc_fmt("2.5*4", s, sizeof(s)) && strcmp(s, "10") == 0);
+    assert(quip_calc_fmt("-1/100000", s, sizeof(s)) && strcmp(s, "0") == 0);
+    assert(quip_calc_fmt("99999/100000", s, sizeof(s)) && strcmp(s, "1") == 0);
     assert(quip_calc("-12+30", &v) && v == 18);
     assert(quip_calc("9*1234", &v) && v == 11106);
     assert(quip_calc("2+2*3", &v) && v == 8);
@@ -24,6 +36,8 @@ static void test_calc(void) {
     assert(!quip_calc("42", &v));
     assert(!quip_calc("(1+2", &v));
     assert(!quip_calc("()", &v));
+    assert(!quip_calc_fmt("1.+2", s, sizeof(s)));
+    assert(!quip_calc_fmt("1.2.3+1", s, sizeof(s)));
     assert(!quip_calc("2**8", &v));
     assert(!quip_calc("100000000000000000*100000000000000000", &v));
     assert(!quip_calc("-100000000000000000*100000000000000000", &v));
@@ -47,6 +61,44 @@ static void test_protocol_and_exec(void) {
     assert(quip_parse_call("<|t|>calc 47*83", &c) && c.kind == QUIP_TOOL_CALC);
     quip_exec_call(&c, out, sizeof(out), NULL);
     assert(strcmp(out, "3901") == 0);
+
+    assert(quip_parse_call("<|t|>calc 1000/9000", &c));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "0.1111") == 0);
+
+    /* Number-grounding guard tests */
+    assert(quip_parse_call("<|t|>calc 5000+6000", &c));
+    assert(!quip_tool_args_grounded(&c, "50000+60000", NULL));
+    assert(quip_tool_args_grounded(&c, "5000+6000", NULL));
+
+    assert(quip_parse_call("<|t|>calc 45-4", &c));
+    assert(!quip_tool_args_grounded(&c, "timer 45 sec", NULL));
+
+    assert(quip_parse_call("<|t|>calc 10-1", &c));
+    assert(!quip_tool_args_grounded(&c, "set a timer for 10 min", NULL));
+
+    assert(quip_parse_call("<|t|>calc 144+6", &c));
+    assert(!quip_tool_args_grounded(&c, "now add 6", NULL));
+    assert(quip_tool_args_grounded(&c, "now add 6", "144"));
+
+    assert(quip_parse_call("<|t|>calc 0.1111+5", &c));
+    assert(quip_tool_args_grounded(&c, "now add 5", "0.1111"));
+
+    assert(quip_parse_call("<|t|>calc 5+7", &c));
+    assert(quip_tool_args_grounded(&c, "what is five plus seven?", NULL));
+
+    assert(quip_parse_call("<|t|>calc 500/2", &c));
+    assert(quip_tool_args_grounded(&c, "half of 500", NULL));
+
+    assert(quip_parse_call("<|t|>timer 1h", &c));
+    assert(quip_tool_args_grounded(&c, "remind me in an hour", NULL));
+    assert(!quip_tool_args_grounded(&c, "set a timer for 10 min", NULL));
+
+    assert(quip_parse_call("<|t|>timer 30m", &c));
+    assert(quip_tool_args_grounded(&c, "half an hour timer", NULL));
+
+    assert(quip_parse_call("<|t|>timer 45m", &c));
+    assert(quip_tool_args_grounded(&c, "set a timer for forty five minutes", NULL));
 
     assert(quip_parse_call("<|t|>calc 10/0", &c));
     quip_exec_call(&c, out, sizeof(out), NULL);

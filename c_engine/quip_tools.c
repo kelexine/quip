@@ -1,6 +1,7 @@
 /* Author: kelexine <https://github.com/kelexine> */
-/* Bounded int64 calculator & tool dispatcher matching quip/tools/{calc,protocol,exec}.py.
- * Uses pure C11 64-bit arithmetic (no __int128) for 32-bit ARM / Android armeabi-v7a support. */
+/* Bounded checked-int64 rational calculator, number-grounding guard, and tool dispatcher
+ * matching quip/tools/{calc,protocol,exec}.py and rust_engine/src/tools/{calc,protocol}.rs.
+ * Pure C11 64-bit arithmetic (no __int128) for 32-bit ARM / Android armeabi-v7a support. */
 #include "quip_tools.h"
 
 #include <limits.h>
@@ -16,28 +17,34 @@ const char *quip_tool_name(QuipToolKind kind) {
     }
 }
 
-#define CALC_MAX_EXPR_LEN 64
-#define CALC_MAX_DEPTH    16
-#define CALC_MAX_OPS      16
+#define CALC_MAX_EXPR_LEN    64
+#define CALC_MAX_DEPTH       16
+#define CALC_MAX_OPS         16
+#define CALC_MAX_INT_DIGITS  18
+#define CALC_MAX_FRAC_DIGITS 9
+#define CALC_MAX_DEN         1000000000000000000LL
+
+typedef struct {
+    int64_t num;
+    int64_t den;
+} Rat;
 
 typedef struct {
     const char *p;
     int ops;
 } CalcParser;
 
-static int parse_uint18(const char **pp, int64_t *out) {
-    const char *p = *pp;
-    int digits = 0;
-    int64_t v = 0;
-    while (*p >= '0' && *p <= '9') {
-        if (++digits > 18) return 0;
-        v = v * 10 + (*p - '0');
-        p++;
+static uint64_t abs_u64(int64_t v) {
+    return (v < 0) ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
+}
+
+static uint64_t gcd_u64(uint64_t a, uint64_t b) {
+    while (b != 0) {
+        uint64_t t = a % b;
+        a = b;
+        b = t;
     }
-    if (digits == 0) return 0;
-    *out = v;
-    *pp = p;
-    return 1;
+    return a;
 }
 
 static int add_i64_checked(int64_t a, int64_t b, int64_t *out) {
@@ -58,8 +65,8 @@ static int mul_i64_checked(int64_t a, int64_t b, int64_t *out) {
         return 1;
     }
     int neg = (a < 0) != (b < 0);
-    uint64_t ua = (a < 0) ? (uint64_t)(-(a + 1)) + 1u : (uint64_t)a;
-    uint64_t ub = (b < 0) ? (uint64_t)(-(b + 1)) + 1u : (uint64_t)b;
+    uint64_t ua = abs_u64(a);
+    uint64_t ub = abs_u64(b);
     uint64_t max_mag = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
     if (ua > max_mag / ub) return 0;
     uint64_t prod = ua * ub;
@@ -71,9 +78,146 @@ static int mul_i64_checked(int64_t a, int64_t b, int64_t *out) {
     return 1;
 }
 
-static int parse_add(CalcParser *cp, int depth, int64_t *out);
+static int rat_norm(int64_t num, int64_t den, Rat *out) {
+    if (den == 0) return 0;
+    if (den < 0) {
+        if (num == INT64_MIN || den == INT64_MIN) return 0;
+        num = -num;
+        den = -den;
+    }
+    if (num == 0) {
+        out->num = 0;
+        out->den = 1;
+        return 1;
+    }
+    uint64_t g = gcd_u64(abs_u64(num), (uint64_t)den);
+    if (g > (uint64_t)INT64_MAX) return 0;
+    int64_t gi = (int64_t)g;
+    num /= gi;
+    den /= gi;
+    if (den > CALC_MAX_DEN) return 0;
+    out->num = num;
+    out->den = den;
+    return 1;
+}
 
-static int parse_primary(CalcParser *cp, int depth, int64_t *out) {
+static int rat_add(Rat a, Rat b, int sub, Rat *out) {
+    int64_t g = (int64_t)gcd_u64((uint64_t)a.den, (uint64_t)b.den);
+    int64_t ad_g = a.den / g;
+    int64_t bd_g = b.den / g;
+    int64_t lhs = 0, rhs = 0, num = 0, den = 0;
+    if (!mul_i64_checked(a.num, bd_g, &lhs)) return 0;
+    if (!mul_i64_checked(b.num, ad_g, &rhs)) return 0;
+    if (sub ? !sub_i64_checked(lhs, rhs, &num) : !add_i64_checked(lhs, rhs, &num)) return 0;
+    if (!mul_i64_checked(a.den, bd_g, &den)) return 0;
+    return rat_norm(num, den, out);
+}
+
+static int rat_mul(Rat a, Rat b, Rat *out) {
+    uint64_t g1 = gcd_u64(abs_u64(a.num), (uint64_t)b.den);
+    uint64_t g2 = gcd_u64(abs_u64(b.num), (uint64_t)a.den);
+    if (g1 > (uint64_t)INT64_MAX || g2 > (uint64_t)INT64_MAX) return 0;
+    int64_t num = 0, den = 0;
+    if (!mul_i64_checked(a.num / (int64_t)g1, b.num / (int64_t)g2, &num)) return 0;
+    if (!mul_i64_checked(a.den / (int64_t)g2, b.den / (int64_t)g1, &den)) return 0;
+    return rat_norm(num, den, out);
+}
+
+static int rat_div(Rat a, Rat b, Rat *out) {
+    if (b.num == 0 || b.num == INT64_MIN) return 0;
+    Rat inv = (b.num < 0) ? (Rat){.num = -b.den, .den = -b.num}
+                          : (Rat){.num = b.den, .den = b.num};
+    return rat_mul(a, inv, out);
+}
+
+static int rat_format(Rat r, char *buf, int buf_sz) {
+    if (!buf || buf_sz <= 0) return 0;
+    int n = 0;
+    if (r.den == 1) {
+        n = snprintf(buf, (size_t)buf_sz, "%lld", (long long)r.num);
+        return n > 0 && n < buf_sz;
+    }
+    int neg = r.num < 0;
+    uint64_t anum = abs_u64(r.num);
+    uint64_t uden = (uint64_t)r.den;
+    uint64_t q = anum / uden;
+    uint64_t rem = anum % uden;
+    uint64_t d[5];
+    for (int i = 0; i < 5; i++) {
+        /* rem < uden <= 10^18, so rem * 10 < 10^19 < UINT64_MAX (32-bit safe). */
+        rem *= 10u;
+        d[i] = rem / uden;
+        rem %= uden;
+    }
+    uint64_t frac = d[0] * 1000u + d[1] * 100u + d[2] * 10u + d[3];
+    if (d[4] >= 5u) {
+        frac += 1u;
+        if (frac == 10000u) {
+            frac = 0u;
+            q += 1u;
+        }
+    }
+    if (q == 0u && frac == 0u) {
+        n = snprintf(buf, (size_t)buf_sz, "0");
+        return n > 0 && n < buf_sz;
+    }
+    const char *sign = neg ? "-" : "";
+    if (frac == 0u) {
+        n = snprintf(buf, (size_t)buf_sz, "%s%llu", sign, (unsigned long long)q);
+        return n > 0 && n < buf_sz;
+    }
+    char fbuf[5];
+    unsigned f = (unsigned)(frac % 10000u);
+    fbuf[0] = (char)('0' + (f / 1000u) % 10u);
+    fbuf[1] = (char)('0' + (f / 100u) % 10u);
+    fbuf[2] = (char)('0' + (f / 10u) % 10u);
+    fbuf[3] = (char)('0' + f % 10u);
+    int flen = 4;
+    while (flen > 0 && fbuf[flen - 1] == '0') flen--;
+    fbuf[flen] = '\0';
+    n = snprintf(buf, (size_t)buf_sz, "%s%llu.%s", sign, (unsigned long long)q, fbuf);
+    return n > 0 && n < buf_sz;
+}
+
+static int parse_number(const char **pp, Rat *out) {
+    const char *p = *pp;
+    int int_digits = 0;
+    int64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (++int_digits > CALC_MAX_INT_DIGITS) return 0;
+        val = val * 10 + (*p - '0');
+        p++;
+    }
+    if (int_digits == 0) return 0;
+    if (*p == '.') {
+        p++;
+        int fdigits = 0;
+        int64_t fval = 0;
+        int64_t den = 1;
+        while (*p >= '0' && *p <= '9') {
+            if (++fdigits > CALC_MAX_FRAC_DIGITS || int_digits + fdigits > CALC_MAX_INT_DIGITS) {
+                return 0;
+            }
+            fval = fval * 10 + (*p - '0');
+            den *= 10;
+            p++;
+        }
+        if (fdigits == 0) return 0;
+        int64_t scaled = 0, num = 0;
+        if (!mul_i64_checked(val, den, &scaled) || !add_i64_checked(scaled, fval, &num)) return 0;
+        if (!rat_norm(num, den, out)) return 0;
+        *pp = p;
+        return 1;
+    }
+    out->num = val;
+    out->den = 1;
+    *pp = p;
+    return 1;
+}
+
+static int parse_add(CalcParser *cp, int depth, Rat *out);
+
+static int parse_primary(CalcParser *cp, int depth, Rat *out) {
     if (*cp->p == '(') {
         if (depth >= CALC_MAX_DEPTH) return 0;
         cp->p++;
@@ -82,65 +226,76 @@ static int parse_primary(CalcParser *cp, int depth, int64_t *out) {
         cp->p++;
         return 1;
     }
-    return parse_uint18(&cp->p, out);
+    return parse_number(&cp->p, out);
 }
 
-static int parse_unary(CalcParser *cp, int depth, int64_t *out) {
+static int parse_unary(CalcParser *cp, int depth, Rat *out) {
     if (depth > CALC_MAX_DEPTH) return 0;
     if (*cp->p == '-') {
         cp->p++;
-        int64_t v = 0;
+        Rat v;
         if (!parse_primary(cp, depth + 1, &v)) return 0;
-        if (v == INT64_MIN) return 0;
-        *out = -v;
+        if (v.num == INT64_MIN) return 0;
+        out->num = -v.num;
+        out->den = v.den;
         return 1;
     }
     return parse_primary(cp, depth, out);
 }
 
-static int parse_mul(CalcParser *cp, int depth, int64_t *out) {
-    int64_t acc = 0;
+static int parse_mul(CalcParser *cp, int depth, Rat *out) {
+    Rat acc;
     if (!parse_unary(cp, depth, &acc)) return 0;
     while (*cp->p == '*' || *cp->p == '/') {
         char op = *cp->p++;
         if (++cp->ops > CALC_MAX_OPS) return 0;
-        int64_t rhs = 0;
+        Rat rhs;
         if (!parse_unary(cp, depth, &rhs)) return 0;
         if (op == '*') {
-            if (!mul_i64_checked(acc, rhs, &acc)) return 0;
+            if (!rat_mul(acc, rhs, &acc)) return 0;
         } else {
-            if (rhs == 0 || (acc == INT64_MIN && rhs == -1)) return 0;
-            acc /= rhs; /* C11 integer division truncates toward zero */
+            if (!rat_div(acc, rhs, &acc)) return 0;
         }
     }
     *out = acc;
     return 1;
 }
 
-static int parse_add(CalcParser *cp, int depth, int64_t *out) {
-    int64_t acc = 0;
+static int parse_add(CalcParser *cp, int depth, Rat *out) {
+    Rat acc;
     if (!parse_mul(cp, depth, &acc)) return 0;
     while (*cp->p == '+' || *cp->p == '-') {
         char op = *cp->p++;
         if (++cp->ops > CALC_MAX_OPS) return 0;
-        int64_t rhs = 0;
+        Rat rhs;
         if (!parse_mul(cp, depth, &rhs)) return 0;
-        if (op == '+') {
-            if (!add_i64_checked(acc, rhs, &acc)) return 0;
-        } else {
-            if (!sub_i64_checked(acc, rhs, &acc)) return 0;
-        }
+        if (!rat_add(acc, rhs, op == '-', &acc)) return 0;
     }
     *out = acc;
     return 1;
 }
 
-int quip_calc(const char *expr, int64_t *out) {
+static int eval_rat(const char *expr, Rat *out) {
     if (!expr || !*expr || strlen(expr) > CALC_MAX_EXPR_LEN) return 0;
     CalcParser cp = {.p = expr, .ops = 0};
-    int64_t val = 0;
+    Rat val;
     if (!parse_add(&cp, 0, &val) || *cp.p != '\0' || cp.ops == 0) return 0;
     *out = val;
+    return 1;
+}
+
+int quip_calc_fmt(const char *expr, char *buf, int buf_sz) {
+    Rat r;
+    if (!eval_rat(expr, &r)) return 0;
+    return rat_format(r, buf, buf_sz);
+}
+
+int quip_calc(const char *expr, int64_t *out) {
+    if (!out) return 0;
+    Rat r;
+    if (!eval_rat(expr, &r)) return 0;
+    if (r.num == INT64_MIN && r.den == -1) return 0;
+    *out = r.num / r.den;
     return 1;
 }
 
@@ -165,14 +320,121 @@ int quip_parse_call(const char *text, QuipCall *out) {
     return 1;
 }
 
+static int is_digit_c(char c) { return c >= '0' && c <= '9'; }
+static int is_alpha_c(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static char to_lower_c(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+static int msg_has_exact_num(const char *msg, const char *tok, size_t len) {
+    const char *p = msg;
+    while (*p) {
+        if (is_digit_c(*p)) {
+            const char *s = p;
+            while (is_digit_c(*p)) p++;
+            if (*p == '.' && is_digit_c(p[1])) {
+                p++;
+                while (is_digit_c(*p)) p++;
+            }
+            if ((size_t)(p - s) == len && memcmp(s, tok, len) == 0) return 1;
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
+
+static int msg_has_word(const char *msg, const char *word) {
+    size_t wlen = strlen(word);
+    const char *p = msg;
+    while (*p) {
+        if (is_alpha_c(*p)) {
+            const char *s = p;
+            while (is_alpha_c(*p)) p++;
+            if ((size_t)(p - s) == wlen) {
+                size_t i = 0;
+                while (i < wlen && to_lower_c(s[i]) == word[i]) i++;
+                if (i == wlen) return 1;
+            }
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
+
+static int msg_has_any_digit(const char *msg) {
+    for (const char *p = msg; *p; p++) {
+        if (is_digit_c(*p)) return 1;
+    }
+    return 0;
+}
+
+static int num_grounded_by_words(QuipToolKind kind, const char *msg, const char *tok, size_t len) {
+    static const struct { const char *word; const char *num; } kWords[] = {
+        {"zero", "0"}, {"one", "1"}, {"two", "2"}, {"three", "3"}, {"four", "4"},
+        {"five", "5"}, {"six", "6"}, {"seven", "7"}, {"eight", "8"}, {"nine", "9"},
+        {"ten", "10"}, {"eleven", "11"}, {"twelve", "12"}, {"fifteen", "15"},
+        {"twenty", "20"}, {"thirty", "30"}, {"forty", "40"}, {"fifty", "50"},
+        {"sixty", "60"}, {"ninety", "90"}, {"hundred", "100"},
+    };
+    for (size_t i = 0; i < sizeof(kWords) / sizeof(kWords[0]); i++) {
+        if (strlen(kWords[i].num) == len && memcmp(kWords[i].num, tok, len) == 0 &&
+            msg_has_word(msg, kWords[i].word)) {
+            return 1;
+        }
+    }
+    if (len == 2 && memcmp(tok, "45", 2) == 0 &&
+        msg_has_word(msg, "forty") && msg_has_word(msg, "five")) {
+        return 1;
+    }
+    if (kind == QUIP_TOOL_TIMER) {
+        if (len == 1 && tok[0] == '1' && !msg_has_any_digit(msg) &&
+            (msg_has_word(msg, "a") || msg_has_word(msg, "an"))) {
+            return 1;
+        }
+        if (len == 2 && memcmp(tok, "30", 2) == 0 && msg_has_word(msg, "half")) return 1;
+        if (len == 2 && memcmp(tok, "15", 2) == 0 && msg_has_word(msg, "quarter")) return 1;
+    } else if (kind == QUIP_TOOL_CALC) {
+        if (len == 1 && tok[0] == '2' && msg_has_word(msg, "half")) return 1;
+        if (len == 1 && tok[0] == '4' && msg_has_word(msg, "quarter")) return 1;
+    }
+    return 0;
+}
+
+int quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const char *prev_result) {
+    if (!call || !user_msg) return 0;
+    if (call->kind == QUIP_TOOL_TIME) return 1;
+    if (call->kind == QUIP_TOOL_NONE) return 0;
+
+    const char *prev_abs = (prev_result && prev_result[0] == '-') ? prev_result + 1 : prev_result;
+    size_t prev_len = prev_abs ? strlen(prev_abs) : 0;
+
+    int found_any = 0;
+    const char *p = call->arg;
+    while (*p) {
+        if (is_digit_c(*p)) {
+            const char *s = p;
+            while (is_digit_c(*p)) p++;
+            if (*p == '.' && is_digit_c(p[1])) {
+                p++;
+                while (is_digit_c(*p)) p++;
+            }
+            size_t len = (size_t)(p - s);
+            found_any = 1;
+            int ok = msg_has_exact_num(user_msg, s, len) ||
+                     (prev_len == len && len > 0 && memcmp(prev_abs, s, len) == 0) ||
+                     num_grounded_by_words(call->kind, user_msg, s, len);
+            if (!ok) return 0;
+        } else {
+            p++;
+        }
+    }
+    return found_any;
+}
+
 void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolHooks *hooks) {
     if (buf_sz <= 0) return;
     if (call->kind == QUIP_TOOL_CALC) {
-        int64_t val = 0;
-        if (quip_calc(call->arg, &val)) {
-            snprintf(buf, (size_t)buf_sz, "%lld", (long long)val);
-            return;
-        }
+        if (quip_calc_fmt(call->arg, buf, buf_sz)) return;
     } else if (call->kind == QUIP_TOOL_TIME) {
         struct tm now_tm;
         if (hooks && hooks->fixed_now) {
