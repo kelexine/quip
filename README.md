@@ -63,7 +63,7 @@ python -m quip.eval --ckpt runs/sft/best.pt --tokenizer data/tokenizer.json
 python -m quip.export_c --ckpt runs/sft/best.pt --tokenizer data/tokenizer.json --out quip-1m.qbin
 ```
 
-For Kaggle GPU runs, use [`notebooks/kaggle_train.ipynb`](notebooks/kaggle_train.ipynb). Re-running `quip.train` resumes automatically from `last.pt`; set `PRETRAIN_DIR` to fine-tune directly from an existing `pretrain/best.pt` + `tokenizer.json`.
+For cloud GPU runs, use [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) (Google Colab, L4 recommended, optional Google Drive checkpoint persistence) or [`notebooks/kaggle_train.ipynb`](notebooks/kaggle_train.ipynb) (Kaggle). Re-running `quip.train` resumes automatically from `last.pt`; set `PRETRAIN_DIR` to fine-tune directly from an existing `pretrain/best.pt` + `tokenizer.json`.
 
 ### Run inference & benchmarks
 
@@ -90,7 +90,7 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
   - `curated/` — Hand-crafted JSONL dialogue and tool-calling examples.
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
-  - `notebooks/` — Kaggle training notebook.
+  - `notebooks/` — Google Colab and Kaggle training notebooks.
   - `tests/` — Python unit, pipeline, and parity tests.
 
 ## Contributing
