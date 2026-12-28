@@ -29,14 +29,17 @@ model-index:
           name: Tool Calling & Conversational Routing
         dataset:
           type: quip-eval
-          name: Quip-1M Greedy Eval Suite (22 prompts)
+          name: Quip-1M Greedy Eval Suite (22 single-turn + 2 multi-turn prompts)
         metrics:
           - type: accuracy
-            value: 63.6
-            name: Full Suite Exact Match (14/22)
-          - type: accuracy
             value: 100.0
-            name: Core Infix Calc, Time, s/m Timers & Abstention (10/10)
+            name: Full Eval Suite Exact Match (24/24)
+          - type: accuracy
+            value: 87.5
+            name: Calc Stress Sweep Exact Args, 1-8 Digits (630/720; 100% on 1-6 Digits)
+          - type: accuracy
+            value: 76.0
+            name: Timer Stress Sweep Exact Args, Units + Abbrs + Typos (73/96; 100% Tool Routing)
 ---
 
 # Quip-1M
@@ -58,7 +61,7 @@ Quip-1M is an edge-sized hybrid language model trained from scratch with native 
 | **Architecture** | Hybrid looped transformer (`4 KDA + 2 GQA`, 2 loops = 12 effective layers) with AttnRes depth attention, mHC doubly-stochastic residual mixing, and tied factorized embeddings — scaled from [USTM-1](https://github.com/Mingaycat/USTM-1) (Apache-2.0) |
 | **Total parameters** | `1,008,116` |
 | **Precision / Quantization** | Native MXFP4 (`E2M1` + `E8M0` block-32) weights, INT8 per-token activations (W4A8 QAT), FP16 adapters/norms |
-| **Packed binary size** | `585,040 B` (`571.3 KiB`, `quip-1m.qbin` — weights + tokenizer) |
+| **Packed binary size** | `585,081 B` (`571.4 KiB`, `quip-1m.qbin` — weights + tokenizer) |
 | **Runtime KV + recurrent state** | `658.0 KiB` (at `max_seq_len = 256`) |
 | **Vocabulary** | `1,536` byte-level BPE tokens (`7` special protocol tokens: `<\|pad\|>`, `<\|bos\|>`, `<\|e\|>`, `<\|u\|>`, `<\|a\|>`, `<\|t\|>`, `<\|r\|>`) |
 | **Context length** | `256` tokens |
@@ -85,8 +88,8 @@ Quip-1M is an edge-sized hybrid language model trained from scratch with native 
 
 | File | Size | Description |
 |---|---:|---|
-| [`quip-1m.qbin`](quip-1m.qbin) | `571 KiB` | Self-contained packed W4A8 MXFP4 model + BPE tokenizer for native Rust / C11 inference |
-| [`tokenizer.json`](tokenizer.json) | `96 KiB` | HuggingFace `tokenizers` BPE tokenizer |
+| [`quip-1m.qbin`](quip-1m.qbin) | `571.4 KiB` | Self-contained packed W4A8 MXFP4 model + BPE tokenizer for native Rust / C11 inference (`v0.3.0`) |
+| [`tokenizer.json`](tokenizer.json) | `95.7 KiB` | HuggingFace `tokenizers` BPE tokenizer |
 | [`config.json`](config.json) | `~0.5 KiB` | Model architecture and quantization metadata |
 | [`sft/best.pt`](sft/best.pt) | `8.4 MiB` | Fine-tuned PyTorch checkpoint (with optimizer/scaler state) |
 | [`pretrain/best.pt`](pretrain/best.pt) | `8.4 MiB` | Base pretrained PyTorch checkpoint (before SFT) |
@@ -109,32 +112,45 @@ Measured single-threaded on **Intel Core i5-8365U @ 1.60 GHz** (Linux, `x86_64` 
 - Both engines produce **byte-for-byte identical** BPE token IDs, logits, and greedy rollouts (`diff -u` on `-P` parity dumps is empty).
 - Both engines also include AArch64 NEON kernels for Android / ARM64 devices and a portable scalar fallback.
 
-### Tool-Calling & Routing Evaluation (Greedy, `temp = 0.0`)
+### Tool-Calling & Routing Evaluation (v0.3.0, Greedy, `temp = 0.0`)
 
-Evaluated directly on `quip-1m.qbin` using the native W4A8 MXFP4 engine across 22 single-turn prompts:
+Evaluated directly on `quip-1m.qbin` (`v0.3.0`) using the native W4A8 MXFP4 engine across 22 single-turn + 2 multi-turn prompts (Rust and C11 engines produce byte-for-byte identical outputs):
 
 | Category | Exact Match | Notes |
 |---|---:|---|
 | Core infix arithmetic & div-by-zero (`47*83`, `123+456`, `-12+30`, `9*1234`, `10/0`) | **5 / 5** | `100%` exact tool syntax + result |
+| Prefix-verb arithmetic (`add`, `subtract 5 from 20`, `multiply`, `divide`) | **4 / 4** | `100%` exact operand order + result |
+| Multi-op precedence & parentheses (`2+2*3`, `(10+5)*4`) | **2 / 2** | `100%` exact precedence & grouping |
 | Clock (`what time is it?`) | **1 / 1** | `100%` exact |
-| Seconds & minutes timers (`5 minutes`, `30 seconds`) | **2 / 2** | `100%` exact |
-| Prefix-verb arithmetic (`add`, `subtract`, `multiply`, `divide`) | **1 / 4** | SFT update in progress |
-| Multi-op precedence & parentheses (`2+2*3`, `(10+5)*4`) | **0 / 2** | SFT update in progress |
-| Hours & natural-language timers (`2 hours`, `an hour`, `half an hour`) | **0 / 3** | SFT update in progress |
+| Timers: seconds, minutes, hours & natural language (`5m`, `30s`, `2h`, `an hour`, `half an hour`) | **5 / 5** | `100%` exact |
 | Chat / OOD tool abstention (`hi`, `who won the world cup`, etc.) | **5 / 5** | Zero spurious tool calls |
-| **Full 22-prompt suite** | **14 / 22 (63.6%)** | Current baseline checkpoint; updated weights will be pushed after ongoing SFT completes |
+| Multi-turn arithmetic follow-up (`what is 12 * 12?` -> `now add 6`) | **2 / 2** | `calc(12*12) -> 144`, `calc(144+6) -> 150` |
+| **Full 24-prompt eval suite** | **24 / 24 (100.0%)** | Up from `14 / 22 (63.6%)` in `v0.2.0` |
+
+#### Seeded Stress Sweep (`scripts/engine_sweep.py`, 816 prompts, greedy, seed 7)
+
+| Suite | Tool Routing | Exact Args | Breakdown |
+|---|---:|---:|---|
+| **Calc (`720` prompts, 1–8 digits, random & round)** | **100.0% (720/720)** | **87.5% (630/720)** | **1–6 digits: `100.0%` (528/528)**; unseen 7d: `90.6%` (87/96); unseen 8d: `15.6%` (15/96); random `87.8%` vs round `87.2%` |
+| **Timer (`96` prompts, `s`/`m`/`h`, abbrs & typos)** | **100.0% (96/96)** | **76.0% (73/96)** | `s`: **`100.0%`** (24/24); clean `m`: **`95.8%`** (23/24); `m` typos: `66.7%` (16/24); `h`: `41.7%` (10/24, misses mostly `n >= 30` hours) |
 
 #### Sample Greedy Outputs
 
 ```text
 You: what is 47 times 83?
-Quip: [tool calc(47*83) -> 3901] 3901. You are welcome.
+Quip: [tool calc(47*83) -> 3901] 3901. You could have counted.
+
+You: subtract 5 from 20
+Quip: [tool calc(20-5) -> 15] 15. See you in a geological era.
+
+You: compute (10 + 5) * 4
+Quip: [tool calc((10+5)*4) -> 60] 60. You could have counted.
 
 You: what is 10 divided by 0?
-Quip: [tool calc(10/0) -> error] Error. Not even my calculator wants to touch that.
+Quip: [tool calc(10/0) -> error] Nice try. Division by zero is still illegal.
 
-You: set a timer for 5 minutes
-Quip: [tool timer(5m) -> 300] Set for 300 seconds. I will try to care when it rings.
+You: half an hour timer
+Quip: [tool timer(30m) -> 1800] 1800 seconds. Hope it was worth the setup.
 
 You: who won the world cup
 Quip: I have one million parameters. Lower your hopes.
@@ -144,9 +160,9 @@ Quip: I have one million parameters. Lower your hopes.
 
 ## Training Details
 
-- **Pretraining:** `20,000` steps (`batch_size = 128`, `seq_len = 256`) on `800,000` [SODA](https://huggingface.co/datasets/allenai/soda) dialogues + `200,000` synthetic tool/chat conversations using `HybridMuonAdamW` (Muon on 2D hidden matrices, AdamW on embeddings/norms/gates) with MXFP4 W4A8 QAT enabled after `2,000` float warmup steps.
-- **Fine-tuning (SFT):** Assistant-only loss masking (`ignore_index = -100` on user prompts and tool results) with MXFP4 QAT active from step 0 (`lr = 5e-4`, `muon_lr = 2e-3`).
-- **Hardware:** Single NVIDIA Tesla T4 (16 GB VRAM) on Kaggle.
+- **Pretraining (`v0.3.0`):** `25,000` steps (`batch_size = 128`, `seq_len = 256`) on `800,000` [SODA](https://huggingface.co/datasets/allenai/soda) dialogues + `200,000` repeat-capped (`MAX_PROMPT_REPEATS = 20`) synthetic tool/chat conversations + `900` curated exchanges (`curated_repeat = 3`), using `HybridMuonAdamW` with MXFP4 W4A8 QAT enabled after `2,500` float warmup steps.
+- **Fine-tuning (SFT):** `5,000` steps with assistant-only loss masking (`ignore_index = -100` on user prompts and tool results) on `200,000` synthetic conversations + `900` curated exchanges (`curated_repeat = 12`, `SFT_SODA = 0`) with MXFP4 QAT active from step 0 (`lr = 5e-4`, `muon_lr = 2e-3`, `warmup = 150`).
+- **Hardware:** Google Colab GPU (native `bf16` + `torch.compile`).
 
 ---
 
@@ -192,16 +208,17 @@ Quip-1M uses single-token protocol markers:
 ```
 
 Supported tools:
-- `calc <expr>` — bounded `int64` arithmetic (`+`, `-`, `*`, `/`, unary `-`, `(...)`)
+- `calc <expr>` — bounded checked-`int64` exact-rational arithmetic (`+`, `-`, `*`, `/`, unary `-`, `(...)`, decimal literals) formatted as exact integers or rounded half-away-from-zero to 4 trimmed decimal places (`1000/9000 -> 0.1111`), 32-bit ARM safe
 - `time` — local `HH:MM` wall clock
 - `timer <N><s|m|h>` — duration in seconds returned to the model (hookable to host schedulers / Android `AlarmManager`)
+- **Engine-side grounding guard:** Native Rust, C11, and PyTorch chat drivers verify every numeric literal in `calc`/`timer` tool calls against the user's message, previous tool result, or known word-number phrases, rejecting truncated/hallucinated arguments as `"error"` before execution.
 
 ---
 
 ## Limitations & Intended Use
 
 - **Scope:** Designed for deterministic local tool routing (`calc`, `time`, `timer`) and brief banter on constrained hardware—not general factual knowledge, coding, or long-form reasoning.
-- **Current checkpoint gaps:** Prefix-verb math phrasings (`subtract 5 from 20`), multi-operator precedence (`(10 + 5) * 4`), hour/natural-word timers, and strict persona consistency on open-ended OOD chat are actively being improved in the next SFT update.
+- **Known `v0.3.0` weight edge cases:** Trained before 8-digit calc expansion and 4-decimal reply training (`85ee030`/`9d1dc81`), so `v0.3.0` weights drop digits on some 7–8 digit operands (caught by the engine grounding guard), map large hour timers (`n >= 30`) to minutes, and may drop the leading `0.` when repeating fractional `calc` results in prose; all three are already addressed in the training pipeline for the next checkpoint.
 - **ASCII focus:** The 1,536-token BPE vocabulary is English/ASCII-oriented; non-ASCII text may drop bytes in the compact native tokenizer.
 - **Short context:** Fixed `256`-token sliding context window; the native chat session automatically resets context when headroom runs low.
 
