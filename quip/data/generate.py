@@ -217,16 +217,16 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     return ask, expr
 
 
-def _make_calc_turn(rng: random.Random, prev_val: int | None = None) -> tuple[str, int | None]:
+def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
     op = rng.choice(list(OP_WORDS))
     expr: str | None = None
     if prev_val is not None and rng.random() < 0.65:
-        a = prev_val
+        a_str = prev_val
         b = _pick_operand(rng, max_digits=3)
         if op == "/" and b == 0:
             b = rng.randint(2, 9)
         ask = rng.choice(persona.CALC_FOLLOWUP[op]).format(b=b)
-        expr = f"{a}{op}{b}"
+        expr = f"{a_str}{op}{b}"
     else:
         style = rng.random()
         if style < 0.12:
@@ -251,11 +251,11 @@ def _make_calc_turn(rng: random.Random, prev_val: int | None = None) -> tuple[st
 
     call = Call("calc", expr)
     pool = persona.REPLIES["calc"]
-    out_val: int | None = None
+    out_val: str | None = None
     try:
-        out_val = calculate(call.arg)
-        result = str(out_val)
-        pool = _result_pool(rng, persona.calc_special(out_val), "calc")
+        result = calculate(call.arg)
+        out_val = result
+        pool = _result_pool(rng, persona.calc_special(result), "calc")
     except CalcError:
         result, pool = "error", persona.REPLIES["calc_error"]
     turn = (f"<|u|>{_noisy(rng, ask)}<|a|>{format_call(call)}"
@@ -309,7 +309,7 @@ def _make_compound_turn(rng: random.Random) -> str:
 
 
 def make_turn(rng: random.Random, kind: str | None = None,
-              prev_calc: int | None = None) -> tuple[str, int | None]:
+              prev_calc: str | None = None) -> tuple[str, str | None]:
     kind = kind or rng.choices(KINDS, WEIGHTS)[0]
     if kind == "chat":
         asks, answers = banter.INTENTS[rng.choice(list(banter.INTENTS))]
@@ -352,7 +352,7 @@ def make_conversation(rng: random.Random, n_turns: int | None = None,
     if first_kind == "name":
         return _make_name_arc(rng)
     parts: list[str] = []
-    prev_calc: int | None = None
+    prev_calc: str | None = None
     for i in range(turns):
         k = first_kind if i == 0 else None
         if i > 0 and prev_calc is not None and rng.random() < 0.35:

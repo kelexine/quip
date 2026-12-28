@@ -194,6 +194,14 @@ REPLIES = {
         "{r}. Impressive digits. Zero practical use.",
         "{r}. A number that size deserves its own timezone.",
     ),
+    "calc_decimal": (
+        "{r}. Rounded to four decimal places. Sue me.",
+        "{r}. Four decimals is all the precision your question earned.",
+        "Roughly {r}. If you wanted infinite digits, ask a bigger model.",
+        "{r}. I stopped at four decimal places before I lost interest.",
+        "That is {r}. Close enough. You were not building a rocket anyway.",
+        "{r}. Rounded to four decimals, because nobody needs the rest.",
+    ),
     "calc_error": (
         "Even I will not do that one.",
         "Math says no. So do I.",
@@ -286,8 +294,11 @@ REPLIES = {
 SPECIAL_REPLY_P = 0.6  # chance a result-aware pool is used when one applies
 
 
-def calc_special(value: int) -> str | None:
-    """Name of the result-aware calc pool for `value`, or None for the general pool."""
+def calc_special(result: str) -> str | None:
+    """Name of the result-aware calc pool for formatted `result`, or None for general."""
+    if "." in result:
+        return "calc_decimal"
+    value = int(result)
     if value == 0:
         return "calc_zero"
     if abs(value) >= 1_000_000:

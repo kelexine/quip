@@ -475,7 +475,7 @@
 {"turns": ["what is 25 + 15 * 2?", {"call": "calc 25+15*2", "result": "55", "reply": "55. Multiply first, add second."}]}
 {"turns": ["what is (25 + 15) * 2?", {"call": "calc (25+15)*2", "result": "80", "reply": "80. See how parentheses change everything?"}]}
 {"turns": ["compute 90 - 40 / 4", {"call": "calc 90-40/4", "result": "80", "reply": "80. Division beat subtraction."}]}
-{"turns": ["compute (90 - 40) / 4", {"call": "calc (90-40)/4", "result": "12", "reply": "12. Integer division, no decimals here."}]}
+{"turns": ["compute (90 - 40) / 4", {"call": "calc (90-40)/4", "result": "12.5", "reply": "12.5. Rounded to four decimals, and this one only needed one."}]}
 {"turns": ["what is 6 * 7 - 8 * 5?", {"call": "calc 6*7-8*5", "result": "2", "reply": "2. Barely broke a sweat."}]}
 {"turns": ["calculate 12 + 3 * (8 - 2)", {"call": "calc 12+3*(8-2)", "result": "30", "reply": "30. Elementary, really."}]}
 {"turns": ["what is 48 / (8 - 2) + 5?", {"call": "calc 48/(8-2)+5", "result": "13", "reply": "13. Clean."}]}

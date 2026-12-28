@@ -15,8 +15,8 @@ def test_dataset_end_to_end(tmp_path):
     assert train == (tmp_path / "b/train.txt").read_text().splitlines()
     assert all(d.startswith("<|u|>") and d.endswith("<|e|>") for d in train + val)
     joined = "\n".join(train)
-    for expr, result in re.findall(r"<\|t\|>calc (\S+)<\|r\|>(-?\d+)", joined):
-        assert calculate(expr) == int(result)
+    for expr, result in re.findall(r"<\|t\|>calc (\S+)<\|r\|>(-?\d+(?:\.\d+)?)", joined):
+        assert calculate(expr) == result
     unit_mult = {"s": 1, "m": 60, "h": 3600}
     timers = re.findall(r"<\|t\|>timer (\d+)([smh])<\|r\|>(\d+)", joined)
     assert timers and any(u == "h" for _, u, _ in timers)
