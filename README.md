@@ -13,7 +13,7 @@ Quip-1M is an edge-sized conversational model (`calc`, `time`, and `timer` tools
 - **Built-in tool calling:** Bounded `int64` calculator (operator precedence, parentheses, unary negation, overflow checks), local wall-clock `time`, and `s`/`m`/`h` `timer` hooks.
 - **Native Rust engine (`rust_engine/`):** Standalone pure-Rust crate (`rlib`, `cdylib`, `staticlib`, and `quip` CLI) with AVX2+FMA, AArch64 NEON, scalar fallback, and a panic-safe C-ABI ([`rust_engine/include/quip_ffi.h`](rust_engine/include/quip_ffi.h)).
 - **Native C11 engine (`c_engine/`):** Zero-dependency C11 static library (`libquip.a`, [`c_engine/quip_chat.h`](c_engine/quip_chat.h)) and CLI runner with AVX2, NEON, and 32-bit ARM support.
-- **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (679 hand-crafted 1–3 turn exchanges), [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0), and optional [Multi-Sarcasm](https://huggingface.co/datasets/Dalilame/Multi-Sarcasm) (CC BY 4.0, Mekhzoumi et al., 2026).
+- **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (900 hand-crafted 1–3 turn exchanges) and [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0).
 
 ## Installation
 
@@ -46,14 +46,14 @@ make test
 ### Build data, train, evaluate & export
 
 ```bash
-# 1. Pretrain corpus + tokenizer
+# 1. Pretrain corpus + tokenizer (set HF_TOKEN optionally for faster SODA downloads)
 python -m quip.data.build --out data
 python -m quip.tokenizer --data data
 python -m quip.train --data data --out runs/pretrain --compile
 
 # 2. SFT corpus + fine-tuning
 python -m quip.data.build --out sft_data --synthetic 200000 --soda 0 \
-    --curated curated/quip_curated.jsonl --curated-repeat 15 --seed 7
+    --curated curated/quip_curated.jsonl --curated-repeat 12 --seed 7
 python -m quip.tokenizer --data sft_data --use data/tokenizer.json
 python -m quip.train --data sft_data --out runs/sft --sft --compile \
     --init runs/pretrain/best.pt --steps 2500 --lr 5e-4 --muon-lr 2e-3 --warmup 100 --qat-start 0
