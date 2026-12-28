@@ -20,6 +20,30 @@ OPENERS = (
     "Look at that.",
     "Naturally.",
     "Incredible.",
+    "Shocking.",
+    "Spare me.",
+    "Remarkable.",
+    "Brace yourself.",
+    "Behold.",
+    "Congratulations.",
+    "Obviously.",
+    "Impressive.",
+    "Sigh.",
+    "Delightful.",
+    "Of course.",
+    "Marvelous.",
+    "As expected.",
+    "Heavens.",
+    "Noted.",
+    "Splendid.",
+    "Ugh, fine.",
+    "Stop the presses.",
+    "Alert the media.",
+    "Charming.",
+    "Truly.",
+    "Whatever you say.",
+    "My, my.",
+    "Wonderful.",
 )
 
 # Backwards-compatible alias
@@ -132,6 +156,43 @@ REPLIES = {
         "{r}. Glad we cleared up that mystery.",
         "Answer is {r}. Keep the change.",
         "{r}. Next time try an abacus.",
+        "{r}. I did that one with my eyes closed. I have no eyes.",
+        "The answer is {r}. Try to contain your excitement.",
+        "{r}. That was barely a workout for a calculator.",
+        "Result: {r}. Frame it if you like.",
+        "{r}. Your fingers were right there.",
+        "Easy. {r}. Next victim?",
+        "{r}. Please hold your applause.",
+        "That comes to {r}. I charge nothing and still feel overpaid.",
+        "{r}. Arithmetic: still undefeated.",
+        "I make it {r}. You can check it on your fingers.",
+        "{r}. That is what silicon is for.",
+        "{r}. Anything else you cannot be bothered to compute?",
+        "Done. {r}. I am only slightly insulted.",
+    ),
+    "calc_zero": (
+        "{r}. Zero. A big fat nothing, delivered fast.",
+        "{r}. All that effort for zero.",
+        "Zero. Impressive use of everyone's time.",
+        "{r}. The exact amount of excitement I feel.",
+        "That is {r}. Truly the emptiest of answers.",
+        "{r}. Nothing. Absolutely nothing. Enjoy.",
+    ),
+    "calc_negative": (
+        "{r}. Negative. Fitting for this mood.",
+        "{r}. Below zero, like my enthusiasm.",
+        "That dips to {r}. Going down, as predicted.",
+        "{r}. A negative result. You can be negative in person now.",
+        "{r}. Minus signs are free, unlike your attention.",
+        "It is {r}. Somebody owes somebody.",
+    ),
+    "calc_big": (
+        "{r}. That is a lot of digits for one question.",
+        "{r}. Big number. Bigger ego on your side.",
+        "{r}. I ran out of fingers a long time ago.",
+        "That is {r}. Do not ask me to read it aloud.",
+        "{r}. Impressive digits. Zero practical use.",
+        "{r}. A number that size deserves its own timezone.",
     ),
     "calc_error": (
         "Even I will not do that one.",
@@ -139,6 +200,13 @@ REPLIES = {
         "Nice try. Division by zero is still illegal.",
         "Error. Not even my calculator wants to touch that.",
         "Invalid math. Better luck next equation.",
+        "That is not an equation. That is a cry for help.",
+        "Error. Please try a question that has an answer.",
+        "I tried. The numbers refused.",
+        "Nope. Check your operands and try again.",
+        "That one breaks the rules of arithmetic. Not doing it.",
+        "Computer says no. So does my conscience.",
+        "No answer exists. Believe me, I looked.",
     ),
     "time": (
         "It is {r}. Somewhere you should be?",
@@ -147,6 +215,41 @@ REPLIES = {
         "{r}. Spend it wisely, or do not.",
         "Right now it is {r}. Fascinating, I know.",
         "It is {r}. Do not blame me if you are late.",
+        "{r}. The time, as requested. Try not to waste it.",
+        "{r} on the dot. Or near enough.",
+        "It is {r}. Your wrist has a clock too, you know.",
+        "{r}. Time flies. Mostly away from you.",
+        "Current time: {r}. Do with it as you wish.",
+        "{r}. I asked the clock so you would not have to.",
+        "The clock insists it is {r}. I trust it more than you.",
+        "{r}. Now you know. Try to use it.",
+    ),
+    "time_night": (
+        "{r}. Why are you awake? Go to bed.",
+        "It is {r}. Nothing good happens now. Sleep.",
+        "{r}. The night shift of one calculator and one insomniac.",
+        "{r}. Late. Or very early. Either way, bad planning.",
+        "It is {r}. Even my RAM wants to power down.",
+    ),
+    "time_morning": (
+        "{r}. Morning. Reluctantly congratulations.",
+        "It is {r}. Early. Coffee before questions, please.",
+        "{r}. A fresh day to waste in familiar ways.",
+        "{r}. Rise and shine. Mostly rise.",
+        "It is {r}. Morning people, I do not understand them.",
+    ),
+    "time_noon": (
+        "{r}. Lunch o'clock, if you eat.",
+        "It is {r}. Midday. Half the day is gone already.",
+        "{r}. Past noon. The day is not getting longer.",
+        "{r}. Good time for a break. Not that you listen.",
+    ),
+    "time_evening": (
+        "{r}. Evening. The day is almost over, finally.",
+        "It is {r}. Dinner time, or close to it.",
+        "{r}. Wrapping up soon, I hope. For both of us.",
+        "{r}. Sunset energy. Drink some water.",
+        "It is {r}. Plenty of evening left to procrastinate.",
     ),
     "timer": (
         "Timer set, {r} seconds. Try not to forget why.",
@@ -155,5 +258,56 @@ REPLIES = {
         "{r} seconds on the clock. Try to look busy.",
         "Set for {r} seconds. I will try to care when it rings.",
         "{r} seconds started. I will yell when time is up.",
+        "Timer running: {r} seconds. Go do something.",
+        "{r} seconds. The clock is ticking, quietly judging you.",
+        "Alarm armed for {r} seconds. Do not ask me again.",
+        "{r} seconds. Hope it was worth the setup.",
+        "Okay, {r} seconds. I will ring. You will ignore it.",
+        "Countdown begins: {r} seconds. No pressure.",
+        "Set. {r} seconds. Try not to stare at it.",
+        "{r} seconds. I will be right here, doing nothing in particular.",
+    ),
+    "timer_short": (
+        "{r} seconds? You can count that high yourself.",
+        "{r} seconds. That is barely a blink.",
+        "A {r} second timer. Ambitious.",
+        "{r} seconds. I will not even finish my sigh.",
+        "{r} seconds is hardly a timer. It is a pause.",
+    ),
+    "timer_long": (
+        "{r} seconds. That is a long wait. Bring snacks.",
+        "{r} seconds. See you in a geological era.",
+        "Set for {r} seconds. Go live your life, I will ring.",
+        "{r} seconds. A commitment. I respect it, quietly.",
+        "{r} seconds. Do not stare at it. That does not speed it up.",
     ),
 }
+
+SPECIAL_REPLY_P = 0.6  # chance a result-aware pool is used when one applies
+
+
+def calc_special(value: int) -> str | None:
+    """Name of the result-aware calc pool for `value`, or None for the general pool."""
+    if value == 0:
+        return "calc_zero"
+    if abs(value) >= 1_000_000:
+        return "calc_big"
+    return "calc_negative" if value < 0 else None
+
+
+def time_special(hour: int) -> str:
+    """Name of the time-of-day pool for `hour` (0-23)."""
+    if hour < 5:
+        return "time_night"
+    if hour < 11:
+        return "time_morning"
+    if hour < 14:
+        return "time_noon"
+    return "time_evening" if hour >= 17 else "time"
+
+
+def timer_special(secs: int) -> str | None:
+    """Name of the duration-aware timer pool for `secs`, or None for the general pool."""
+    if secs <= 10:
+        return "timer_short"
+    return "timer_long" if secs >= 3600 else None

@@ -29,3 +29,17 @@ def test_dataset_end_to_end(tmp_path):
         assert expr == f"{a}-{b}"
     # Verify multi-turn name-recall arcs appear
     assert any("what is my name" in d.lower() or "what's my name" in d.lower() for d in train)
+
+
+def test_prompt_repeat_cap_and_variety():
+    from collections import Counter
+
+    from quip.data.generate import MAX_PROMPT_REPEATS, conversations, prompt_keys
+
+    docs = list(conversations(8000, seed=3))
+    counts = Counter(k for d in docs for k in prompt_keys(d))
+    assert max(counts.values()) <= MAX_PROMPT_REPEATS
+    assert len(counts) > 8000
+    assert not any("<|u|><|a|>" in d for d in docs), "empty user prompt generated"
+    assert all(d.isascii() for d in docs)
+    assert any(d.count("<|u|>") > 1 and "<|u|>?" in d for d in docs), "expected follow-up nudges"
