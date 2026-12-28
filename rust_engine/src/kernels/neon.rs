@@ -177,11 +177,7 @@ unsafe fn quant4_neon(
 /// `mxfp4_matvec_neon` consumes lo/hi nibbles directly without per-block `vzipq_u8`.
 #[target_feature(enable = "neon")]
 #[inline]
-unsafe fn quantize_act_i8_deinterleaved_neon(
-    x: &[f32],
-    xq: &mut [i8],
-    blks_per_row: usize,
-) -> f32 {
+unsafe fn quantize_act_i8_deinterleaved_neon(x: &[f32], xq: &mut [i8], blks_per_row: usize) -> f32 {
     let xp = x.as_ptr();
     let xqp = xq.as_mut_ptr();
     let mut vmax0 = vdupq_n_f32(1e-8);

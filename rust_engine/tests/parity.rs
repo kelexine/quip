@@ -234,7 +234,8 @@ fn check_c_parity_on_qbin(qbin: &Path, c_bin: &Path, prompts: &[&str]) {
 #[test]
 fn c_engine_exact_parity_on_synthetic_and_real_qbin() {
     let c_bin = c_binary_path();
-    let synth_path = std::env::temp_dir().join(format!("quip_synth_parity_{}.qbin", std::process::id()));
+    let synth_path =
+        std::env::temp_dir().join(format!("quip_synth_parity_{}.qbin", std::process::id()));
     std::fs::write(&synth_path, build_synthetic_qbin()).expect("write synthetic qbin");
     if c_bin.exists() {
         check_c_parity_on_qbin(
@@ -320,7 +321,8 @@ fn malformed_qbin_rejected_safely() {
 
 #[test]
 fn ffi_round_trip_cancel_and_null_safety() {
-    let synth_path = std::env::temp_dir().join(format!("quip_synth_ffi_{}.qbin", std::process::id()));
+    let synth_path =
+        std::env::temp_dir().join(format!("quip_synth_ffi_{}.qbin", std::process::id()));
     std::fs::write(&synth_path, build_synthetic_qbin()).expect("write synthetic qbin");
 
     // SAFETY: exercising C-ABI with valid pointers and intentional null probes.
@@ -389,7 +391,10 @@ fn ffi_round_trip_cancel_and_null_safety() {
         col.cancel_handle = handle;
         let mut cancel_stats = QuipTurnStats::default();
         let st2 = quip_ffi_chat_turn(handle, c"hi again".as_ptr(), &cb, &mut cancel_stats);
-        assert!(matches!(st2, QuipChatStatus::Ok | QuipChatStatus::OkAfterReset));
+        assert!(matches!(
+            st2,
+            QuipChatStatus::Ok | QuipChatStatus::OkAfterReset
+        ));
         assert!(cancel_stats.decode_steps <= 1);
 
         let mut sess = QuipSessionStats::default();
