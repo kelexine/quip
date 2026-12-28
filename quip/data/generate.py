@@ -90,8 +90,30 @@ def _wrap(rng: random.Random, text: str) -> str:
     return text + tail
 
 
+VOWELS = "aeiou"
+
+
+def _mutate_word(rng: random.Random, w: str) -> str:
+    """Apply one swap, deletion, vowel substitution, or inner vowel insertion."""
+    mode = rng.randrange(4)
+    if mode == 0:
+        k = rng.randint(1, len(w) - 3)
+        return w[:k] + w[k + 1] + w[k] + w[k + 2:]
+    if mode == 1:
+        k = rng.randint(1, len(w) - 2)
+        return w[:k] + w[k + 1:]
+    if mode == 2:
+        v_idx = [j for j in range(1, len(w) - 1) if w[j].lower() in VOWELS]
+        if v_idx:
+            k = rng.choice(v_idx)
+            rep = rng.choice([v for v in VOWELS if v != w[k].lower()])
+            return w[:k] + rep + w[k + 1:]
+    k = rng.randint(1, len(w) - 1)
+    return w[:k] + rng.choice(VOWELS) + w[k:]
+
+
 def _typo(rng: random.Random, text: str) -> str:
-    """Swap two inner letters or drop one inner letter in a single long word."""
+    """Inject one realistic inner typo in a single long word."""
     if rng.random() >= TYPO_P:
         return text
     words = text.split(" ")
@@ -99,8 +121,7 @@ def _typo(rng: random.Random, text: str) -> str:
     if not idx:
         return text
     i = rng.choice(idx)
-    w, k = words[i], rng.randint(1, len(words[i]) - 3)
-    words[i] = (w[:k] + w[k + 1] + w[k] + w[k + 2:]) if rng.random() < 0.5 else (w[:k] + w[k + 1:])
+    words[i] = _mutate_word(rng, words[i])
     return " ".join(words)
 
 
@@ -142,17 +163,22 @@ def _noisy(rng: random.Random, text: str, allow_punct: bool = False) -> str:
     return text
 
 
-OPERAND_MAX_DIGITS = 6
+OPERAND_MAX_DIGITS = 8
 ROUND_OPERAND_P = 0.20  # trailing-zero operands (90000) are where tiny models drop digits
 NEGATIVE_OPERAND_P = 0.15
+TIMER_MAX_SECS = 120
+TIMER_MAX_MINS = 120
+TIMER_MAX_HOURS = 24
 
 
 def _pick_operand(rng: random.Random, max_digits: int = OPERAND_MAX_DIGITS) -> int:
     digits = rng.randint(1, max_digits)
-    if digits > 1 and rng.random() < ROUND_OPERAND_P:
-        val = rng.randint(1, 9) * 10 ** rng.randint(1, digits - 1)
+    if digits == 1:
+        val = rng.randrange(10)
+    elif rng.random() < ROUND_OPERAND_P:
+        val = rng.randint(1, 9) * 10 ** (digits - 1)
     else:
-        val = rng.randrange(10**digits)
+        val = rng.randint(10 ** (digits - 1), 10**digits - 1)
     if val != 0 and rng.random() < NEGATIVE_OPERAND_P:
         val = -val
     return val
@@ -240,22 +266,23 @@ def _make_calc_turn(rng: random.Random, prev_val: int | None = None) -> tuple[st
 def _make_timer_turn(rng: random.Random) -> str:
     template = rng.choice(TIMER_TEMPLATES)
     r = rng.random()
-    if r < 0.30:
+    if r < 0.25:
         dur, arg, secs = rng.choice(WORD_TIMERS)
     else:
         u_roll = rng.random()
-        if u_roll < 0.40:
-            n, base, code, mult = rng.randint(1, 90), "second", "s", 1
-        elif u_roll < 0.80:
-            n, base, code, mult = rng.randint(1, 90), "minute", "m", 60
+        if u_roll < 0.38:
+            n, base, code, mult = rng.randint(1, TIMER_MAX_SECS), "second", "s", 1
+        elif u_roll < 0.78:
+            n, base, code, mult = rng.randint(1, TIMER_MAX_MINS), "minute", "m", 60
         else:
-            n, base, code, mult = rng.randint(1, 12), "hour", "h", 3600
+            n, base, code, mult = rng.randint(1, TIMER_MAX_HOURS), "hour", "h", 3600
         abbr = rng.random()
-        if abbr < 0.15:
+        if abbr < 0.12:
             dur = f"{n}{code}"
-        elif abbr < 0.28:
+        elif abbr < 0.40:
             short = {"s": "sec", "m": "min", "h": "hr"}[code]
-            dur = f"{n} {short}" if n == 1 else f"{n} {short}s"
+            unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
+            dur = f"{n} {unit}"
         else:
             dur = f"{n} {base}" if n == 1 else f"{n} {base}s"
         arg, secs = f"{n}{code}", n * mult

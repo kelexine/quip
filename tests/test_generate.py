@@ -43,3 +43,33 @@ def test_prompt_repeat_cap_and_variety():
     assert not any("<|u|><|a|>" in d for d in docs), "empty user prompt generated"
     assert all(d.isascii() for d in docs)
     assert any(d.count("<|u|>") > 1 and "<|u|>?" in d for d in docs), "expected follow-up nudges"
+
+
+def test_sweep_coverage_operands_timers_and_typos():
+    import random
+
+    from quip.data.generate import _mutate_word, conversations
+
+    joined = "\n".join(conversations(4000, seed=11))
+    calc_args = re.findall(r"<\|t\|>calc (\S+)<\|r\|>", joined)
+    operand_lens = {len(n) for expr in calc_args for n in re.findall(r"\d+", expr)}
+    assert {7, 8}.issubset(operand_lens), f"missing 7-8 digit calc operands: {sorted(operand_lens)}"
+
+    # Singular abbreviations must appear with n > 1 (e.g. "45 sec", "10 min", "2 hr")
+    for unit in ("sec", "min", "hr"):
+        assert re.search(rf"\b(?:[2-9]|[1-9]\d+)\s+{unit}\b", joined, re.I), f"missing plural n with '{unit}'"
+
+    timers = [(int(n), u) for n, u in re.findall(r"<\|t\|>timer (\d+)([smh])<\|r\|>", joined)]
+    assert any(n > 90 and u in ("s", "m") for n, u in timers), "expected timer durations > 90"
+    assert any(n > 12 and u == "h" for n, u in timers), "expected hour timers > 12"
+
+    rng = random.Random(0)
+    mutated = {_mutate_word(rng, "minutes") for _ in range(400)}
+    assert any(len(w) == len("minutes") - 1 for w in mutated), "expected deletion typos"
+    assert any(len(w) == len("minutes") + 1 for w in mutated), "expected vowel insertion typos"
+    assert any(len(w) == len("minutes") and sorted(w) != sorted("minutes") for w in mutated), (
+        "expected vowel substitution typos"
+    )
+    assert any(len(w) == len("minutes") and sorted(w) == sorted("minutes") and w != "minutes" for w in mutated), (
+        "expected transposition typos"
+    )
