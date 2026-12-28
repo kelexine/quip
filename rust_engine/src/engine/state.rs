@@ -179,16 +179,28 @@ fn run_kda_branch(
     let abg_b = abg_w + 3 * n_q * d_model;
 
     let conv_base = kda_slot * 3 * d_model;
-    for i in 0..d_model {
-        let v0 = st.h_norm[i];
-        let c1 = st.kda_conv[conv_base + i];
-        let c2 = st.kda_conv[conv_base + d_model + i];
-        let c3 = st.kda_conv[conv_base + 2 * d_model + i];
-        let acc = cw0[i] * v0 + cw1[i] * c1 + cw2[i] * c2 + cw3[i] * c3 + cb[i];
-        st.h_conv[i] = fast_silu(acc);
-        st.kda_conv[conv_base + 2 * d_model + i] = c2;
-        st.kda_conv[conv_base + d_model + i] = c1;
-        st.kda_conv[conv_base + i] = v0;
+    let (c1, rest) = st.kda_conv[conv_base..conv_base + 3 * d_model].split_at_mut(d_model);
+    let (c2, c3) = rest.split_at_mut(d_model);
+    for (((((((((&w0, &w1), &w2), &w3), &b), &v0), hc), c1_i), c2_i), c3_i) in cw0
+        .iter()
+        .zip(cw1.iter())
+        .zip(cw2.iter())
+        .zip(cw3.iter())
+        .zip(cb.iter())
+        .zip(st.h_norm[..d_model].iter())
+        .zip(st.h_conv[..d_model].iter_mut())
+        .zip(c1.iter_mut())
+        .zip(c2.iter_mut())
+        .zip(c3.iter_mut())
+    {
+        let v1 = *c1_i;
+        let v2 = *c2_i;
+        let v3 = *c3_i;
+        let acc = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3 + b;
+        *hc = fast_silu(acc);
+        *c3_i = v2;
+        *c2_i = v1;
+        *c1_i = v0;
     }
 
     mxfp4_matvec(
@@ -306,16 +318,17 @@ fn run_gqa_branch(
         let hbase = (gqa_slot * n_kv + kh) * head_stride;
 
         let mut max_a = -1e30f32;
-        for t in 0..seq_n {
-            let k_t = &st.gqa_k[hbase + t * d_head..hbase + (t + 1) * d_head];
+        let scores = &mut st.attn_scores[..seq_n];
+        let k_head = &st.gqa_k[hbase..hbase + seq_n * d_head];
+        for (sc_dst, k_t) in scores.iter_mut().zip(k_head.chunks_exact(d_head)) {
             let sc = dot_f32(qp, k_t) * inv_sqrt_head;
-            st.attn_scores[t] = sc;
+            *sc_dst = sc;
             if sc > max_a {
                 max_a = sc;
             }
         }
         let mut sum_a = 0.0f32;
-        for score in &mut st.attn_scores[..seq_n] {
+        for score in scores.iter_mut() {
             let e = (*score - max_a).exp();
             *score = e;
             sum_a += e;
@@ -323,9 +336,9 @@ fn run_gqa_branch(
         let gate_inv_sa = fast_sigmoid(st.abg[qh]) / sum_a;
         let out_h = &mut st.h_mid[qh * d_head..(qh + 1) * d_head];
         out_h.fill(0.0);
-        for t in 0..seq_n {
-            let v_t = &st.gqa_v[hbase + t * d_head..hbase + (t + 1) * d_head];
-            axpy_f32(out_h, v_t, st.attn_scores[t] * gate_inv_sa);
+        let v_head = &st.gqa_v[hbase..hbase + seq_n * d_head];
+        for (&score, v_t) in scores.iter().zip(v_head.chunks_exact(d_head)) {
+            axpy_f32(out_h, v_t, score * gate_inv_sa);
         }
     }
     mxfp4_matvec(
@@ -411,43 +424,55 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
         let wi0 = e0 * inv_e;
         let wi1 = e1 * inv_e;
 
-        for i in 0..d_model {
-            let ns0 = mp * st.s0[i] + qmp * st.s1[i];
-            let ns1 = qmp * st.s0[i] + mp * st.s1[i];
-            st.s0[i] = ns0;
-            st.s1[i] = ns1;
-            st.h_in[i] = 0.5 * (wi0 * ns0 + wi1 * ns1);
+        for ((s0_i, s1_i), h_in_i) in st.s0[..d_model]
+            .iter_mut()
+            .zip(&mut st.s1[..d_model])
+            .zip(&mut st.h_in[..d_model])
+        {
+            let a = *s0_i;
+            let b = *s1_i;
+            let ns0 = mp * a + qmp * b;
+            let ns1 = qmp * a + mp * b;
+            *s0_i = ns0;
+            *s1_i = ns1;
+            *h_in_i = 0.5 * (wi0 * ns0 + wi1 * ns1);
         }
 
         // AttnRes depth history attention
         let arq = &fp[pl.attn_res_q_off..pl.attn_res_q_off + d_model];
         let mut max_s = -1e30f32;
-        for k in 0..hist_len {
-            let hk = &st.history[k * d_model..(k + 1) * d_model];
+        let ar_scores = &mut st.ar_scores[..hist_len];
+        let hist_slice = &st.history[..hist_len * d_model];
+        for (sc_dst, hk) in ar_scores.iter_mut().zip(hist_slice.chunks_exact(d_model)) {
             let s = dot_f32(hk, arq) * inv_sqrt_d;
-            st.ar_scores[k] = s;
+            *sc_dst = s;
             if s > max_s {
                 max_s = s;
             }
         }
         let mut sum_e = 0.0f32;
-        for sc in &mut st.ar_scores[..hist_len] {
+        for sc in ar_scores.iter_mut() {
             *sc = (*sc - max_s).exp();
             sum_e += *sc;
         }
         let half_inv_se = 0.5 / sum_e;
-        for k in 0..hist_len {
-            let hk = &st.history[k * d_model..(k + 1) * d_model];
-            axpy_f32(&mut st.h_in, hk, st.ar_scores[k] * half_inv_se);
+        let h_in_slice = &mut st.h_in[..d_model];
+        for (&sc, hk) in ar_scores.iter().zip(hist_slice.chunks_exact(d_model)) {
+            axpy_f32(h_in_slice, hk, sc * half_inv_se);
         }
         if let Some(lb_off) = pl.loop_bias_off {
             let lb = &fp[lb_off..lb_off + d_model];
-            for (dst, &b) in st.h_in.iter_mut().zip(lb.iter()) {
+            for (dst, &b) in st.h_in[..d_model].iter_mut().zip(lb.iter()) {
                 *dst += b;
             }
         }
 
-        rmsnorm_fp32(model, &mut st.h_norm, &st.h_in, pl.norm1_off);
+        rmsnorm_fp32(
+            model,
+            &mut st.h_norm[..d_model],
+            &st.h_in[..d_model],
+            pl.norm1_off,
+        );
 
         if let Some(kda_slot) = pl.kda_slot {
             run_kda_branch(st, model, pl, ll, kda_slot);
@@ -455,10 +480,19 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
             run_gqa_branch(st, model, pl, ll, gqa_slot, kv_pos, inv_sqrt_head);
         }
 
-        for i in 0..d_model {
-            st.h_mid[i] = st.h_in[i] + st.attn_out[i];
+        for ((dst, &hin), &aout) in st.h_mid[..d_model]
+            .iter_mut()
+            .zip(&st.h_in[..d_model])
+            .zip(&st.attn_out[..d_model])
+        {
+            *dst = hin + aout;
         }
-        rmsnorm_fp32(model, &mut st.h_norm, &st.h_mid, pl.norm2_off);
+        rmsnorm_fp32(
+            model,
+            &mut st.h_norm[..d_model],
+            &st.h_mid[..d_model],
+            pl.norm2_off,
+        );
         mxfp4_matvec(
             model,
             &mut st.xq,
@@ -477,10 +511,11 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
             d_ff,
             d_model,
         );
-        for i in 0..d_ff {
-            let g = st.ffn_g[i].clamp(-6.0, 6.0);
-            let u = st.ffn_u[i].clamp(-6.0, 6.0);
-            st.ffn_g[i] = fast_silu(g) * u;
+        for (g_ref, &u_raw) in st.ffn_g[..d_ff].iter_mut().zip(&st.ffn_u[..d_ff]) {
+            let g = g_ref.clamp(-6.0, 6.0);
+            let u = u_raw.clamp(-6.0, 6.0);
+            // g is already clamped to [-6, 6], so sigmoid cannot saturate past +/-16.
+            *g_ref = (g / (1.0 + (-g).exp())) * u;
         }
         mxfp4_matvec(
             model,
@@ -494,19 +529,36 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
 
         let wo0 = fast_sigmoid(fp[pl.mhc_out_off]) * 2.0;
         let wo1 = fast_sigmoid(fp[pl.mhc_out_off + 1]) * 2.0;
-        let hdst_off = hist_len * d_model;
-        for i in 0..d_model {
-            let delta_v = st.attn_out[i] + st.ffn_out[i];
-            st.s0[i] += wo0 * delta_v;
-            st.s1[i] += wo1 * delta_v;
-            st.history[hdst_off + i] = 0.5 * (st.s0[i] + st.s1[i]);
+        let hdst = &mut st.history[hist_len * d_model..(hist_len + 1) * d_model];
+        for ((((s0_i, s1_i), hdst_i), &aout), &fout) in st.s0[..d_model]
+            .iter_mut()
+            .zip(&mut st.s1[..d_model])
+            .zip(hdst.iter_mut())
+            .zip(&st.attn_out[..d_model])
+            .zip(&st.ffn_out[..d_model])
+        {
+            let delta_v = aout + fout;
+            let ns0 = *s0_i + wo0 * delta_v;
+            let ns1 = *s1_i + wo1 * delta_v;
+            *s0_i = ns0;
+            *s1_i = ns1;
+            *hdst_i = 0.5 * (ns0 + ns1);
         }
     }
 
-    for i in 0..d_model {
-        st.h_in[i] = 0.5 * (st.s0[i] + st.s1[i]);
+    for ((dst, &s0_i), &s1_i) in st.h_in[..d_model]
+        .iter_mut()
+        .zip(&st.s0[..d_model])
+        .zip(&st.s1[..d_model])
+    {
+        *dst = 0.5 * (s0_i + s1_i);
     }
-    rmsnorm_fp32(model, &mut st.h_norm, &st.h_in, model.final_norm_off);
+    rmsnorm_fp32(
+        model,
+        &mut st.h_norm[..d_model],
+        &st.h_in[..d_model],
+        model.final_norm_off,
+    );
     mxfp4_matvec_t(
         model,
         &mut st.xq,

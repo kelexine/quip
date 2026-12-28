@@ -422,18 +422,15 @@ pub unsafe fn mxfp4_matvec_avx2(
     let xq_ptr = xq.as_ptr();
     let y_ptr = y.as_mut_ptr();
     let row_nib_stride = blks_per_row * 16;
+    let row_nib_2 = row_nib_stride * 2;
+    let exp_2 = blks_per_row * 2;
+    let exp_3 = blks_per_row * 3;
 
     let mut r = 0usize;
     while r + 4 <= rows {
         let n0 = unsafe { nib_base.add(r * row_nib_stride) };
-        let n1 = unsafe { n0.add(row_nib_stride) };
-        let n2 = unsafe { n1.add(row_nib_stride) };
-        let n3 = unsafe { n2.add(row_nib_stride) };
-
+        let n2 = unsafe { n0.add(row_nib_2) };
         let e0 = unsafe { exp_base.add(r * blks_per_row) };
-        let e1 = unsafe { e0.add(blks_per_row) };
-        let e2 = unsafe { e1.add(blks_per_row) };
-        let e3 = unsafe { e2.add(blks_per_row) };
 
         let mut acc4 = _mm_setzero_ps();
         for b in 0..blks_per_row {
@@ -441,9 +438,9 @@ pub unsafe fn mxfp4_matvec_avx2(
             unsafe {
                 let xv = _mm256_loadu_si256(xq_ptr.add(b << 5).cast::<__m256i>());
                 let p0 = dot32_prod32_deint(n0.add(boff), xv, mask256, lut, ones);
-                let p1 = dot32_prod32_deint(n1.add(boff), xv, mask256, lut, ones);
+                let p1 = dot32_prod32_deint(n0.add(boff + row_nib_stride), xv, mask256, lut, ones);
                 let p2 = dot32_prod32_deint(n2.add(boff), xv, mask256, lut, ones);
-                let p3 = dot32_prod32_deint(n3.add(boff), xv, mask256, lut, ones);
+                let p3 = dot32_prod32_deint(n2.add(boff + row_nib_stride), xv, mask256, lut, ones);
 
                 let h01 = _mm256_hadd_epi32(p0, p1);
                 let h23 = _mm256_hadd_epi32(p2, p3);
@@ -454,9 +451,9 @@ pub unsafe fn mxfp4_matvec_avx2(
                 );
                 let fsum4 = _mm_cvtepi32_ps(sum4);
                 let sc4 = _mm_set_ps(
-                    exp2_i8_minus_1(*e3.add(b)),
-                    exp2_i8_minus_1(*e2.add(b)),
-                    exp2_i8_minus_1(*e1.add(b)),
+                    exp2_i8_minus_1(*e0.add(b + exp_3)),
+                    exp2_i8_minus_1(*e0.add(b + exp_2)),
+                    exp2_i8_minus_1(*e0.add(b + blks_per_row)),
                     exp2_i8_minus_1(*e0.add(b)),
                 );
                 acc4 = _mm_add_ps(acc4, _mm_mul_ps(fsum4, sc4));

@@ -116,15 +116,18 @@ pub fn mxfp4_matvec_t(
     y[..cols].fill(0.0);
 
     let mut blk_idx = blk_start;
+    let total_blks = rows * blks_per_row;
+    let exps = &model.mxfp4_exp[blk_start..blk_start + total_blks];
+    let nibs = &model.mxfp4_nib[blk_start * 16..(blk_start + total_blks) * 16];
     for &xq_r in xq_buf.iter().take(rows) {
         let xr = f32::from(xq_r) * x_scale;
-        for b in 0..blks_per_row {
-            let sc = xr * exp2_i8_minus_1(model.mxfp4_exp[blk_idx]);
-            let yc = &mut y[b * 32..(b + 1) * 32];
-            let nib = &model.mxfp4_nib[blk_idx * 16..(blk_idx + 1) * 16];
-            for (i, &p) in nib.iter().enumerate() {
-                yc[2 * i] += sc * f32::from(E2M1_X2[(p & 0x0F) as usize]);
-                yc[2 * i + 1] += sc * f32::from(E2M1_X2[(p >> 4) as usize]);
+        for yc in y[..cols].as_chunks_mut::<32>().0 {
+            let local_blk = blk_idx - blk_start;
+            let sc = xr * exp2_i8_minus_1(exps[local_blk]);
+            let nib = &nibs[local_blk * 16..(local_blk + 1) * 16];
+            for (pair, &p) in yc.as_chunks_mut::<2>().0.iter_mut().zip(nib.iter()) {
+                pair[0] += sc * f32::from(E2M1_X2[(p & 0x0F) as usize]);
+                pair[1] += sc * f32::from(E2M1_X2[(p >> 4) as usize]);
             }
             blk_idx += 1;
         }
@@ -143,9 +146,9 @@ pub fn fp32_matvec_bias(
 ) {
     let w = &model.fp32_params[w_off..w_off + rows * cols];
     let b = &model.fp32_params[b_off..b_off + rows];
-    for r in 0..rows {
-        let row = &w[r * cols..(r + 1) * cols];
-        y[r] = b[r] + dot_f32(row, &x[..cols]);
+    let x = &x[..cols];
+    for ((yr, &br), row) in y[..rows].iter_mut().zip(b.iter()).zip(w.chunks_exact(cols)) {
+        *yr = br + dot_f32(row, x);
     }
 }
 
@@ -155,8 +158,8 @@ pub fn rmsnorm_fp32(model: &QuipModel, y: &mut [f32], x: &[f32], w_off: usize) {
     let ss = dot_f32(x, x);
     let inv = 1.0 / (ss / (n as f32) + 1e-6).sqrt();
     let w = &model.fp32_params[w_off..w_off + n];
-    for i in 0..n {
-        y[i] = x[i] * inv * w[i];
+    for ((yi, &xi), &wi) in y[..n].iter_mut().zip(x.iter()).zip(w.iter()) {
+        *yi = xi * inv * wi;
     }
 }
 
