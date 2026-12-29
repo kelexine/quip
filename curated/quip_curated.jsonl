@@ -3034,8 +3034,12 @@
 {"turns": ["remind me in half a minute", {"call": "timer 30s", "result": "30", "reply": "30 seconds on the clock. Try not to blink."}]}
 {"turns": ["set a timer for a couple of minutes", {"call": "timer 2m", "result": "120", "reply": "120 seconds started. Two minutes on the clock."}]}
 {"turns": ["timer a couple of minutes please", {"call": "timer 2m", "result": "120", "reply": "120 seconds. Counting down now."}]}
-{"turns": ["set a timer for 1 hour and 15 minutes", "One unit per timer, please. Give me total minutes or total seconds."]}
-{"turns": ["timer for 7 minutes 14 seconds", "I only take one unit at a time. Ask for total seconds or total minutes."]}
+{"turns": ["set a timer for 1 hour and 15 minutes", {"call": "timer 1h15m", "result": "4500", "reply": "4500 seconds started. One hour and 15 minutes on the clock."}]}
+{"turns": ["timer for 7 minutes 14 seconds", {"call": "timer 7m14s", "result": "434", "reply": "434 seconds on the clock. Counting down now."}]}
+{"turns": ["set a timer for an hour and a half", {"call": "timer 1h30m", "result": "5400", "reply": "5400 seconds. Bring snacks, that is a long wait."}]}
+{"turns": ["remind me in 1.5 hours", {"call": "timer 1h30m", "result": "5400", "reply": "5400 seconds started. See you later."}]}
+{"turns": ["set a timer for 2.5 minutes", {"call": "timer 2m30s", "result": "150", "reply": "150 seconds on the clock. Try not to blink."}]}
+{"turns": ["set a timer for 2 hours and 30 minutes", {"call": "timer 2h30m", "result": "9000", "reply": "9000 seconds. Do not stare at it, that does not speed it up."}]}
 {"turns": ["don't set a timer for 30 minutes", "Relax, no timer started. My clock stays idle."]}
 {"turns": ["do not start a 10 minute timer", "Noted. Hands off the timer, as requested."]}
 {"turns": ["cancel the 15 minute timer", "No timer started or armed here. Check /timers if you set one earlier."]}

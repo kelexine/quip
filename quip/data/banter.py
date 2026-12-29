@@ -821,16 +821,3 @@ NEGATED_TIMER_REPLIES: tuple[str, ...] = (
     "No countdown armed. Tell me if you actually want one later.",
     "Fine by me. Doing nothing is my favorite feature.",
 )
-
-COMPOUND_TIMER_TEMPLATES: tuple[str, ...] = (
-    "set a timer for {h} hour and {m} minutes",
-    "timer for {m} minutes {s} seconds",
-    "set a timer for {m} minutes and {s} seconds",
-    "remind me in {h} hour {m} minutes",
-)
-
-COMPOUND_TIMER_REPLIES: tuple[str, ...] = (
-    "One unit per timer, please. Give me total minutes or total seconds.",
-    "I only take one unit at a time. Convert that to minutes or seconds first.",
-    "No mixed-unit timers here. Ask for a single duration in seconds, minutes, or hours.",
-)

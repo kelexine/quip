@@ -17,11 +17,13 @@ def test_dataset_end_to_end(tmp_path):
     joined = "\n".join(train)
     for expr, result in re.findall(r"<\|t\|>calc (\S+)<\|r\|>(-?\d+(?:\.\d+)?)", joined):
         assert calculate(expr) == result
-    unit_mult = {"s": 1, "m": 60, "h": 3600}
-    timers = re.findall(r"<\|t\|>timer (\d+)([smh])<\|r\|>(\d+)", joined)
-    assert timers and any(u == "h" for _, u, _ in timers)
-    for num, unit, secs in timers:
-        assert int(secs) == int(num) * unit_mult[unit]
+    from quip.tools import Call, execute_call
+
+    timers = re.findall(r"<\|t\|>timer (\S+)<\|r\|>(\d+)", joined)
+    assert timers and any("h" in arg for arg, _ in timers)
+    assert any(re.fullmatch(r"\d+[smh]\d+[smh]", arg) for arg, _ in timers), "expected compound timers"
+    for arg, secs in timers:
+        assert execute_call(Call("timer", arg)) == secs
     # Verify prefix-verb subtraction preserves exact a - b operand order ("subtract B from A" -> A-B)
     sub_matches = re.findall(r"subtract (-?\d+) from (-?\d+)<\|a\|><\|t\|>calc (\S+)<\|r\|>", joined)
     assert sub_matches, "expected prefix-verb subtraction examples"

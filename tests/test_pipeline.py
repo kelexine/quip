@@ -141,7 +141,7 @@ def test_bundled_curated_dataset():
                 if call.name == "calc":
                     if any(len(n) == 10 for n in re.findall(r"\d+", call.arg)):
                         has_ten_digit_calc = True
-                if call.name == "timer" and call.arg.endswith("h"):
+                if call.name == "timer" and call.arg.endswith("h") and call.arg[:-1].isdigit():
                     n = int(call.arg[:-1])
                     if n > 24 and re.search(r"\bhour\b", user, re.IGNORECASE):
                         singular_long_hour = True

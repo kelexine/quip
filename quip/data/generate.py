@@ -27,11 +27,14 @@ WORD_TIMERS: tuple[tuple[str, str, int], ...] = (
     ("one hour", "1h", 3600),
     ("1 hour", "1h", 3600),
     ("a full hour", "1h", 3600),
+    ("an hour and a half", "1h30m", 5400),
+    ("1.5 hours", "1h30m", 5400),
     ("half an hour", "30m", 1800),
     ("half hour", "30m", 1800),
     ("a quarter hour", "15m", 900),
     ("quarter of an hour", "15m", 900),
     ("half a minute", "30s", 30),
+    ("2.5 minutes", "2m30s", 150),
     ("a couple of minutes", "2m", 120),
     ("a minute", "1m", 60),
     ("one minute", "1m", 60),
@@ -438,8 +441,28 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
 def _make_timer_turn(rng: random.Random) -> str:
     template = rng.choice(TIMER_TEMPLATES)
     used_unit_typo = False
-    if rng.random() < 0.23:
+    t_roll = rng.random()
+    if t_roll < 0.22:
         dur, arg, secs = rng.choice(WORD_TIMERS)
+    elif t_roll < 0.36:
+        # Compound two-unit timers (1h15m, 7m14s) and decimal half-unit timers (1.5 hours, 2.5 minutes)
+        c_roll = rng.random()
+        if c_roll < 0.45:
+            h = 1 if rng.random() < 0.70 else rng.randint(2, 6)
+            m = rng.randint(5, 55)
+            hu = "hour" if h == 1 else "hours"
+            dur = rng.choice((f"{h} {hu} and {m} minutes", f"{h} {hu} {m} minutes", f"{h} hr {m} min"))
+            arg, secs = f"{h}h{m}m", h * 3600 + m * 60
+        elif c_roll < 0.85:
+            m, s = rng.randint(2, 20), rng.randint(5, 55)
+            dur = rng.choice((f"{m} minutes {s} seconds", f"{m} minutes and {s} seconds", f"{m} min {s} sec"))
+            arg, secs = f"{m}m{s}s", m * 60 + s
+        elif rng.random() < 0.5:
+            h = rng.randint(1, 5)
+            dur, arg, secs = f"{h}.5 hours", f"{h}h30m", h * 3600 + 1800
+        else:
+            m = rng.randint(1, 15)
+            dur, arg, secs = f"{m}.5 minutes", f"{m}m30s", m * 60 + 30
     else:
         u_roll = rng.random()
         if u_roll < 0.36:
@@ -516,15 +539,10 @@ def _make_hard_negative_turn(rng: random.Random) -> str:
         n = rng.choice((4, 8, 16, 32, 64)) if "-bit" in tmpl else rng.randint(2, 99)
         ask = tmpl.format(n=n, topic=rng.choice(banter.OOD_TOPICS))
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NUM_CHAT_REPLIES)}"
-    if roll < 0.56:
+    if roll < 0.60:
         ask = rng.choice(banter.NEGATED_TIMER_TEMPLATES).format(n=rng.randint(2, 99))
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NEGATED_TIMER_REPLIES)}"
-    if roll < 0.64:
-        ask = rng.choice(banter.COMPOUND_TIMER_TEMPLATES).format(
-            h=rng.randint(1, 3), m=rng.randint(5, 55), s=rng.randint(5, 55)
-        )
-        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.COMPOUND_TIMER_REPLIES)}"
-    if roll < 0.72:
+    if roll < 0.70:
         ask = rng.choice(banter.TIME_IDIOM_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.TIME_IDIOM_REPLIES)}"
     if roll < 0.80:
