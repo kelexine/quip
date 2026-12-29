@@ -161,3 +161,50 @@ def test_train_fails_fast_on_persistent_nonfinite_grads(tmp_path, monkeypatch):
     args = make_args(tmp_path, "nan_run", steps=60, eval_every=60, log_every=60)
     with pytest.raises(RuntimeError, match="skipped 50 times in a row"):
         train(args, TINY)
+
+
+def test_fp16_step_prevents_cross_optimizer_nan_poisoning_and_caps_scale():
+    """Regression: when one optimizer (e.g. Muon) hits a NaN grad under fp16 GradScaler while
+    AdamW is finite, global clip_grad_norm_ poisons AdamW's grads with NaN after unscale_.
+    _step_fp16 must skip BOTH optimizers, keep all weights finite, and cap scale <= FP16_MAX_SCALE."""
+    from quip.model import HybridMuonAdamW
+    from quip.train.loop import FP16_MAX_SCALE, _clamp_scaler_state, _step_fp16
+
+    torch.manual_seed(0)
+    raw = build_model(TINY)
+    opt = HybridMuonAdamW(raw, adam_lr=1e-3, muon_lr=5e-3, weight_decay=0.01, use_muon=True)
+    assert len(opt.optimizers) == 2
+
+    # 1. Scale capping on checkpoint resume (before lazy _scale tensor initialization)
+    scaler = torch.amp.GradScaler("cpu", init_scale=FP16_MAX_SCALE, growth_interval=1, enabled=True)
+    saved = {**scaler.state_dict(), "scale": float(2**21)}
+    scaler.load_state_dict(_clamp_scaler_state(saved))
+    assert scaler.get_scale() == FP16_MAX_SCALE
+
+    # 2. Inject NaN into a single Muon weight's gradient during backward; AdamW grads stay finite
+    init_state = {k: v.clone() for k, v in raw.state_dict().items()}
+    muon_param = opt.optimizers[1].param_groups[0]["params"][0]
+    hook = muon_param.register_hook(lambda g: torch.full_like(g, float("nan")))
+    try:
+        x = torch.randint(0, TINY.vocab_size, (2, 32))
+        y = torch.randint(0, TINY.vocab_size, (2, 32))
+        opt.zero_grad()
+        logits, _ = raw(x)
+        loss = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), y.flatten())
+        stepped = _step_fp16(raw, opt, scaler, loss)
+    finally:
+        hook.remove()
+
+    assert not stepped
+    assert scaler.get_scale() == FP16_MAX_SCALE / 2
+    for k, v in raw.state_dict().items():
+        assert torch.isfinite(v).all(), f"weight {k} poisoned with non-finite values"
+        assert torch.equal(v, init_state[k]), f"weight {k} stepped despite non-finite global norm"
+
+    # 3. Clean step recovers and never exceeds FP16_MAX_SCALE even with growth_interval=1
+    for _ in range(4):
+        opt.zero_grad()
+        logits, _ = raw(x)
+        loss = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), y.flatten())
+        assert _step_fp16(raw, opt, scaler, loss)
+    assert scaler.get_scale() <= FP16_MAX_SCALE

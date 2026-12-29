@@ -20,6 +20,39 @@ from quip.model import HybridMuonAdamW, build_model, set_qat_enabled
 from . import checkpoint
 from .batching import IGNORE, Batcher
 
+FP16_MAX_SCALE = 65536.0
+
+
+def _clamp_scaler_state(scaler_state: dict, max_scale: float = FP16_MAX_SCALE) -> dict:
+    """Cap a checkpoint's saved GradScaler scale before load_state_dict (before lazy _scale init)."""
+    scale = scaler_state.get("scale")
+    if isinstance(scale, (int, float)) and scale > max_scale:
+        return {**scaler_state, "scale": float(max_scale)}
+    return scaler_state
+
+
+def _step_fp16(
+    raw_model: torch.nn.Module,
+    opt: HybridMuonAdamW,
+    scaler: torch.amp.GradScaler,
+    loss: torch.Tensor,
+    max_scale: float = FP16_MAX_SCALE,
+) -> bool:
+    """Scale, backward, unscale, clip, and step all optimizers only if the global grad norm is
+    finite — preventing clip_grad_norm_ from poisoning a clean optimizer when another overflows."""
+    scaler.scale(loss).backward()
+    for o in opt.optimizers:
+        scaler.unscale_(o)
+    total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+    stepped = bool(torch.isfinite(total_norm).item())
+    if stepped:
+        for o in opt.optimizers:
+            scaler.step(o)
+    scaler.update()
+    if scaler.is_enabled() and scaler.get_scale() > max_scale:
+        scaler.update(max_scale)
+    return stepped
+
 
 class _Prefetcher:
     """Overlaps CPU batch construction and pinned-memory staging with GPU execution."""
@@ -197,7 +230,7 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         raw_model.load_state_dict(state["model"])
         opt.load_state_dict(state["opt"])
         if state.get("scaler"):
-            scaler.load_state_dict(state["scaler"])
+            scaler.load_state_dict(_clamp_scaler_state(state["scaler"]))
         step, best = state["step"], state["best"]
         if is_main:
             print(f"resumed {source} at step {step}", flush=True)
@@ -242,7 +275,6 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     started = mark = time.monotonic()
     since, val_loss, last_saved_step = 0, math.nan, -1
     skipped, consec_skipped, total_skipped = 0, 0, 0
-    prev_scale = scaler.get_scale() if use_fp16 else 1.0
     prev_quantized: bool | None = None
     try:
         while step < args.steps:
@@ -269,46 +301,38 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             opt.zero_grad()
             loss = _loss(model, prefetch.get(step), device)
             if use_fp16:
-                scaler.scale(loss).backward()
-                for o in opt.optimizers:
-                    scaler.unscale_(o)
-                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-                for o in opt.optimizers:
-                    scaler.step(o)
-                scaler.update()
+                stepped = _step_fp16(raw_model, opt, scaler, loss)
             else:
                 loss.backward()
                 total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-                if torch.isfinite(total_norm):
+                stepped = bool(torch.isfinite(total_norm).item())
+                if stepped:
                     opt.step()
-                    consec_skipped = 0
-                else:
-                    skipped += 1
-                    consec_skipped += 1
-                    total_skipped += 1
-                    if consec_skipped >= 50:
-                        raise RuntimeError(
-                            f"optimizer step skipped {consec_skipped} times in a row "
-                            f"(amp={amp_label}, scale={scaler.get_scale()})"
-                        )
+
+            if stepped:
+                consec_skipped = 0
+            else:
+                skipped += 1
+                consec_skipped += 1
+                total_skipped += 1
+                if (use_fp16 and scaler.get_scale() == 0.0) or consec_skipped >= 50:
+                    raise RuntimeError(
+                        f"optimizer step skipped {consec_skipped} times in a row "
+                        f"(amp={amp_label}, scale={scaler.get_scale()})"
+                    )
 
             step += 1
             since += local_batch * world * args.seq_len
             if step % args.log_every == 0:
                 now = time.monotonic()
                 loss_val = loss.item()
-                if use_fp16:
-                    cur_scale = scaler.get_scale()
-                    if cur_scale < prev_scale:
-                        skipped += 1
-                        total_skipped += 1
-                    prev_scale = cur_scale
-                    if cur_scale == 0.0:
-                        raise RuntimeError(f"fp16 GradScaler collapsed to 0.0 at step {step}")
+                cur_scale = scaler.get_scale() if use_fp16 else 1.0
+                if use_fp16 and cur_scale == 0.0:
+                    raise RuntimeError(f"fp16 GradScaler collapsed to 0.0 at step {step}")
                 if not math.isfinite(loss_val):
                     raise RuntimeError(f"loss became non-finite ({loss_val}) at step {step}")
                 if is_main:
-                    extra = f" scale={prev_scale:g} skip={skipped}" if use_fp16 else (
+                    extra = f" scale={cur_scale:g} skip={skipped}" if use_fp16 else (
                         f" skip={skipped}" if skipped else ""
                     )
                     print(
