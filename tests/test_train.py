@@ -298,108 +298,117 @@ def test_parallel_kda_and_cached_qat_match_sequential_reference():
     """Parallel KDA chunk recurrence, cached QAT weights, fused QK/QKV/GU GEMMs, and stack-free
     AttnRes must match an independent sequential reference in both forward and backward."""
     import torch.nn.functional as F
+    from quip.model import set_qat_enabled
     from quip.model.vendor.model import CalcSeekConfig, CalcSeekModel
 
-    torch.manual_seed(7)
-    cfg = CalcSeekConfig(
-        name="ref_check", vocab_size=64, d_emb=32, d_model=32, n_unique_layers=3,
-        n_loops=2, n_q_heads=4, n_kv_heads=2, d_ff=64, attn_pattern="kda_hybrid",
-        use_rope=False, max_seq_len=96, kda_chunk_size=32,
-    )
-    m_opt = CalcSeekModel(cfg)
-    m_ref = CalcSeekModel(cfg)
-    m_ref.load_state_dict(m_opt.state_dict())
+    def run_pair(seq_len: int, qat: bool) -> None:
+        torch.manual_seed(7)
+        cfg = CalcSeekConfig(
+            name="ref_check", vocab_size=64, d_emb=32, d_model=32, n_unique_layers=3,
+            n_loops=2, n_q_heads=4, n_kv_heads=2, d_ff=64, attn_pattern="kda_hybrid",
+            use_rope=False, max_seq_len=seq_len, kda_chunk_size=32,
+        )
+        m_opt = CalcSeekModel(cfg)
+        m_ref = CalcSeekModel(cfg)
+        m_ref.load_state_dict(m_opt.state_dict())
+        set_qat_enabled(m_opt, qat)
+        set_qat_enabled(m_ref, qat)
 
-    x = torch.randint(0, cfg.vocab_size, (2, 96))  # 3 chunks -> exercises recurrence ci=0,1,2
-    logits_opt, _ = m_opt(x)
-    logits_opt.float().square().mean().backward()
+        x = torch.randint(0, cfg.vocab_size, (2, seq_len))
+        logits_opt, _ = m_opt(x)
+        logits_opt.float().square().mean().backward()
 
-    # Independent reference forward: sequential chunk loop + uncached MXFP4Linear + stacked AttnRes
-    w_emb = m_ref._quant_emb()
-    h0 = m_ref.emb_proj(F.embedding(x, w_emb)).float()
-    s0, s1, history = h0, h0, [h0]
-    inv_sqrt_d = 1.0 / (cfg.d_model ** 0.5)
-    pass_idx = 0
-    for _ in range(cfg.n_loops):
-        for body in m_ref.layers:
-            adp = m_ref.passes[pass_idx]
-            pass_idx += 1
-            p = torch.sigmoid(adp.mhc_p.float())
-            s0, s1 = p * s0 + (1.0 - p) * s1, (1.0 - p) * s0 + p * s1
-            win = torch.softmax(adp.mhc_in.float(), dim=0)
-            h_stream = win[0] * s0 + win[1] * s1
-            S_hist = torch.stack(history, dim=0)
-            scores = (S_hist * adp.attn_res_q.float()).sum(dim=-1, keepdim=True) * inv_sqrt_d
-            h_in = 0.5 * h_stream + 0.5 * (torch.softmax(scores, dim=0) * S_hist).sum(dim=0)
-            h_in = h_in + adp.loop_bias.float()
-            h_norm = adp.norm1(h_in)
-            attn = body.attn
-            if hasattr(attn, "chunk_size"):
-                B, T, C = h_norm.shape
-                hp = F.pad(h_norm, (0, 0, 3, 0))
-                hc = F.silu(
-                    hp[:, 3:] * attn.conv_w[0] + hp[:, 2:-1] * attn.conv_w[1]
-                    + hp[:, 1:-2] * attn.conv_w[2] + hp[:, :-3] * attn.conv_w[3] + attn.conv_b
-                )
-                q = F.normalize(adp.q_norm(attn.wq(hc).view(B, T, attn.n_q, attn.d_head).float()), dim=-1, eps=1e-6)
-                k = F.normalize(adp.k_norm(attn.wk(hc).view(B, T, attn.n_kv, attn.d_head).float()), dim=-1, eps=1e-6)
-                v = attn.wv(h_norm).view(B, T, attn.n_kv, attn.d_head).float()
-                k = k.repeat_interleave(attn.n_q // attn.n_kv, dim=2)
-                v = v.repeat_interleave(attn.n_q // attn.n_kv, dim=2)
-                abg = attn.w_abg(h_norm).view(B, T, attn.n_q, 3).float()
-                alpha, beta, gate = torch.sigmoid(abg[..., 0]), torch.sigmoid(abg[..., 1]), torch.sigmoid(abg[..., 2])
-                nc, cs = T // attn.chunk_size, attn.chunk_size
-                g = torch.cumsum(torch.log(alpha.clamp(min=1e-4)).transpose(1, 2).reshape(B, attn.n_q, nc, cs), dim=-1)
-                gd = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
-                Lc = torch.where(attn.tril_mask, torch.exp(gd), torch.zeros_like(gd))
-                Ls = torch.where(attn.strict_tril, torch.exp(gd), torch.zeros_like(gd))
-                qc = q.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
-                kc = k.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
-                vc = v.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
-                bc = beta.transpose(1, 2).reshape(B, attn.n_q, nc, cs)
-                M = (bc.unsqueeze(-1) * Ls) * (kc @ kc.transpose(-1, -2))
-                eye = attn.chunk_eye
-                M2 = M @ M
-                M4 = M2 @ M2
-                M8 = M4 @ M4
-                M16 = M8 @ M8
-                A = (eye - M) @ (eye + M2) @ (eye + M4) @ (eye + M8) @ (eye + M16)
-                gamma = torch.exp(g)
-                W = A @ (kc * (bc * gamma).unsqueeze(-1))
-                U = A @ (vc * bc.unsqueeze(-1))
-                qki = (qc @ kc.transpose(-1, -2)) * Lc
-                ge = g[..., -1:]
-                ke = kc * torch.exp((ge - g).clamp(max=0.0)).unsqueeze(-1)
-                cd = torch.exp(ge).unsqueeze(-1)
-                qg = qc * gamma.unsqueeze(-1)
-                S = torch.zeros(B, attn.n_q, attn.d_head, attn.d_head)
-                outs = []
-                for ci in range(nc):
-                    vn = U[:, :, ci] - W[:, :, ci] @ S
-                    outs.append(qg[:, :, ci] @ S + qki[:, :, ci] @ vn)
-                    S = cd[:, :, ci] * S + ke[:, :, ci].transpose(-1, -2) @ vn
-                y = (torch.cat(outs, dim=2).transpose(1, 2) * gate.unsqueeze(-1)).reshape(B, T, C)
-                attn_out = attn.wo(y)
-            else:
-                B, T, C = h_norm.shape
-                q = adp.q_norm(attn.wq(h_norm).view(B, T, attn.n_q, attn.d_head)).transpose(1, 2)
-                k = adp.k_norm(attn.wk(h_norm).view(B, T, attn.n_kv, attn.d_head)).transpose(1, 2)
-                v = attn.wv(h_norm).view(B, T, attn.n_kv, attn.d_head).transpose(1, 2)
-                y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
-                y = y * torch.sigmoid(attn.w_gate(h_norm)).transpose(1, 2).unsqueeze(-1)
-                attn_out = attn.wo(y.transpose(1, 2).contiguous().view(B, T, C))
-            h_mid = h_in + attn_out.float()
-            fn_in = adp.norm2(h_mid)
-            ffn = body.ffn
-            ffn_out = ffn.wd(F.silu(ffn.wg(fn_in).clamp(-ffn.clamp, ffn.clamp)) * ffn.wu(fn_in).clamp(-ffn.clamp, ffn.clamp))
-            delta = attn_out.float() + ffn_out.float()
-            wout = torch.sigmoid(adp.mhc_out.float()) * 2.0
-            s0, s1 = s0 + wout[0] * delta, s1 + wout[1] * delta
-            history.append(0.5 * (s0 + s1))
-    logits_ref = m_ref._lm_head(m_ref.final_norm(0.5 * (s0 + s1)))
-    logits_ref.float().square().mean().backward()
+        # Independent reference: sequential chunk loop + uncached MXFP4Linear + stacked AttnRes
+        w_emb = m_ref._quant_emb()
+        h0 = m_ref.emb_proj(F.embedding(x, w_emb)).float()
+        s0, s1, history = h0, h0, [h0]
+        inv_sqrt_d = 1.0 / (cfg.d_model ** 0.5)
+        pass_idx = 0
+        for _ in range(cfg.n_loops):
+            for body in m_ref.layers:
+                adp = m_ref.passes[pass_idx]
+                pass_idx += 1
+                p = torch.sigmoid(adp.mhc_p.float())
+                s0, s1 = p * s0 + (1.0 - p) * s1, (1.0 - p) * s0 + p * s1
+                win = torch.softmax(adp.mhc_in.float(), dim=0)
+                h_stream = win[0] * s0 + win[1] * s1
+                S_hist = torch.stack(history, dim=0)
+                scores = (S_hist * adp.attn_res_q.float()).sum(dim=-1, keepdim=True) * inv_sqrt_d
+                h_in = 0.5 * h_stream + 0.5 * (torch.softmax(scores, dim=0) * S_hist).sum(dim=0)
+                h_in = h_in + adp.loop_bias.float()
+                h_norm = adp.norm1(h_in)
+                attn = body.attn
+                if hasattr(attn, "chunk_size"):
+                    B, T, C = h_norm.shape
+                    hp = F.pad(h_norm, (0, 0, 3, 0))
+                    hc = F.silu(
+                        hp[:, 3:] * attn.conv_w[0] + hp[:, 2:-1] * attn.conv_w[1]
+                        + hp[:, 1:-2] * attn.conv_w[2] + hp[:, :-3] * attn.conv_w[3] + attn.conv_b
+                    )
+                    q = F.normalize(adp.q_norm(attn.wq(hc).view(B, T, attn.n_q, attn.d_head).float()), dim=-1, eps=1e-6)
+                    k = F.normalize(adp.k_norm(attn.wk(hc).view(B, T, attn.n_kv, attn.d_head).float()), dim=-1, eps=1e-6)
+                    v = attn.wv(h_norm).view(B, T, attn.n_kv, attn.d_head).float()
+                    k = k.repeat_interleave(attn.n_q // attn.n_kv, dim=2)
+                    v = v.repeat_interleave(attn.n_q // attn.n_kv, dim=2)
+                    abg = attn.w_abg(h_norm).view(B, T, attn.n_q, 3).float()
+                    alpha, beta, gate = torch.sigmoid(abg[..., 0]), torch.sigmoid(abg[..., 1]), torch.sigmoid(abg[..., 2])
+                    nc, cs = T // attn.chunk_size, attn.chunk_size
+                    g = torch.cumsum(torch.log(alpha.clamp(min=1e-4)).transpose(1, 2).reshape(B, attn.n_q, nc, cs), dim=-1)
+                    gd = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
+                    Lc = torch.where(attn.tril_mask, torch.exp(gd), torch.zeros_like(gd))
+                    Ls = torch.where(attn.strict_tril, torch.exp(gd), torch.zeros_like(gd))
+                    qc = q.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
+                    kc = k.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
+                    vc = v.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
+                    bc = beta.transpose(1, 2).reshape(B, attn.n_q, nc, cs)
+                    M = (bc.unsqueeze(-1) * Ls) * (kc @ kc.transpose(-1, -2))
+                    eye = attn.chunk_eye
+                    M2 = M @ M
+                    M4 = M2 @ M2
+                    M8 = M4 @ M4
+                    M16 = M8 @ M8
+                    A = (eye - M) @ (eye + M2) @ (eye + M4) @ (eye + M8) @ (eye + M16)
+                    gamma = torch.exp(g)
+                    W = A @ (kc * (bc * gamma).unsqueeze(-1))
+                    U = A @ (vc * bc.unsqueeze(-1))
+                    qki = (qc @ kc.transpose(-1, -2)) * Lc
+                    ge = g[..., -1:]
+                    ke = kc * torch.exp((ge - g).clamp(max=0.0)).unsqueeze(-1)
+                    cd = torch.exp(ge).unsqueeze(-1)
+                    qg = qc * gamma.unsqueeze(-1)
+                    S = torch.zeros(B, attn.n_q, attn.d_head, attn.d_head)
+                    outs = []
+                    for ci in range(nc):
+                        vn = U[:, :, ci] - W[:, :, ci] @ S
+                        outs.append(qg[:, :, ci] @ S + qki[:, :, ci] @ vn)
+                        S = cd[:, :, ci] * S + ke[:, :, ci].transpose(-1, -2) @ vn
+                    y = (torch.cat(outs, dim=2).transpose(1, 2) * gate.unsqueeze(-1)).reshape(B, T, C)
+                    attn_out = attn.wo(y)
+                else:
+                    B, T, C = h_norm.shape
+                    q = adp.q_norm(attn.wq(h_norm).view(B, T, attn.n_q, attn.d_head)).transpose(1, 2)
+                    k = adp.k_norm(attn.wk(h_norm).view(B, T, attn.n_kv, attn.d_head)).transpose(1, 2)
+                    v = attn.wv(h_norm).view(B, T, attn.n_kv, attn.d_head).transpose(1, 2)
+                    y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+                    y = y * torch.sigmoid(attn.w_gate(h_norm)).transpose(1, 2).unsqueeze(-1)
+                    attn_out = attn.wo(y.transpose(1, 2).contiguous().view(B, T, C))
+                h_mid = h_in + attn_out.float()
+                fn_in = adp.norm2(h_mid)
+                ffn = body.ffn
+                ffn_out = ffn.wd(F.silu(ffn.wg(fn_in).clamp(-ffn.clamp, ffn.clamp)) * ffn.wu(fn_in).clamp(-ffn.clamp, ffn.clamp))
+                delta = attn_out.float() + ffn_out.float()
+                wout = torch.sigmoid(adp.mhc_out.float()) * 2.0
+                s0, s1 = s0 + wout[0] * delta, s1 + wout[1] * delta
+                history.append(0.5 * (s0 + s1))
+        logits_ref = m_ref._lm_head(m_ref.final_norm(0.5 * (s0 + s1)))
+        logits_ref.float().square().mean().backward()
 
-    assert torch.allclose(logits_opt, logits_ref, atol=1e-5, rtol=1e-4)
-    for (name, p_opt), (_, p_ref) in zip(m_opt.named_parameters(), m_ref.named_parameters()):
-        assert p_opt.grad is not None and p_ref.grad is not None, f"missing grad on {name}"
-        assert torch.allclose(p_opt.grad, p_ref.grad, atol=1e-5, rtol=1e-4), f"grad mismatch on {name}"
+        assert torch.allclose(logits_opt, logits_ref, atol=1e-5, rtol=1e-4)
+        for (name, p_opt), (_, p_ref) in zip(m_opt.named_parameters(), m_ref.named_parameters()):
+            assert p_opt.grad is not None and p_ref.grad is not None, f"missing grad on {name}"
+            assert torch.allclose(p_opt.grad, p_ref.grad, atol=1e-5, rtol=1e-4), f"grad mismatch on {name}"
+
+    # 3 chunks (96 tok) in fp32 exercises multi-step KDA recurrence without int8 round-boundary jumps;
+    # 2 chunks (64 tok) with QAT enabled exercises cached MXFP4 weights + shared act_int8_ste exactly.
+    run_pair(seq_len=96, qat=False)
+    run_pair(seq_len=64, qat=True)
