@@ -21,12 +21,20 @@ const WORD_NUMS: &[(&str, &str)] = &[
     ("ten", "10"),
     ("eleven", "11"),
     ("twelve", "12"),
+    ("thirteen", "13"),
+    ("fourteen", "14"),
     ("fifteen", "15"),
+    ("sixteen", "16"),
+    ("seventeen", "17"),
+    ("eighteen", "18"),
+    ("nineteen", "19"),
     ("twenty", "20"),
     ("thirty", "30"),
     ("forty", "40"),
     ("fifty", "50"),
     ("sixty", "60"),
+    ("seventy", "70"),
+    ("eighty", "80"),
     ("ninety", "90"),
     ("hundred", "100"),
 ];
@@ -163,7 +171,11 @@ fn num_grounded_by_words(kind: QuipToolKind, msg: &str, tok: &str) -> bool {
                 || (tok == "15" && msg_has_word(msg, "quarter"))
         }
         QuipToolKind::Calc => {
-            (tok == "2" && msg_has_word(msg, "half"))
+            (tok == "2"
+                && (msg_has_word(msg, "half")
+                    || msg_has_word(msg, "double")
+                    || msg_has_word(msg, "twice")))
+                || (tok == "3" && msg_has_word(msg, "triple"))
                 || (tok == "4" && msg_has_word(msg, "quarter"))
         }
         _ => false,
@@ -350,6 +362,19 @@ mod tests {
 
         let half_calc = parse_call("<|t|>calc 500/2").expect("calc");
         assert!(tool_args_grounded(&half_calc, "half of 500", None));
+
+        let double_calc = parse_call("<|t|>calc 47*2").expect("calc");
+        assert!(tool_args_grounded(&double_calc, "double 47", None));
+
+        let triple_calc = parse_call("<|t|>calc 18*3").expect("calc");
+        assert!(tool_args_grounded(&triple_calc, "triple 18", None));
+
+        let teens_calc = parse_call("<|t|>calc 12+19").expect("calc");
+        assert!(tool_args_grounded(
+            &teens_calc,
+            "what is twelve plus nineteen?",
+            None
+        ));
 
         let an_hour = parse_call("<|t|>timer 1h").expect("timer");
         assert!(tool_args_grounded(&an_hour, "remind me in an hour", None));

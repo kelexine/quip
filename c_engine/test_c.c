@@ -90,6 +90,15 @@ static void test_protocol_and_exec(void) {
     assert(quip_parse_call("<|t|>calc 500/2", &c));
     assert(quip_tool_args_grounded(&c, "half of 500", NULL));
 
+    assert(quip_parse_call("<|t|>calc 47*2", &c));
+    assert(quip_tool_args_grounded(&c, "double 47", NULL));
+
+    assert(quip_parse_call("<|t|>calc 18*3", &c));
+    assert(quip_tool_args_grounded(&c, "triple 18", NULL));
+
+    assert(quip_parse_call("<|t|>calc 12+19", &c));
+    assert(quip_tool_args_grounded(&c, "what is twelve plus nineteen?", NULL));
+
     assert(quip_parse_call("<|t|>timer 1h", &c));
     assert(quip_tool_args_grounded(&c, "remind me in an hour", NULL));
     assert(!quip_tool_args_grounded(&c, "set a timer for 10 min", NULL));

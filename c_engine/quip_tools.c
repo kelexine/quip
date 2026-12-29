@@ -372,9 +372,11 @@ static int num_grounded_by_words(QuipToolKind kind, const char *msg, const char 
     static const struct { const char *word; const char *num; } kWords[] = {
         {"zero", "0"}, {"one", "1"}, {"two", "2"}, {"three", "3"}, {"four", "4"},
         {"five", "5"}, {"six", "6"}, {"seven", "7"}, {"eight", "8"}, {"nine", "9"},
-        {"ten", "10"}, {"eleven", "11"}, {"twelve", "12"}, {"fifteen", "15"},
-        {"twenty", "20"}, {"thirty", "30"}, {"forty", "40"}, {"fifty", "50"},
-        {"sixty", "60"}, {"ninety", "90"}, {"hundred", "100"},
+        {"ten", "10"}, {"eleven", "11"}, {"twelve", "12"}, {"thirteen", "13"},
+        {"fourteen", "14"}, {"fifteen", "15"}, {"sixteen", "16"}, {"seventeen", "17"},
+        {"eighteen", "18"}, {"nineteen", "19"}, {"twenty", "20"}, {"thirty", "30"},
+        {"forty", "40"}, {"fifty", "50"}, {"sixty", "60"}, {"seventy", "70"},
+        {"eighty", "80"}, {"ninety", "90"}, {"hundred", "100"},
     };
     for (size_t i = 0; i < sizeof(kWords) / sizeof(kWords[0]); i++) {
         if (strlen(kWords[i].num) == len && memcmp(kWords[i].num, tok, len) == 0 &&
@@ -394,7 +396,11 @@ static int num_grounded_by_words(QuipToolKind kind, const char *msg, const char 
         if (len == 2 && memcmp(tok, "30", 2) == 0 && msg_has_word(msg, "half")) return 1;
         if (len == 2 && memcmp(tok, "15", 2) == 0 && msg_has_word(msg, "quarter")) return 1;
     } else if (kind == QUIP_TOOL_CALC) {
-        if (len == 1 && tok[0] == '2' && msg_has_word(msg, "half")) return 1;
+        if (len == 1 && tok[0] == '2' &&
+            (msg_has_word(msg, "half") || msg_has_word(msg, "double") || msg_has_word(msg, "twice"))) {
+            return 1;
+        }
+        if (len == 1 && tok[0] == '3' && msg_has_word(msg, "triple")) return 1;
         if (len == 1 && tok[0] == '4' && msg_has_word(msg, "quarter")) return 1;
     }
     return 0;

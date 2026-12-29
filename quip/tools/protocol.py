@@ -13,9 +13,11 @@ _WORD_RE = re.compile(r"[a-zA-Z]+")
 _WORD_NUMS = {
     "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
     "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
-    "ten": "10", "eleven": "11", "twelve": "12", "fifteen": "15",
-    "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
-    "sixty": "60", "ninety": "90", "hundred": "100",
+    "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13",
+    "fourteen": "14", "fifteen": "15", "sixteen": "16", "seventeen": "17",
+    "eighteen": "18", "nineteen": "19", "twenty": "20", "thirty": "30",
+    "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70",
+    "eighty": "80", "ninety": "90", "hundred": "100",
 }
 
 
@@ -67,8 +69,10 @@ def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None
         if "quarter" in words:
             word_nums.add("15")
     else:
-        if "half" in words:
+        if "half" in words or "double" in words or "twice" in words:
             word_nums.add("2")
+        if "triple" in words:
+            word_nums.add("3")
         if "quarter" in words:
             word_nums.add("4")
 
