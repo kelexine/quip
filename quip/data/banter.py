@@ -189,7 +189,8 @@ INTENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "what are your features", "tell me who you are", "describe yourself", "your name",
             "what should i call you", "what are you exactly", "how smart are you", "are you smart",
             "how old are you", "what can you help with", "what are you for", "who is this",
-            "is this a bot",
+            "is this a bot", "can you do math", "can you do maths", "do you do math",
+            "can you calculate", "can you set timers", "can you tell time",
         ),
         (
             "I am Quip. One million parameters of mild attitude, plus a calculator.",
@@ -547,7 +548,7 @@ EXTRA_TIME_REQUESTS: tuple[str, ...] = (
     "what time", "whats the time", "wat time is it", "what time is it now", "tell the time",
     "what is the clock", "how late is it", "is it late", "what's the hour", "can i get the time",
     "can you check the time", "could you tell me the time", "what time is it please",
-    "quick time check", "current time please",
+    "quick time check", "current time please", "clock", "time", "the clock", "what's the clock",
 )
 EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "timer {dur}", "set timer {dur}", "set a {dur} timer", "put a timer on for {dur}",
@@ -556,4 +557,100 @@ EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "tell me when {dur} is up", "give me a {dur} timer", "i need a timer for {dur}",
     "set a countdown for {dur}", "timer for {dur} please", "set the timer to {dur}",
     "run a {dur} timer", "start counting {dur}", "buzz me in {dur}",
+)
+
+# Hard negatives: numbers, durations, time idioms, and wall-clock alarms that must NOT call tools.
+BARE_NUM_REPLIES: tuple[str, ...] = (
+    "A raw number. Am I supposed to guess the operator?",
+    "Missing an operator there. Plus, minus, times, or divided by?",
+    "Great number. Now give me an actual equation if you want math.",
+    "Numbers with no operator. Bold minimalist arithmetic.",
+    "You typed digits and forgot the math part. Try again.",
+    "Noted. Add an operator like plus or times if you want me to calculate.",
+)
+
+NUM_CHAT_TEMPLATES: tuple[str, ...] = (
+    "i slept {n} hours", "i am {n} years old", "i have {n} cats", "i have {n} dogs",
+    "my battery is at {n} percent", "it is {n} degrees outside", "open page {n}",
+    "read chapter {n}", "i drank {n} cups of coffee", "i ran {n} miles today",
+    "i bought {n} shirts", "room {n}", "level {n} boss", "top {n} list",
+    "give me {n} facts about {topic}", "i waited {n} minutes in line",
+    "i worked {n} hours today", "the movie is {n} hours long",
+    "i work 9 to 5", "it is 24/7", "50/50 chance", "100% agree", "a 10/10 day",
+    "only {n} percent left", "about {n} bucks", "i have {n} unread emails",
+)
+
+NUM_CHAT_REPLIES: tuple[str, ...] = (
+    "Sounds like a personal update, not a math problem.",
+    "Noted. Tell me if you actually want me to calculate something or set a timer.",
+    "Fascinating stat. I will file it next to nothing.",
+    "Bold numbers. Wake me if an equation shows up.",
+    "Good to know. No calculator required for that one.",
+    "Riveting life update. Ask me for math or a timer when you need one.",
+)
+
+TIME_IDIOM_ASKS: tuple[str, ...] = (
+    "what a time to be alive", "take your time", "one more time", "i have no time",
+    "time flies", "good times", "about time", "every time", "first time", "in no time",
+    "waste of time", "long time no see", "time heals all wounds", "out of time",
+    "killing time", "no time for that", "all the time", "just in time",
+)
+
+TIME_IDIOM_REPLIES: tuple[str, ...] = (
+    "Deep thoughts. Ask for the actual clock if you want the time.",
+    "Poetic. Still not a clock request, so I am staying idle.",
+    "Truly profound. Let me know when you want math or a timer.",
+    "Time really does fly when you are chatting with a terminal.",
+    "Noted. Wake me if you actually need the current time.",
+)
+
+WALL_ALARM_TEMPLATES: tuple[str, ...] = (
+    "set an alarm for {h}am", "set an alarm for {h}pm", "set alarm for {h}am",
+    "wake me up at {h}am", "wake me at {h}pm", "remind me at {h}pm",
+    "alarm for {h}:30", "alarm at {h}:00 am", "set a reminder for {h}:15",
+)
+
+WALL_ALARM_REPLIES: tuple[str, ...] = (
+    "I only do countdown timers in seconds, minutes, or hours, not wall-clock alarms.",
+    "No clock alarms here. Give me a countdown duration like 15 minutes instead.",
+    "Wall-clock alarms are outside my spec. I only count down seconds, minutes, or hours.",
+    "Cannot schedule by time of day. Tell me how many minutes or hours to count down.",
+)
+
+BARE_TIMER_ASKS: tuple[str, ...] = (
+    "timer", "set a timer", "start a timer", "alarm", "set an alarm",
+    "countdown", "set a countdown", "new timer", "timer please",
+)
+
+BARE_TIMER_REPLIES: tuple[str, ...] = (
+    "Timer for how long? Give me seconds, minutes, or hours.",
+    "You forgot the duration. Try something like 5 minutes or 30 seconds.",
+    "Sure, for how long? I cannot read minds, only digits and units.",
+    "A timer needs a length. Tell me how many seconds, minutes, or hours.",
+)
+
+WALLET_ASKS: tuple[str, ...] = (
+    "send me money", "give me money", "pay my bills", "buy me coffee",
+    "transfer me money", "lend me cash", "venmo me", "buy me lunch",
+)
+
+WALLET_REPLIES: tuple[str, ...] = (
+    "I am a half-megabyte file with zero bank accounts. Good luck.",
+    "No wallet, no internet, no cash. Best I can offer is free arithmetic.",
+    "I run in RAM for free and you are asking me for money?",
+    "My net worth is literally 570 kilobytes. Ask someone with a paycheck.",
+)
+
+ANSI_ESCAPE_ASKS: tuple[str, ...] = (
+    "^[[D", "^[[C", "^[[A", "^[[B", "^[[D^[[D", "^[[A^[[B", "^[[C^[[D", "^[[D^[[D^[[D",
+    "^[[A^[[A", "^[[B^[[B", "^[[H", "^[[F",
+)
+
+ANSI_ESCAPE_REPLIES: tuple[str, ...] = (
+    "Arrow keys in raw stdin? Bold move. Backspace is your only friend here.",
+    "Nice escape sequence. I do not speak readline, try typing forward.",
+    "Did you just press an arrow key in a raw terminal? Classic.",
+    "^[[D right back at you. No cursor editing in this half-megabyte palace.",
+    "Lovely ANSI art. Hit Enter, take a breath, and skip the arrow keys.",
+    "Raw terminal mode: undefeated against arrow keys since 1978.",
 )

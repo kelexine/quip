@@ -73,3 +73,52 @@ def test_sweep_coverage_operands_timers_and_typos():
     assert any(len(w) == len("minutes") and sorted(w) == sorted("minutes") and w != "minutes" for w in mutated), (
         "expected transposition typos"
     )
+
+
+def test_decimal_compact_hard_negatives_and_reply_placeholders():
+    from quip.data import persona
+    from quip.data.generate import conversations
+
+    # Every non-error tool reply template must echo {r}
+    for key, templates in persona.REPLIES.items():
+        if key == "calc_error":
+            continue
+        for tmpl in templates:
+            assert "{r}" in tmpl, f"missing {{r}} placeholder in persona.REPLIES[{key!r}]: {tmpl!r}"
+
+    docs = list(conversations(6000, seed=19))
+    joined = "\n".join(docs)
+    # Decimal literal inputs in calc
+    dec_calcs = re.findall(r"<\|t\|>calc (\S*\.\S*)<\|r\|>(-?\d+(?:\.\d+)?)", joined)
+    assert dec_calcs, "expected decimal literal calc inputs"
+    for expr, res in dec_calcs:
+        assert calculate(expr) == res
+    # Compact parenthesized multi-op expressions
+    assert re.search(r"<\|u\|>[^<]*\(-?\d+[+-]-?\d+\)[*/]-?\d+", joined), "expected compact parenthesized multi-op"
+    # Hour timers > 24 and explicit unit typos (including 5-letter "hours" -> huors/horus)
+    hour_vals = [int(n) for n in re.findall(r"<\|t\|>timer (\d+)h<\|r\|>", joined)]
+    assert any(n > 24 for n in hour_vals), "expected hour timers > 24"
+    assert re.search(r"\b(?:munites|minuts|huors|horus)\b", joined, re.I), "expected explicit unit typos"
+    # Hard negatives: bare numbers & wall-clock alarms must NOT invoke tools
+    turns = [t for d in docs for t in d.split("<|e|>")[0].split("<|u|>")[1:]]
+    bare_num_turns = [t for t in turns if re.match(r"^-?\d+(?:\s+-?\d+)?<\|a\|>", t)]
+    assert bare_num_turns and all("<|t|>" not in t for t in bare_num_turns), "bare numbers must not call tools"
+    alarm_turns = [t for t in turns if re.search(r"\b\d+(?::\d+)?\s*(?:am|pm)\b", t.split("<|a|>")[0], re.I)]
+    assert alarm_turns and all("<|t|>" not in t for t in alarm_turns), "wall-clock alarms must not call tools"
+
+    # Every generated tool call must pass the engine-side number-grounding guard
+    from quip.tools import parse_call, tool_args_grounded
+
+    for d in docs[:3000]:
+        prev = None
+        for turn in d.split("<|e|>")[0].split("<|u|>")[1:]:
+            user_msg, _, rest = turn.partition("<|a|>")
+            if "<|t|>" in rest:
+                raw_call, _, after = rest.partition("<|r|>")
+                res, _, _ = after.partition("<|a|>")
+                call = parse_call(raw_call)
+                assert call is not None and tool_args_grounded(call, user_msg, prev_result=prev), (
+                    f"ungrounded generated call: user={user_msg!r} call={call} prev={prev!r}"
+                )
+                if call.name == "calc" and res != "error":
+                    prev = res

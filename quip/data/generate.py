@@ -91,6 +91,11 @@ def _wrap(rng: random.Random, text: str) -> str:
 
 
 VOWELS = "aeiou"
+_PROTECTED_TYPO_WORDS = frozenset({
+    "quarter", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+    "sixteen", "seventeen", "eighteen", "nineteen", "twenty",
+    "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+})
 
 
 def _mutate_word(rng: random.Random, w: str) -> str:
@@ -113,11 +118,14 @@ def _mutate_word(rng: random.Random, w: str) -> str:
 
 
 def _typo(rng: random.Random, text: str) -> str:
-    """Inject one realistic inner typo in a single long word."""
+    """Inject one realistic inner typo in a single long word (preserving word-number tokens)."""
     if rng.random() >= TYPO_P:
         return text
     words = text.split(" ")
-    idx = [i for i, w in enumerate(words) if len(w) >= MIN_TYPO_WORD and w.isalpha()]
+    idx = [
+        i for i, w in enumerate(words)
+        if len(w) >= MIN_TYPO_WORD and w.isalpha() and w.lower() not in _PROTECTED_TYPO_WORDS
+    ]
     if not idx:
         return text
     i = rng.choice(idx)
@@ -166,9 +174,27 @@ def _noisy(rng: random.Random, text: str, allow_punct: bool = False) -> str:
 OPERAND_MAX_DIGITS = 8
 ROUND_OPERAND_P = 0.20  # trailing-zero operands (90000) are where tiny models drop digits
 NEGATIVE_OPERAND_P = 0.15
+DECIMAL_OPERAND_P = 0.14  # decimal literal inputs (3.5, 10.25, 0.5) matching rational calc
+CALC_PREFIX_WRAP_P = 0.12  # conversational prefixes like "yes, multiply 60000 by 60000"
+CALC_OP_TYPO_P = 0.08
 TIMER_MAX_SECS = 120
 TIMER_MAX_MINS = 120
-TIMER_MAX_HOURS = 24
+TIMER_MAX_HOURS = 120
+UNIT_TYPO_P = 0.14
+HARD_NEG_CHAT_P = 0.14
+
+CALC_PREFIX_WRAPPERS = ("yes, ", "ok, ", "okay, ", "hey, ", "sure, ", "actually, ", "please ")
+CALC_OP_TYPOS: dict[str, tuple[str, ...]] = {
+    "+": ("plsu", "puls"),
+    "-": ("mnius", "minsu"),
+    "*": ("tiems", "tims", "muliplied by", "mutiplied by"),
+    "/": ("devided by", "devided bt", "divded by", "divided bt"),
+}
+TIMER_UNIT_TYPOS: dict[str, tuple[str, ...]] = {
+    "s": ("secnds", "seonds", "secconds"),
+    "m": ("munites", "minuts", "minites", "minuetes", "mintues"),
+    "h": ("huors", "horus", "houres"),
+}
 
 
 def _pick_operand(rng: random.Random, max_digits: int = OPERAND_MAX_DIGITS) -> int:
@@ -184,70 +210,103 @@ def _pick_operand(rng: random.Random, max_digits: int = OPERAND_MAX_DIGITS) -> i
     return val
 
 
+def _pick_decimal_operand(rng: random.Random) -> str:
+    """Return a clean decimal literal string (1-3 int digits, 1-2 frac digits, no trailing zero)."""
+    whole = rng.randrange(10 ** rng.randint(1, 3)) if rng.random() < 0.75 else 0
+    frac = rng.choice((1, 2, 25, 3, 4, 5, 6, 75, 8, 9, rng.randint(1, 99)))
+    text = f"{whole}.{str(frac).rstrip('0') or '5'}"
+    if rng.random() < NEGATIVE_OPERAND_P:
+        return f"-{text}"
+    return text
+
+
 def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
-    """Generate a 3-operand precedence or parenthesized expression and natural prompt."""
+    """Generate a 3- or 4-operand precedence/parenthesized expression (compact or spaced)."""
     a, b, c = _pick_operand(rng, 2), _pick_operand(rng, 2), _pick_operand(rng, 2)
-    op1 = rng.choice(("+", "-"))
-    op2 = rng.choice(("*", "/"))
-    if op2 == "/" and c == 0:
-        c = rng.randint(2, 9)
-    if op2 == "/" and b == 0:
-        b = rng.randint(2, 9)
-    pattern = rng.randint(0, 3)
+    op1, op2 = rng.choice(("+", "-")), rng.choice(("*", "/"))
+    b = rng.randint(2, 9) if (op2 == "/" and b == 0) else b
+    c = rng.randint(2, 9) if (op2 == "/" and c == 0) else c
+    pattern = rng.randint(0, 6)
     if pattern == 0:
-        expr = f"{a}{op1}{b}{op2}{c}"
-        spaced = f"{a} {op1} {b} {op2} {c}"
+        expr, spaced = f"{a}{op1}{b}{op2}{c}", f"{a} {op1} {b} {op2} {c}"
     elif pattern == 1:
-        expr = f"{a}{op2}{b}{op1}{c}"
-        spaced = f"{a} {op2} {b} {op1} {c}"
+        expr, spaced = f"{a}{op2}{b}{op1}{c}", f"{a} {op2} {b} {op1} {c}"
     elif pattern == 2:
-        expr = f"({a}{op1}{b}){op2}{c}"
-        spaced = f"({a} {op1} {b}) {op2} {c}"
+        expr, spaced = f"({a}{op1}{b}){op2}{c}", f"({a} {op1} {b}) {op2} {c}"
+    elif pattern == 3:
+        expr, spaced = f"{a}{op2}({b}{op1}{c})", f"{a} {op2} ({b} {op1} {c})"
+    elif pattern == 4:
+        pa, pb, pc = abs(a) or 2, abs(b) or 3, abs(c) or 2
+        expr, spaced = f"-({pa}{op1}{pb})*{pc}", f"-({pa} {op1} {pb}) * {pc}"
+    elif pattern == 5:
+        d = rng.randint(1, 20)
+        pa, pb, pc = abs(a) + 20, rng.randint(2, 9), rng.randint(2, 12)
+        expr, spaced = f"{pa}-{pb}*{pc}+{d}", f"{pa} - {pb} * {pc} + {d}"
     else:
-        expr = f"{a}{op2}({b}{op1}{c})"
-        spaced = f"{a} {op2} ({b} {op1} {c})"
+        pa, pb, pc, pd = rng.randint(2, 9), rng.randint(1, 9), rng.randint(2, 9), rng.randint(2, 9)
+        if rng.random() < 0.25:
+            expr, spaced = f"{pa}/({pb}-{pb})", f"{pa} / ({pb} - {pb})"
+        else:
+            expr, spaced = f"{pa}*({pb}+{pc}*{pd})", f"{pa} * ({pb} + {pc} * {pd})"
+    shown = expr if rng.random() < 0.50 else spaced
     ask = rng.choice((
-        f"what is {spaced}?",
-        f"what's {spaced}?",
-        f"compute {spaced}",
-        f"calculate {spaced}",
-        f"solve {spaced}",
-        spaced,
+        f"what is {shown}?", f"what's {shown}?", f"compute {shown}",
+        f"calculate {shown}", f"solve {shown}", shown,
     ))
     return ask, expr
 
 
+def _make_word_calc(rng: random.Random, op: str) -> tuple[str, str]:
+    """Generate small word-number arithmetic (both bare and 'what is ...?' forms)."""
+    a = rng.choice(list(SMALL_WORDS))
+    b = rng.choice(list(SMALL_WORDS))
+    w = rng.choice(OP_WORDS[op])
+    ask = rng.choice((
+        f"what is {SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}?",
+        f"{SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}",
+        f"compute {SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}",
+    ))
+    return ask, f"{a}{op}{b}"
+
+
+def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[str, str]:
+    """Generate a single binary calc prompt (integer or decimal operands, optional op typo)."""
+    if rng.random() < DECIMAL_OPERAND_P:
+        a_s = _pick_decimal_operand(rng)
+        b_s = _pick_decimal_operand(rng) if rng.random() < 0.5 else str(_pick_operand(rng, 3))
+    else:
+        a_v, b_v = _pick_operand(rng), _pick_operand(rng)
+        if op == "/" and rng.random() < 0.04:
+            b_v = 0
+        a_s, b_s = str(a_v), str(b_v)
+    if use_prefix:
+        ask = rng.choice(persona.CALC_PREFIX[op]).format(a=a_s, b=b_s)
+    else:
+        word = rng.choice(CALC_OP_TYPOS[op]) if rng.random() < CALC_OP_TYPO_P else rng.choice(OP_WORDS[op])
+        ask = rng.choice(persona.CALC_INFIX).format(a=a_s, b=b_s, op=op, w=word)
+    if rng.random() < CALC_PREFIX_WRAP_P:
+        ask = rng.choice(CALC_PREFIX_WRAPPERS) + ask
+    return ask, f"{a_s}{op}{b_s}"
+
+
 def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
     op = rng.choice(list(OP_WORDS))
-    expr: str | None = None
     if prev_val is not None and rng.random() < 0.65:
-        a_str = prev_val
-        b = _pick_operand(rng, max_digits=3)
-        if op == "/" and b == 0:
-            b = rng.randint(2, 9)
-        ask = rng.choice(persona.CALC_FOLLOWUP[op]).format(b=b)
-        expr = f"{a_str}{op}{b}"
+        b_s = _pick_decimal_operand(rng) if rng.random() < 0.15 else str(
+            rng.randint(2, 9) if op == "/" else _pick_operand(rng, max_digits=3)
+        )
+        if op == "/" and b_s in ("0", "-0", "0.0"):
+            b_s = str(rng.randint(2, 9))
+        ask = rng.choice(persona.CALC_FOLLOWUP[op]).format(b=b_s)
+        expr = f"{prev_val}{op}{b_s}"
     else:
         style = rng.random()
-        if style < 0.12:
+        if style < 0.18:
             ask, expr = _make_multi_op_calc(rng)
-        elif style < 0.20:
-            # Small word-number arithmetic ("five plus seven", "ten times twelve")
-            a = rng.choice(list(SMALL_WORDS))
-            b = rng.choice(list(SMALL_WORDS))
-            ask = f"what is {SMALL_WORDS[a]} {rng.choice(OP_WORDS[op])} {SMALL_WORDS[b]}?"
-            expr = f"{a}{op}{b}"
+        elif style < 0.27:
+            ask, expr = _make_word_calc(rng, op)
         else:
-            a, b = _pick_operand(rng), _pick_operand(rng)
-            if op == "/" and rng.random() < 0.04:
-                b = 0
-            if style < 0.52:
-                ask = rng.choice(persona.CALC_PREFIX[op]).format(a=a, b=b)
-            else:
-                ask = rng.choice(persona.CALC_INFIX).format(
-                    a=a, b=b, op=op, w=rng.choice(OP_WORDS[op])
-                )
-            expr = f"{a}{op}{b}"
+            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.56)
 
     call = Call("calc", expr)
     pool = persona.REPLIES["calc"]
@@ -265,21 +324,23 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
 
 def _make_timer_turn(rng: random.Random) -> str:
     template = rng.choice(TIMER_TEMPLATES)
-    r = rng.random()
-    if r < 0.25:
+    if rng.random() < 0.23:
         dur, arg, secs = rng.choice(WORD_TIMERS)
     else:
         u_roll = rng.random()
-        if u_roll < 0.38:
+        if u_roll < 0.36:
             n, base, code, mult = rng.randint(1, TIMER_MAX_SECS), "second", "s", 1
-        elif u_roll < 0.78:
+        elif u_roll < 0.74:
             n, base, code, mult = rng.randint(1, TIMER_MAX_MINS), "minute", "m", 60
         else:
-            n, base, code, mult = rng.randint(1, TIMER_MAX_HOURS), "hour", "h", 3600
+            n = rng.randint(1, 24) if rng.random() < 0.70 else rng.randint(25, TIMER_MAX_HOURS)
+            base, code, mult = "hour", "h", 3600
         abbr = rng.random()
         if abbr < 0.12:
             dur = f"{n}{code}"
-        elif abbr < 0.40:
+        elif abbr < 0.12 + UNIT_TYPO_P:
+            dur = f"{n} {rng.choice(TIMER_UNIT_TYPOS[code])}"
+        elif abbr < 0.48:
             short = {"s": "sec", "m": "min", "h": "hr"}[code]
             unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
             dur = f"{n} {unit}"
@@ -296,11 +357,16 @@ def _make_compound_turn(rng: random.Random) -> str:
     a, b = rng.randint(2, 999), rng.randint(2, 999)
     c, d = rng.randint(2, 99), rng.randint(2, 99)
     dur, _, _ = rng.choice(WORD_TIMERS)
+    op = rng.choice(("+", "-", "*"))
     patterns = (
         f"what is {a} times {b} and add {c} and {d}",
         f"what's {a} * {b}, add {c} and {d} and remind me in {dur}",
         f"compute {a} plus {b} and set a timer for {dur}",
+        f"what is {a}{op}{b} and what time is it",
+        f"what is {a} {op} {b} and tell me the time",
+        f"{a}{op}{b} and set a timer for {dur}",
         f"what time is it and what is {a} minus {b}?",
+        f"tell me the time and set a timer for {dur}",
         f"set a timer for {dur} and tell me the time",
     )
     ask = rng.choice(patterns)
@@ -308,10 +374,43 @@ def _make_compound_turn(rng: random.Random) -> str:
     return f"<|u|>{_noisy(rng, ask, allow_punct=True)}<|a|>{_reply(rng, replies)}"
 
 
+def _make_hard_negative_turn(rng: random.Random) -> str:
+    """Chat turn containing digits, durations, time idioms, alarms, or ANSI keys (NO tool call)."""
+    roll = rng.random()
+    if roll < 0.26:
+        if rng.random() < 0.55:
+            ask = str(_pick_operand(rng, max_digits=4))
+        else:
+            ask = f"{_pick_operand(rng, max_digits=3)} {_pick_operand(rng, max_digits=3)}"
+        return f"<|u|>{ask}<|a|>{_reply(rng, banter.BARE_NUM_REPLIES)}"
+    if roll < 0.56:
+        n = rng.randint(2, 99)
+        tmpl = rng.choice(banter.NUM_CHAT_TEMPLATES)
+        ask = tmpl.format(n=n, topic=rng.choice(banter.OOD_TOPICS))
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NUM_CHAT_REPLIES)}"
+    if roll < 0.70:
+        ask = rng.choice(banter.TIME_IDIOM_ASKS)
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.TIME_IDIOM_REPLIES)}"
+    if roll < 0.80:
+        h = rng.randint(1, 12)
+        ask = rng.choice(banter.WALL_ALARM_TEMPLATES).format(h=h)
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALL_ALARM_REPLIES)}"
+    if roll < 0.88:
+        ask = rng.choice(banter.BARE_TIMER_ASKS)
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.BARE_TIMER_REPLIES)}"
+    if roll < 0.94:
+        ask = rng.choice(banter.WALLET_ASKS)
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALLET_REPLIES)}"
+    ask = rng.choice(banter.ANSI_ESCAPE_ASKS)
+    return f"<|u|>{ask}<|a|>{_reply(rng, banter.ANSI_ESCAPE_REPLIES)}"
+
+
 def make_turn(rng: random.Random, kind: str | None = None,
               prev_calc: str | None = None) -> tuple[str, str | None]:
     kind = kind or rng.choices(KINDS, WEIGHTS)[0]
     if kind == "chat":
+        if rng.random() < HARD_NEG_CHAT_P:
+            return _make_hard_negative_turn(rng), None
         asks, answers = banter.INTENTS[rng.choice(list(banter.INTENTS))]
         return f"<|u|>{_ask(rng, rng.choice(asks), allow_punct=True)}<|a|>{_reply(rng, answers)}", None
     if kind == "followup":

@@ -68,6 +68,8 @@ CALC_INFIX = (
     "how much is {a} {w} {b}?",
     "tell me {a} {w} {b}",
     "calc {a} {op} {b}",
+    "calc({a}{op}{b})",
+    "calc({a} {op} {b})",
     "do {a} {op} {b}",
 )
 
@@ -76,7 +78,9 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
     "+": (
         "add {a} and {b}",
         "add {a} to {b}",
+        "add {a} {b}",
         "sum {a} and {b}",
+        "sum {a} {b}",
         "sum of {a} and {b}",
         "what is the sum of {a} and {b}?",
         "combine {a} and {b}",
@@ -94,11 +98,13 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
     "*": (
         "multiply {a} by {b}",
         "multiply {a} and {b}",
+        "multiply {a} {b}",
         "product of {a} and {b}",
         "what is the product of {a} and {b}?",
     ),
     "/": (
         "divide {a} by {b}",
+        "divide {a} {b}",
         "split {a} by {b}",
         "quotient of {a} and {b}",
         "what is the quotient of {a} and {b}?",
@@ -173,7 +179,7 @@ REPLIES = {
     "calc_zero": (
         "{r}. Zero. A big fat nothing, delivered fast.",
         "{r}. All that effort for zero.",
-        "Zero. Impressive use of everyone's time.",
+        "{r}. Impressive use of everyone's time.",
         "{r}. The exact amount of excitement I feel.",
         "That is {r}. Truly the emptiest of answers.",
         "{r}. Nothing. Absolutely nothing. Enjoy.",
@@ -201,6 +207,10 @@ REPLIES = {
         "{r}. I stopped at four decimal places before I lost interest.",
         "That is {r}. Close enough. You were not building a rocket anyway.",
         "{r}. Rounded to four decimals, because nobody needs the rest.",
+        "{r}. Decimals included at no extra charge.",
+        "{r}. Not even a whole number, tragic.",
+        "That comes to {r}. Fractions are messy like that.",
+        "{r}. Clean enough for a pocket calculator.",
     ),
     "calc_error": (
         "Even I will not do that one.",
