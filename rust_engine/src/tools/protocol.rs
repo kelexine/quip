@@ -106,9 +106,10 @@ pub fn parse_call(text: &str) -> Option<QuipCall> {
     })
 }
 
-fn msg_has_exact_num(msg: &str, tok: &str) -> bool {
-    let b = msg.as_bytes();
+fn count_exact_num(text: &str, tok: &str) -> usize {
+    let b = text.as_bytes();
     let mut i = 0;
+    let mut count = 0;
     while i < b.len() {
         if b[i].is_ascii_digit() {
             let s = i;
@@ -121,19 +122,20 @@ fn msg_has_exact_num(msg: &str, tok: &str) -> bool {
                     i += 1;
                 }
             }
-            if &msg[s..i] == tok {
-                return true;
+            if &text[s..i] == tok {
+                count += 1;
             }
         } else {
             i += 1;
         }
     }
-    false
+    count
 }
 
-fn msg_has_word(msg: &str, word: &str) -> bool {
+fn count_word(msg: &str, word: &str) -> usize {
     let b = msg.as_bytes();
     let mut i = 0;
+    let mut count = 0;
     while i < b.len() {
         if b[i].is_ascii_alphabetic() {
             let s = i;
@@ -141,6 +143,95 @@ fn msg_has_word(msg: &str, word: &str) -> bool {
                 i += 1;
             }
             if msg[s..i].eq_ignore_ascii_case(word) {
+                count += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn msg_has_word(msg: &str, word: &str) -> bool {
+    count_word(msg, word) > 0
+}
+
+fn edit_dist_ascii_lower(w: &str, target: &[u8]) -> usize {
+    let a = w.as_bytes();
+    let m = target.len();
+    let mut prev = [0usize; 12];
+    let mut cur = [0usize; 12];
+    for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
+        *slot = j;
+    }
+    for (i, &ca) in a.iter().enumerate() {
+        let ca_l = ca.to_ascii_lowercase();
+        cur[0] = i + 1;
+        for (j, &cb) in target.iter().enumerate() {
+            let cost = usize::from(ca_l != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        prev[..=m].copy_from_slice(&cur[..=m]);
+    }
+    prev[m]
+}
+
+fn word_matches_unit(w: &str, unit: u8) -> bool {
+    let len = w.len();
+    let first = w.as_bytes().first().map(u8::to_ascii_lowercase);
+    match unit {
+        b's' => {
+            w.eq_ignore_ascii_case("sec")
+                || w.eq_ignore_ascii_case("secs")
+                || ((5..=9).contains(&len)
+                    && first == Some(b's')
+                    && (edit_dist_ascii_lower(w, b"second") <= 2
+                        || edit_dist_ascii_lower(w, b"seconds") <= 2))
+        }
+        b'm' => {
+            w.eq_ignore_ascii_case("min")
+                || w.eq_ignore_ascii_case("mins")
+                || w.eq_ignore_ascii_case("half")
+                || w.eq_ignore_ascii_case("quarter")
+                || ((5..=9).contains(&len)
+                    && first == Some(b'm')
+                    && (edit_dist_ascii_lower(w, b"minute") <= 2
+                        || edit_dist_ascii_lower(w, b"minutes") <= 2))
+        }
+        b'h' => {
+            w.eq_ignore_ascii_case("hr")
+                || w.eq_ignore_ascii_case("hrs")
+                || ((3..=7).contains(&len)
+                    && first == Some(b'h')
+                    && w.bytes()
+                        .any(|c| matches!(c.to_ascii_lowercase(), b'o' | b'u'))
+                    && (edit_dist_ascii_lower(w, b"hour") <= 2
+                        || edit_dist_ascii_lower(w, b"hours") <= 2))
+        }
+        _ => false,
+    }
+}
+
+fn timer_unit_grounded(msg: &str, unit: u8) -> bool {
+    let b = msg.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < b.len()
+                && b[i].to_ascii_lowercase() == unit
+                && (i + 1 >= b.len() || !b[i + 1].is_ascii_alphabetic())
+            {
+                return true;
+            }
+        } else if b[i].is_ascii_alphabetic() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if word_matches_unit(&msg[s..i], unit) {
                 return true;
             }
         } else {
@@ -150,14 +241,15 @@ fn msg_has_word(msg: &str, word: &str) -> bool {
     false
 }
 
-fn num_grounded_by_words(kind: QuipToolKind, msg: &str, tok: &str) -> bool {
+fn count_word_grounded(kind: QuipToolKind, msg: &str, tok: &str) -> usize {
+    let mut count = 0;
     for &(w, num) in WORD_NUMS {
-        if num == tok && msg_has_word(msg, w) {
-            return true;
+        if num == tok {
+            count += count_word(msg, w);
         }
     }
     if tok == "45" && msg_has_word(msg, "forty") && msg_has_word(msg, "five") {
-        return true;
+        count += 1;
     }
     match kind {
         QuipToolKind::Timer => {
@@ -165,33 +257,50 @@ fn num_grounded_by_words(kind: QuipToolKind, msg: &str, tok: &str) -> bool {
                 && !msg.bytes().any(|c| c.is_ascii_digit())
                 && (msg_has_word(msg, "a") || msg_has_word(msg, "an"))
             {
-                return true;
+                count += 1;
             }
-            (tok == "30" && msg_has_word(msg, "half"))
-                || (tok == "15" && msg_has_word(msg, "quarter"))
+            if tok == "30" && msg_has_word(msg, "half") {
+                count += 1;
+            }
+            if tok == "15" && msg_has_word(msg, "quarter") {
+                count += 1;
+            }
         }
         QuipToolKind::Calc => {
-            (tok == "2"
-                && (msg_has_word(msg, "half")
-                    || msg_has_word(msg, "double")
-                    || msg_has_word(msg, "twice")))
-                || (tok == "3" && msg_has_word(msg, "triple"))
-                || (tok == "4" && msg_has_word(msg, "quarter"))
+            if tok == "2" {
+                count +=
+                    count_word(msg, "half") + count_word(msg, "double") + count_word(msg, "twice");
+            } else if tok == "3" {
+                count += count_word(msg, "triple");
+            } else if tok == "4" {
+                count += count_word(msg, "quarter");
+            }
         }
-        _ => false,
+        _ => {}
     }
+    count
 }
 
-/// Verify every numeric literal in `call.arg` is grounded in `user_msg`, `prev_result`,
-/// or known English word-number/duration phrases.
+/// Verify numeric literals (with multiset counts) and timer units are grounded in `user_msg`,
+/// `prev_result`, or known English word-number/duration phrases.
 #[must_use]
 pub fn tool_args_grounded(call: &QuipCall, user_msg: &str, prev_result: Option<&str>) -> bool {
     match call.kind {
         QuipToolKind::Time => return true,
         QuipToolKind::None => return false,
-        QuipToolKind::Calc | QuipToolKind::Timer => {}
+        QuipToolKind::Timer => {
+            let Some(&unit) = call.arg.as_bytes().last() else {
+                return false;
+            };
+            if !matches!(unit, b's' | b'm' | b'h') || !timer_unit_grounded(user_msg, unit) {
+                return false;
+            }
+        }
+        QuipToolKind::Calc => {}
     }
     let prev_abs = prev_result.map(|s| s.strip_prefix('-').unwrap_or(s));
+    let has_square = call.kind == QuipToolKind::Calc
+        && (msg_has_word(user_msg, "square") || msg_has_word(user_msg, "squared"));
     let b = call.arg.as_bytes();
     let mut i = 0;
     let mut found_any = false;
@@ -209,10 +318,14 @@ pub fn tool_args_grounded(call: &QuipCall, user_msg: &str, prev_result: Option<&
             }
             let tok = &call.arg[s..i];
             found_any = true;
-            let ok = msg_has_exact_num(user_msg, tok)
-                || prev_abs.is_some_and(|p| p == tok)
-                || num_grounded_by_words(call.kind, user_msg, tok);
-            if !ok {
+            let need = count_exact_num(&call.arg, tok);
+            let mut have = count_exact_num(user_msg, tok)
+                + usize::from(prev_abs.is_some_and(|p| p == tok))
+                + count_word_grounded(call.kind, user_msg, tok);
+            if has_square {
+                have *= 2;
+            }
+            if have < need {
                 return false;
             }
         } else {
@@ -391,6 +504,30 @@ mod tests {
         assert!(tool_args_grounded(
             &forty_five,
             "set a timer for forty five minutes",
+            None
+        ));
+
+        // Multiset occurrence checks & square
+        let dup_timer = parse_call("<|t|>calc 120-120").expect("calc");
+        assert!(!tool_args_grounded(&dup_timer, "timer 120 min", None));
+        assert!(tool_args_grounded(&dup_timer, "120 - 120", None));
+        let sq = parse_call("<|t|>calc 15*15").expect("calc");
+        assert!(tool_args_grounded(&sq, "square 15", None));
+
+        // Timer unit grounding (rejects min->s and hour->m flips; accepts typos)
+        let wrong_s = parse_call("<|t|>timer 20s").expect("timer");
+        assert!(!tool_args_grounded(
+            &wrong_s,
+            "set a timer for 20 min",
+            None
+        ));
+        let wrong_m = parse_call("<|t|>timer 45m").expect("timer");
+        assert!(!tool_args_grounded(&wrong_m, "timer for 45 hour", None));
+        let typo_m = parse_call("<|t|>timer 8m").expect("timer");
+        assert!(tool_args_grounded(&typo_m, "timer for 8 munites", None));
+        assert!(!tool_args_grounded(
+            &parse_call("<|t|>timer 8s").expect("timer"),
+            "timer for 8 munites",
             None
         ));
     }

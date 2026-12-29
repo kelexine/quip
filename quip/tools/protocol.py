@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 SPECIALS = ("<|pad|>", "<|bos|>", "<|e|>", "<|u|>", "<|a|>", "<|t|>", "<|r|>")
@@ -19,6 +20,41 @@ _WORD_NUMS = {
     "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70",
     "eighty": "80", "ninety": "90", "hundred": "100",
 }
+
+
+def _edit_dist(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _word_matches_unit(w: str, unit: str) -> bool:
+    if unit == "s":
+        return w in ("sec", "secs") or (
+            5 <= len(w) <= 9 and w[0] == "s"
+            and (_edit_dist(w, "second") <= 2 or _edit_dist(w, "seconds") <= 2)
+        )
+    if unit == "m":
+        return w in ("min", "mins", "half", "quarter") or (
+            5 <= len(w) <= 9 and w[0] == "m"
+            and (_edit_dist(w, "minute") <= 2 or _edit_dist(w, "minutes") <= 2)
+        )
+    if unit == "h":
+        return w in ("hr", "hrs") or (
+            3 <= len(w) <= 7 and w[0] == "h" and ("o" in w or "u" in w)
+            and (_edit_dist(w, "hour") <= 2 or _edit_dist(w, "hours") <= 2)
+        )
+    return False
+
+
+def _timer_unit_grounded(user_msg: str, unit: str) -> bool:
+    if re.search(rf"\d+{unit}(?![a-zA-Z])", user_msg, re.IGNORECASE):
+        return True
+    return any(_word_matches_unit(w.lower(), unit) for w in _WORD_RE.findall(user_msg))
 
 
 @dataclass(frozen=True)
@@ -44,8 +80,8 @@ def parse_call(text: str) -> Call | None:
 
 
 def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None) -> bool:
-    """Verify every numeric literal in `call.arg` is grounded in `user_msg`, `prev_result`,
-    or known English word-number/duration phrases (matching Rust and C11 engines)."""
+    """Verify numeric literals (with multiset counts) and timer units are grounded in `user_msg`,
+    `prev_result`, or known English word-number/duration phrases (matching Rust and C11 engines)."""
     if call.name == "time":
         return True
     if call.name not in ("calc", "timer"):
@@ -53,28 +89,40 @@ def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None
     arg_nums = _NUM_RE.findall(call.arg)
     if not arg_nums:
         return False
-
-    msg_nums = set(_NUM_RE.findall(user_msg))
-    if prev_result:
-        msg_nums.add(prev_result.lstrip("-"))
-    words = {w.lower() for w in _WORD_RE.findall(user_msg)}
-    word_nums = {num for w, num in _WORD_NUMS.items() if w in words}
-    if "forty" in words and "five" in words:
-        word_nums.add("45")
     if call.name == "timer":
-        if not any(ch.isdigit() for ch in user_msg) and ("a" in words or "an" in words):
-            word_nums.add("1")
-        if "half" in words:
-            word_nums.add("30")
-        if "quarter" in words:
-            word_nums.add("15")
-    else:
-        if "half" in words or "double" in words or "twice" in words:
-            word_nums.add("2")
-        if "triple" in words:
-            word_nums.add("3")
-        if "quarter" in words:
-            word_nums.add("4")
+        if not call.arg or call.arg[-1] not in ("s", "m", "h"):
+            return False
+        if not _timer_unit_grounded(user_msg, call.arg[-1]):
+            return False
 
-    allowed = msg_nums | word_nums
-    return all(n in allowed for n in arg_nums)
+    have = Counter(_NUM_RE.findall(user_msg))
+    if prev_result:
+        have[prev_result.lstrip("-")] += 1
+    words = [w.lower() for w in _WORD_RE.findall(user_msg)]
+    for w in words:
+        if w in _WORD_NUMS:
+            have[_WORD_NUMS[w]] += 1
+    word_set = set(words)
+    if "forty" in word_set and "five" in word_set:
+        have["45"] += 1
+    if call.name == "timer":
+        if not any(ch.isdigit() for ch in user_msg) and ("a" in word_set or "an" in word_set):
+            have["1"] += 1
+        if "half" in word_set:
+            have["30"] += 1
+        if "quarter" in word_set:
+            have["15"] += 1
+    else:
+        for w in words:
+            if w in ("half", "double", "twice"):
+                have["2"] += 1
+            elif w == "triple":
+                have["3"] += 1
+            elif w == "quarter":
+                have["4"] += 1
+        if "square" in word_set or "squared" in word_set:
+            for k in list(have):
+                have[k] *= 2
+
+    need = Counter(arg_nums)
+    return all(have[n] >= cnt for n, cnt in need.items())

@@ -70,6 +70,16 @@ def test_number_grounding_guard():
     assert not tool_args_grounded(Call("timer", "1h"), "set a timer for 10 min")
     assert tool_args_grounded(Call("timer", "30m"), "half an hour timer")
     assert tool_args_grounded(Call("timer", "45m"), "set a timer for forty five minutes")
+    # Multiset occurrence counts & square
+    assert not tool_args_grounded(Call("calc", "120-120"), "timer 120 min")
+    assert not tool_args_grounded(Call("calc", "50-50"), "50")
+    assert tool_args_grounded(Call("calc", "120-120"), "120 - 120")
+    assert tool_args_grounded(Call("calc", "15*15"), "square 15")
+    # Timer unit grounding (rejects min->s / hour->m flips; accepts typos)
+    assert not tool_args_grounded(Call("timer", "20s"), "set a timer for 20 min")
+    assert not tool_args_grounded(Call("timer", "45m"), "timer for 45 hour")
+    assert not tool_args_grounded(Call("timer", "8s"), "timer for 8 munites")
+    assert tool_args_grounded(Call("timer", "8m"), "timer for 8 munites")
 
 
 def test_vectorized_batching_parity(tmp_path):

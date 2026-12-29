@@ -109,6 +109,23 @@ static void test_protocol_and_exec(void) {
     assert(quip_parse_call("<|t|>timer 45m", &c));
     assert(quip_tool_args_grounded(&c, "set a timer for forty five minutes", NULL));
 
+    /* Multiset occurrence counts & square */
+    assert(quip_parse_call("<|t|>calc 120-120", &c));
+    assert(!quip_tool_args_grounded(&c, "timer 120 min", NULL));
+    assert(quip_tool_args_grounded(&c, "120 - 120", NULL));
+    assert(quip_parse_call("<|t|>calc 15*15", &c));
+    assert(quip_tool_args_grounded(&c, "square 15", NULL));
+
+    /* Timer unit grounding */
+    assert(quip_parse_call("<|t|>timer 20s", &c));
+    assert(!quip_tool_args_grounded(&c, "set a timer for 20 min", NULL));
+    assert(quip_parse_call("<|t|>timer 45m", &c));
+    assert(!quip_tool_args_grounded(&c, "timer for 45 hour", NULL));
+    assert(quip_parse_call("<|t|>timer 8m", &c));
+    assert(quip_tool_args_grounded(&c, "timer for 8 munites", NULL));
+    assert(quip_parse_call("<|t|>timer 8s", &c));
+    assert(!quip_tool_args_grounded(&c, "timer for 8 munites", NULL));
+
     assert(quip_parse_call("<|t|>calc 10/0", &c));
     quip_exec_call(&c, out, sizeof(out), NULL);
     assert(strcmp(out, "error") == 0);
