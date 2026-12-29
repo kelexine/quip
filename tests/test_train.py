@@ -208,3 +208,198 @@ def test_fp16_step_prevents_cross_optimizer_nan_poisoning_and_caps_scale():
         loss = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), y.flatten())
         assert _step_fp16(raw, opt, scaler, loss)
     assert scaler.get_scale() <= FP16_MAX_SCALE
+
+
+def test_fused_loss_module_matches_eager_loss():
+    """_AmpModule(x, y) must return exactly the loss the loop used to compute eagerly outside the
+    compiled region, so fusing it into the graph changes no numerics (fp32 and fp16 autocast)."""
+    import torch.nn.functional as F
+    from quip.train.batching import IGNORE
+    from quip.train.loop import _AmpModule
+
+    torch.manual_seed(0)
+    raw = build_model(TINY)
+    x, y = torch.randint(0, TINY.vocab_size, (4, 32)), torch.randint(0, TINY.vocab_size, (4, 32))
+    y[:, :7] = IGNORE  # SFT-style masked positions
+    for dtype in (None, torch.float16):
+        wrapped = _AmpModule(raw, "cpu", dtype)
+        with torch.no_grad():
+            logits, _ = wrapped(x)
+            expected = F.cross_entropy(logits.float().flatten(0, 1), y.flatten(),
+                                       ignore_index=IGNORE, reduction="sum") / (y != IGNORE).sum()
+        loss = wrapped(x, y)
+        assert loss.dim() == 0 and torch.equal(loss, expected)
+    compiled = torch.compile(_AmpModule(raw, "cpu", torch.float16), backend="aot_eager")
+    assert torch.allclose(compiled(x, y), _AmpModule(raw, "cpu", torch.float16)(x, y))
+    assert tuple(compiled(x)[0].shape) == (4, 32, TINY.vocab_size)
+
+
+def test_checkpointer_mirrors_after_close_and_reports_failures(tmp_path, monkeypatch):
+    import quip.train.loop as loop
+    from quip.train.loop import _Checkpointer
+
+    state = {"model": build_model(TINY).state_dict(), "step": 3}
+    direct = tmp_path / "direct"
+    _Checkpointer(direct).save("last.pt", state)
+    staged, out = tmp_path / "stage", tmp_path / "out"  # e.g. local SSD -> Google Drive
+    ckpt = _Checkpointer(out, staged)
+    ckpt.save("last.pt", state)
+    assert (staged / "last.pt").exists()
+    ckpt.close()
+    assert torch.equal(torch.load(out / "last.pt", weights_only=True)["model"]["emb.weight"],
+                       torch.load(direct / "last.pt", weights_only=True)["model"]["emb.weight"])
+    assert not list(out.glob("*.tmp"))  # mirrored atomically
+
+    def boom(local, target):
+        raise OSError("drive offline")
+
+    monkeypatch.setattr(loop, "_mirror", boom)
+    broken = _Checkpointer(tmp_path / "out2", tmp_path / "stage2")
+    broken.save("last.pt", state)
+    with pytest.raises(OSError, match="drive offline"):
+        broken.close()
+
+
+def test_staged_checkpoints_resume_exactly(tmp_path, monkeypatch):
+    """Interrupted training with --ckpt-stage must mirror complete files and resume bit-exact."""
+    import quip.train.loop as loop
+
+    train(make_args(tmp_path, "full"), TINY)
+    real = loop.time.monotonic
+    clock = {"n": 0}
+
+    def fake():
+        clock["n"] += 1
+        return 0.0 if clock["n"] <= 4 else 1e9
+
+    stage = tmp_path / "stage"
+    monkeypatch.setattr(loop.time, "monotonic", fake)
+    assert train(make_args(tmp_path, "part", ckpt_stage=stage), TINY)["step"] == 3
+    monkeypatch.setattr(loop.time, "monotonic", real)
+    assert train(make_args(tmp_path, "part", ckpt_stage=stage), TINY)["step"] == 8
+    full, part = weights(tmp_path / "full"), weights(tmp_path / "part")
+    assert all(torch.allclose(full[k], part[k]) for k in full)
+    assert not list(stage.glob("*.tmp"))
+
+    # stage == out falls back to direct writes without spawning a mirror pool
+    same = loop._Checkpointer(tmp_path / "part", tmp_path / "part")
+    assert same._pool is None
+
+
+def test_rejects_unknown_compile_mode_and_ddp_cudagraphs(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="compile_mode"):
+        train(make_args(tmp_path, "a", compile_mode="turbo"), TINY)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(ValueError, match="CUDA graphs"):
+        train(make_args(tmp_path, "b", compile=True, compile_mode="reduce-overhead"), TINY)
+
+
+def test_parallel_kda_and_cached_qat_match_sequential_reference():
+    """Parallel KDA chunk recurrence, cached QAT weights, fused QK/QKV/GU GEMMs, and stack-free
+    AttnRes must match an independent sequential reference in both forward and backward."""
+    import torch.nn.functional as F
+    from quip.model.vendor.model import CalcSeekConfig, CalcSeekModel
+
+    torch.manual_seed(7)
+    cfg = CalcSeekConfig(
+        name="ref_check", vocab_size=64, d_emb=32, d_model=32, n_unique_layers=3,
+        n_loops=2, n_q_heads=4, n_kv_heads=2, d_ff=64, attn_pattern="kda_hybrid",
+        use_rope=False, max_seq_len=96, kda_chunk_size=32,
+    )
+    m_opt = CalcSeekModel(cfg)
+    m_ref = CalcSeekModel(cfg)
+    m_ref.load_state_dict(m_opt.state_dict())
+
+    x = torch.randint(0, cfg.vocab_size, (2, 96))  # 3 chunks -> exercises recurrence ci=0,1,2
+    logits_opt, _ = m_opt(x)
+    logits_opt.float().square().mean().backward()
+
+    # Independent reference forward: sequential chunk loop + uncached MXFP4Linear + stacked AttnRes
+    w_emb = m_ref._quant_emb()
+    h0 = m_ref.emb_proj(F.embedding(x, w_emb)).float()
+    s0, s1, history = h0, h0, [h0]
+    inv_sqrt_d = 1.0 / (cfg.d_model ** 0.5)
+    pass_idx = 0
+    for _ in range(cfg.n_loops):
+        for body in m_ref.layers:
+            adp = m_ref.passes[pass_idx]
+            pass_idx += 1
+            p = torch.sigmoid(adp.mhc_p.float())
+            s0, s1 = p * s0 + (1.0 - p) * s1, (1.0 - p) * s0 + p * s1
+            win = torch.softmax(adp.mhc_in.float(), dim=0)
+            h_stream = win[0] * s0 + win[1] * s1
+            S_hist = torch.stack(history, dim=0)
+            scores = (S_hist * adp.attn_res_q.float()).sum(dim=-1, keepdim=True) * inv_sqrt_d
+            h_in = 0.5 * h_stream + 0.5 * (torch.softmax(scores, dim=0) * S_hist).sum(dim=0)
+            h_in = h_in + adp.loop_bias.float()
+            h_norm = adp.norm1(h_in)
+            attn = body.attn
+            if hasattr(attn, "chunk_size"):
+                B, T, C = h_norm.shape
+                hp = F.pad(h_norm, (0, 0, 3, 0))
+                hc = F.silu(
+                    hp[:, 3:] * attn.conv_w[0] + hp[:, 2:-1] * attn.conv_w[1]
+                    + hp[:, 1:-2] * attn.conv_w[2] + hp[:, :-3] * attn.conv_w[3] + attn.conv_b
+                )
+                q = F.normalize(adp.q_norm(attn.wq(hc).view(B, T, attn.n_q, attn.d_head).float()), dim=-1, eps=1e-6)
+                k = F.normalize(adp.k_norm(attn.wk(hc).view(B, T, attn.n_kv, attn.d_head).float()), dim=-1, eps=1e-6)
+                v = attn.wv(h_norm).view(B, T, attn.n_kv, attn.d_head).float()
+                k = k.repeat_interleave(attn.n_q // attn.n_kv, dim=2)
+                v = v.repeat_interleave(attn.n_q // attn.n_kv, dim=2)
+                abg = attn.w_abg(h_norm).view(B, T, attn.n_q, 3).float()
+                alpha, beta, gate = torch.sigmoid(abg[..., 0]), torch.sigmoid(abg[..., 1]), torch.sigmoid(abg[..., 2])
+                nc, cs = T // attn.chunk_size, attn.chunk_size
+                g = torch.cumsum(torch.log(alpha.clamp(min=1e-4)).transpose(1, 2).reshape(B, attn.n_q, nc, cs), dim=-1)
+                gd = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
+                Lc = torch.where(attn.tril_mask, torch.exp(gd), torch.zeros_like(gd))
+                Ls = torch.where(attn.strict_tril, torch.exp(gd), torch.zeros_like(gd))
+                qc = q.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
+                kc = k.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
+                vc = v.transpose(1, 2).reshape(B, attn.n_q, nc, cs, attn.d_head)
+                bc = beta.transpose(1, 2).reshape(B, attn.n_q, nc, cs)
+                M = (bc.unsqueeze(-1) * Ls) * (kc @ kc.transpose(-1, -2))
+                eye = attn.chunk_eye
+                M2 = M @ M
+                M4 = M2 @ M2
+                M8 = M4 @ M4
+                M16 = M8 @ M8
+                A = (eye - M) @ (eye + M2) @ (eye + M4) @ (eye + M8) @ (eye + M16)
+                gamma = torch.exp(g)
+                W = A @ (kc * (bc * gamma).unsqueeze(-1))
+                U = A @ (vc * bc.unsqueeze(-1))
+                qki = (qc @ kc.transpose(-1, -2)) * Lc
+                ge = g[..., -1:]
+                ke = kc * torch.exp((ge - g).clamp(max=0.0)).unsqueeze(-1)
+                cd = torch.exp(ge).unsqueeze(-1)
+                qg = qc * gamma.unsqueeze(-1)
+                S = torch.zeros(B, attn.n_q, attn.d_head, attn.d_head)
+                outs = []
+                for ci in range(nc):
+                    vn = U[:, :, ci] - W[:, :, ci] @ S
+                    outs.append(qg[:, :, ci] @ S + qki[:, :, ci] @ vn)
+                    S = cd[:, :, ci] * S + ke[:, :, ci].transpose(-1, -2) @ vn
+                y = (torch.cat(outs, dim=2).transpose(1, 2) * gate.unsqueeze(-1)).reshape(B, T, C)
+                attn_out = attn.wo(y)
+            else:
+                B, T, C = h_norm.shape
+                q = adp.q_norm(attn.wq(h_norm).view(B, T, attn.n_q, attn.d_head)).transpose(1, 2)
+                k = adp.k_norm(attn.wk(h_norm).view(B, T, attn.n_kv, attn.d_head)).transpose(1, 2)
+                v = attn.wv(h_norm).view(B, T, attn.n_kv, attn.d_head).transpose(1, 2)
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+                y = y * torch.sigmoid(attn.w_gate(h_norm)).transpose(1, 2).unsqueeze(-1)
+                attn_out = attn.wo(y.transpose(1, 2).contiguous().view(B, T, C))
+            h_mid = h_in + attn_out.float()
+            fn_in = adp.norm2(h_mid)
+            ffn = body.ffn
+            ffn_out = ffn.wd(F.silu(ffn.wg(fn_in).clamp(-ffn.clamp, ffn.clamp)) * ffn.wu(fn_in).clamp(-ffn.clamp, ffn.clamp))
+            delta = attn_out.float() + ffn_out.float()
+            wout = torch.sigmoid(adp.mhc_out.float()) * 2.0
+            s0, s1 = s0 + wout[0] * delta, s1 + wout[1] * delta
+            history.append(0.5 * (s0 + s1))
+    logits_ref = m_ref._lm_head(m_ref.final_norm(0.5 * (s0 + s1)))
+    logits_ref.float().square().mean().backward()
+
+    assert torch.allclose(logits_opt, logits_ref, atol=1e-5, rtol=1e-4)
+    for (name, p_opt), (_, p_ref) in zip(m_opt.named_parameters(), m_ref.named_parameters()):
+        assert p_opt.grad is not None and p_ref.grad is not None, f"missing grad on {name}"
+        assert torch.allclose(p_opt.grad, p_ref.grad, atol=1e-5, rtol=1e-4), f"grad mismatch on {name}"

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
+import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -21,6 +23,9 @@ from . import checkpoint
 from .batching import IGNORE, Batcher
 
 FP16_MAX_SCALE = 65536.0
+COMPILE_MODES = ("default", "reduce-overhead", "max-autotune-no-cudagraphs", "max-autotune")
+CUDAGRAPH_MODES = ("reduce-overhead", "max-autotune")
+TIME_CHECK_EVERY = 50
 
 
 def _clamp_scaler_state(scaler_state: dict, max_scale: float = FP16_MAX_SCALE) -> dict:
@@ -85,6 +90,51 @@ class _Prefetcher:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 
+def _mirror(local: Path, target: Path) -> None:
+    """Copy a finished local checkpoint onto slow storage atomically (tmp + rename)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    shutil.copyfile(local, tmp)
+    os.replace(tmp, target)
+
+
+class _Checkpointer:
+    """Checkpoint sink. Without a staging directory it writes straight to `out`. With one, each
+    save lands on fast local disk (tens of ms) and a background thread mirrors it to `out` while the GPU keeps training; `close()` waits for every mirror so the
+    files are complete before the caller resumes from or ships them."""
+
+    def __init__(self, out: Path, stage: Path | None = None) -> None:
+        if stage is not None and stage.resolve() == out.resolve():
+            stage = None
+        self.out, self.stage = out, stage
+        self._pool = ThreadPoolExecutor(max_workers=1) if stage is not None else None
+        self._pending: list[Future] = []
+
+    def save(self, name: str, state: dict) -> None:
+        target = self.out / name
+        if self._pool is None:
+            checkpoint.save(target, state)
+            return
+        running = []
+        for f in self._pending:
+            if f.done():
+                f.result()  # re-raise a failed mirror instead of silently losing checkpoints
+            else:
+                running.append(f)
+        self._pending = running
+        local = self.stage / name
+        checkpoint.save(local, state)
+        self._pending.append(self._pool.submit(_mirror, local, target))
+
+    def close(self) -> None:
+        if self._pool is not None:
+            try:
+                for f in self._pending:
+                    f.result()
+            finally:
+                self._pool.shutdown(wait=True)
+
+
 def _init_runtime() -> tuple[torch.device, int, int, int, bool]:
     """Initialize single-device or torchrun DDP runtime; returns (device, rank, local_rank, world, ddp)."""
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -98,9 +148,21 @@ def _init_runtime() -> tuple[torch.device, int, int, int, bool]:
     return device, 0, 0, 1, False
 
 
+def _ce_loss(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Mean fp32 cross-entropy over supervised (non-IGNORE) positions."""
+    flat_y = y.flatten()
+    valid = (flat_y != IGNORE).sum().clamp_min(1)
+    return F.cross_entropy(
+        logits.float().flatten(0, 1), flat_y, ignore_index=IGNORE, reduction="sum"
+    ) / valid
+
+
 class _AmpModule(torch.nn.Module):
-    """Enters autocast *inside* torch.compile so AOTAutograd preserves inner
-    autocast(enabled=False) blocks (e.g. KDA WY inverse) during backward."""
+    """Runs the model and its loss inside one torch.compile region, so Inductor fuses the fp32
+    cross-entropy into the LM-head epilogue instead of materializing a separate eager fp32 copy
+    of the (B*T, V) logits every step. Autocast is entered *inside* torch.compile so AOTAutograd
+    preserves inner autocast(enabled=False) blocks (e.g. KDA WY inverse) during backward.
+    With y=None it returns the raw (logits, loss) pair, as before."""
 
     def __init__(self, module: torch.nn.Module, device_type: str, dtype: torch.dtype | None):
         super().__init__()
@@ -108,11 +170,17 @@ class _AmpModule(torch.nn.Module):
         self.device_type = device_type
         self.dtype = dtype
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, y: torch.Tensor | None = None):
         if self.dtype is None:
-            return self.module(x)
-        with torch.amp.autocast(device_type=self.device_type, dtype=self.dtype):
-            return self.module(x)
+            logits, loss = self.module(x)
+        else:
+            with torch.amp.autocast(device_type=self.device_type, dtype=self.dtype):
+                logits, loss = self.module(x)
+        return (logits, loss) if y is None else _ce_loss(logits, y)
+
+
+def _compile(module: torch.nn.Module, mode: str) -> torch.nn.Module:
+    return torch.compile(module, mode=None if mode == "default" else mode)
 
 
 @dataclass
@@ -135,6 +203,8 @@ class TrainArgs:
     sft: bool = False
     use_muon: bool = True
     compile: bool = False
+    compile_mode: str = "default"
+    ckpt_stage: Path | None = None
     fp32: bool = False
     init: Path | None = None
     resume_from: Path | None = None
@@ -145,6 +215,8 @@ class TrainArgs:
             raise ValueError("steps, batch and intervals must be positive")
         if self.seq_len % 32 or not 32 <= self.seq_len <= QuipConfig().max_seq_len:
             raise ValueError("seq_len must be a multiple of 32, at most 256")
+        if self.compile_mode not in COMPILE_MODES:
+            raise ValueError(f"compile_mode must be one of {COMPILE_MODES}")
 
 
 def lr_multiplier(step: int, args: TrainArgs) -> float:
@@ -159,25 +231,29 @@ def learning_rate(step: int, args: TrainArgs) -> float:
 
 
 def _loss(model, batch, device) -> torch.Tensor:
+    """Loss for one batch from the wrapped model (`_AmpModule` or its DDP wrapper)."""
     x, y = batch
     if not isinstance(x, torch.Tensor):
         x, y = torch.from_numpy(x), torch.from_numpy(y)
     nb = device.type == "cuda"
     x = x.to(device, non_blocking=nb)
     y = y.to(device, non_blocking=nb)
-    logits, _ = model(x)
-    flat_y = y.flatten()
-    valid = (flat_y != IGNORE).sum().clamp_min(1)
-    return F.cross_entropy(
-        logits.float().flatten(0, 1), flat_y, ignore_index=IGNORE, reduction="sum"
-    ) / valid
+    return model(x, y)
+
+
+def _mark_cudagraph_step(enabled: bool) -> None:
+    if enabled:
+        torch.compiler.cudagraph_mark_step_begin()
 
 
 def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
-                   ddp: bool, world: int) -> float:
+                   ddp: bool, world: int, cudagraphs: bool = False) -> float:
     model.eval()
     with torch.no_grad():
-        total = sum(_loss(model, val.get(i), device).item() for i in range(eval_batches))
+        total = 0.0
+        for i in range(eval_batches):
+            _mark_cudagraph_step(cudagraphs)
+            total += _loss(model, val.get(i), device).item()
     if ddp:
         t = torch.tensor(total, device=device)
         dist.all_reduce(t, op=dist.ReduceOp.SUM)
@@ -188,6 +264,11 @@ def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
 def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     args.validate()
     cfg = cfg or QuipConfig()
+    if (int(os.environ.get("WORLD_SIZE", "1")) > 1 and args.compile
+            and args.compile_mode in CUDAGRAPH_MODES):
+        raise ValueError(
+            f"compile_mode={args.compile_mode!r} uses CUDA graphs and is not supported with DDP"
+        )
     device, rank, local_rank, world, ddp = _init_runtime()
     is_main = rank == 0
     cuda = device.type == "cuda"
@@ -216,9 +297,11 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         muon_lr=args.muon_lr,
         weight_decay=args.weight_decay,
         use_muon=args.use_muon,
+        compile_muon=bool(args.compile and cuda),
     )
 
     step, best = 0, math.inf
+    ckpt = _Checkpointer(args.out, args.ckpt_stage if is_main else None)
     last = args.out / "last.pt"
     source = last if last.exists() else args.resume_from
     if source:
@@ -236,7 +319,7 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             print(f"resumed {source} at step {step}", flush=True)
             sibling = source.with_name("best.pt")
             if source != last and sibling.exists():  # carry the best model into this session
-                checkpoint.save(args.out / "best.pt", checkpoint.load(sibling, vars(cfg)))
+                ckpt.save("best.pt", checkpoint.load(sibling, vars(cfg)))
     elif args.init:
         raw_model.load_state_dict(checkpoint.load(args.init, vars(cfg))["model"])
 
@@ -256,7 +339,7 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         # MXFP4 QAT invokes mxfp4_quantize_ste on >8 distinct weight shapes; raise the
         # dynamo cache limit so later layers stay compiled instead of falling back to eager.
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        model: torch.nn.Module = torch.compile(base_mod)
+        model: torch.nn.Module = _compile(base_mod, args.compile_mode)
     else:
         model = base_mod
 
@@ -272,17 +355,21 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         return {"model": raw_model.state_dict(), "opt": opt.state_dict(), "step": step,
                 "scaler": scaler.state_dict(), "best": best, "config": vars(cfg)}
 
+    use_cudagraphs = bool(args.compile and cuda and args.compile_mode in CUDAGRAPH_MODES)
     started = mark = time.monotonic()
     since, val_loss, last_saved_step = 0, math.nan, -1
     skipped, consec_skipped, total_skipped = 0, 0, 0
     prev_quantized: bool | None = None
+    exc_occurred = False
     try:
         while step < args.steps:
             over_time = (time.monotonic() - started) >= args.max_hours * 3600
-            if ddp:
+            if ddp and step % TIME_CHECK_EVERY == 0:  # one collective per cadence, not per step
                 flag = torch.tensor(int(over_time), device=device)
                 dist.broadcast(flag, src=0)
                 over_time = bool(flag.item())
+            elif ddp:
+                over_time = False  # ranks only stop on a broadcast they all received
             if over_time:
                 break
 
@@ -291,7 +378,7 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                 set_qat_enabled(raw_model, quantized)
                 if args.compile and cuda:
                     torch._dynamo.reset()
-                    model = torch.compile(base_mod)
+                    model = _compile(base_mod, args.compile_mode)
             elif prev_quantized is None:
                 set_qat_enabled(raw_model, quantized)
             prev_quantized = quantized
@@ -299,9 +386,18 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             model.train()
             opt.set_lr_mult(lr_multiplier(step, args))
             opt.zero_grad()
+            _mark_cudagraph_step(use_cudagraphs)
             loss = _loss(model, prefetch.get(step), device)
+            total_norm: torch.Tensor | None = None
             if use_fp16:
                 stepped = _step_fp16(raw_model, opt, scaler, loss)
+            elif use_bf16:
+                # bf16 shares fp32's exponent range (no GradScaler); avoid a per-step .item()
+                # host-device sync and validate finiteness at log_every/eval_every instead.
+                loss.backward()
+                total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                opt.step()
+                stepped = True
             else:
                 loss.backward()
                 total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
@@ -331,6 +427,8 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                     raise RuntimeError(f"fp16 GradScaler collapsed to 0.0 at step {step}")
                 if not math.isfinite(loss_val):
                     raise RuntimeError(f"loss became non-finite ({loss_val}) at step {step}")
+                if use_bf16 and total_norm is not None and not math.isfinite(total_norm.item()):
+                    raise RuntimeError(f"grad norm became non-finite at step {step}")
                 if is_main:
                     extra = f" scale={cur_scale:g} skip={skipped}" if use_fp16 else (
                         f" skip={skipped}" if skipped else ""
@@ -341,24 +439,39 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                         flush=True,
                     )
                 mark, since, skipped = now, 0, 0
+            del loss, total_norm  # release CUDAGraph output tensor before next step or eval replay
             if step % args.eval_every == 0 or step == args.steps:
-                val_loss = _eval_val_loss(model, val, args.eval_batches, device, ddp, world)
+                val_loss = _eval_val_loss(
+                    model, val, args.eval_batches, device, ddp, world, cudagraphs=use_cudagraphs
+                )
+                if not math.isfinite(val_loss):
+                    raise RuntimeError(f"val loss became non-finite ({val_loss}) at step {step}")
                 if is_main:
                     print(f"step {step} val {val_loss:.4f} qat={quantized}", flush=True)
                     if quantized and val_loss < best:  # only deployable weights can be "best"
                         best = val_loss
-                        checkpoint.save(args.out / "best.pt", snapshot())
-                    checkpoint.save(last, snapshot())
+                        ckpt.save("best.pt", snapshot())
+                    ckpt.save("last.pt", snapshot())
                     last_saved_step = step
                 if ddp:
                     dist.barrier()
                 mark, since = time.monotonic(), 0
         if is_main and last_saved_step != step:
-            checkpoint.save(last, snapshot())
+            ckpt.save("last.pt", snapshot())
         if ddp:
             dist.barrier()
+    except BaseException:
+        exc_occurred = True
+        raise
     finally:
         prefetch.close()
+        try:
+            ckpt.close()  # every mirrored file is complete when train() returns
+        except Exception as mirror_exc:
+            if not exc_occurred:
+                raise
+            print(f"warning: checkpoint mirror failed during cleanup: {mirror_exc}",
+                  file=sys.stderr, flush=True)
         if ddp:
             dist.destroy_process_group()
     return {"step": step, "best": best, "val": val_loss, "skipped": total_skipped}
