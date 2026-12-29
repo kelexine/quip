@@ -53,7 +53,9 @@ def test_sweep_coverage_operands_timers_and_typos():
     joined = "\n".join(conversations(4000, seed=11))
     calc_args = re.findall(r"<\|t\|>calc (\S+)<\|r\|>", joined)
     operand_lens = {len(n) for expr in calc_args for n in re.findall(r"\d+", expr)}
-    assert {7, 8}.issubset(operand_lens), f"missing 7-8 digit calc operands: {sorted(operand_lens)}"
+    assert {7, 8, 9, 10}.issubset(operand_lens), (
+        f"missing 7-10 digit calc operands: {sorted(operand_lens)}"
+    )
 
     # Singular abbreviations must appear with n > 1 (e.g. "45 sec", "10 min", "2 hr")
     for unit in ("sec", "min", "hr"):
@@ -62,6 +64,12 @@ def test_sweep_coverage_operands_timers_and_typos():
     timers = [(int(n), u) for n, u in re.findall(r"<\|t\|>timer (\d+)([smh])<\|r\|>", joined)]
     assert any(n > 90 and u in ("s", "m") for n, u in timers), "expected timer durations > 90"
     assert any(n > 12 and u == "h" for n, u in timers), "expected hour timers > 12"
+    singular_long_hours = re.findall(
+        r"<\|u\|>[^<]*\b(?:25|30|45|60|90|120) hour\b[^<]*"
+        r"<\|a\|><\|t\|>timer (\d+)h<\|r\|>",
+        joined, re.I,
+    )
+    assert singular_long_hours, "expected singular long-hour timer prompts"
 
     rng = random.Random(0)
     mutated = {_mutate_word(rng, "minutes") for _ in range(400)}

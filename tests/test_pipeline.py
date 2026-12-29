@@ -108,25 +108,45 @@ def test_bundled_curated_dataset():
     import re
     from pathlib import Path
 
-    from quip.tools import execute_call, parse_call
+    from quip.tools import execute_call, parse_call, tool_args_grounded
 
     curated = Path(__file__).resolve().parents[1] / "curated/quip_curated.jsonl"
     assert curated.exists()
     docs = list(from_jsonl(curated))
-    assert len(docs) >= 900
+    assert len(docs) >= 3000
     assert len(docs) == len(set(docs)), "duplicate entries in curated/quip_curated.jsonl"
     spelled_num = re.compile(
         r"\b(?:twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
         r"|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|dozen|gross)\b",
         re.IGNORECASE,
     )
+    has_ten_digit_calc = False
+    singular_long_hour = False
     for line, doc in zip(curated.read_text(encoding="ascii").splitlines(), docs):
         turns = json.loads(line)["turns"]
         assert "i'm sorry" not in doc.lower() and "i am sorry" not in doc.lower()
-        for idx, t in enumerate(turns):
-            if idx % 2 == 1 and isinstance(t, dict):
+        prev_calc = None
+        for idx in range(1, len(turns), 2):
+            user = turns[idx - 1]
+            t = turns[idx]
+            if isinstance(t, dict):
                 call = parse_call(f"<|t|>{t['call']}")
                 assert call is not None
+                assert tool_args_grounded(call, user, prev_result=prev_calc), (
+                    f"ungrounded curated call: user={user!r} call={call} prev={prev_calc!r}"
+                )
                 if call.name in ("calc", "timer"):
                     assert execute_call(call) == t["result"]
                     assert not spelled_num.search(t["reply"]), f"spelled number in tool reply: {t}"
+                if call.name == "calc":
+                    if any(len(n) == 10 for n in re.findall(r"\d+", call.arg)):
+                        has_ten_digit_calc = True
+                if call.name == "timer" and call.arg.endswith("h"):
+                    n = int(call.arg[:-1])
+                    if n > 24 and re.search(r"\bhour\b", user, re.IGNORECASE):
+                        singular_long_hour = True
+                prev_calc = t["result"] if (call.name == "calc" and t["result"] != "error") else None
+            else:
+                prev_calc = None
+    assert has_ten_digit_calc, "expected 10-digit calc operands in curated data"
+    assert singular_long_hour, "expected high singular-hour timer examples"

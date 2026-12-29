@@ -177,7 +177,7 @@ def _noisy(rng: random.Random, text: str, allow_punct: bool = False) -> str:
     return text
 
 
-OPERAND_MAX_DIGITS = 8
+OPERAND_MAX_DIGITS = 10
 ROUND_OPERAND_P = 0.20  # trailing-zero operands (90000) are where tiny models drop digits
 NEGATIVE_OPERAND_P = 0.15
 DECIMAL_OPERAND_P = 0.14  # decimal literal inputs (3.5, 10.25, 0.5) matching rational calc
@@ -186,6 +186,9 @@ CALC_OP_TYPO_P = 0.08
 TIMER_MAX_SECS = 120
 TIMER_MAX_MINS = 120
 TIMER_MAX_HOURS = 120
+LONG_HOUR_VALUES = (25, 30, 45, 60, 90, 120)  # singular "90 hour" style sweep prompts
+LONG_HOUR_SINGULAR_P = 0.50
+DEFAULT_HOUR_SINGULAR_P = 0.15
 UNIT_TYPO_P = 0.14
 HARD_NEG_CHAT_P = 0.14
 
@@ -371,7 +374,12 @@ def _make_timer_turn(rng: random.Random) -> str:
         elif u_roll < 0.74:
             n, base, code, mult = rng.randint(1, TIMER_MAX_MINS), "minute", "m", 60
         else:
-            n = rng.randint(1, 24) if rng.random() < 0.70 else rng.randint(25, TIMER_MAX_HOURS)
+            if rng.random() < 0.70:
+                n = rng.randint(1, 24)
+            elif rng.random() < 0.50:
+                n = rng.choice(LONG_HOUR_VALUES)
+            else:
+                n = rng.randint(25, TIMER_MAX_HOURS)
             base, code, mult = "hour", "h", 3600
         abbr = rng.random()
         if abbr < 0.12:
@@ -384,7 +392,10 @@ def _make_timer_turn(rng: random.Random) -> str:
             unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
             dur = f"{n} {unit}"
         else:
-            dur = f"{n} {base}" if (n == 1 or rng.random() < 0.15) else f"{n} {base}s"
+            singular_p = (
+                LONG_HOUR_SINGULAR_P if code == "h" and n > 24 else DEFAULT_HOUR_SINGULAR_P
+            )
+            dur = f"{n} {base}" if (n == 1 or rng.random() < singular_p) else f"{n} {base}s"
         arg, secs = f"{n}{code}", n * mult
     ask = template.format(dur=dur)
     prompt = _noisy(rng, _wrap(rng, ask)) if used_unit_typo else _ask(rng, ask)
@@ -520,7 +531,9 @@ def _is_capped(counts: Counter[str], new: Counter[str]) -> bool:
 
 def conversations(count: int, seed: int) -> Iterator[str]:
     """Yield unique conversations while preserving target 1/2/3-turn and chat/tool balance."""
-    rng, seen, stale = random.Random(seed), set(), 0
+    rng = random.Random(seed)
+    seen: set[str] = set()
+    stale = 0
     prompt_counts: Counter[str] = Counter()
     n_turns_cycle = (1, 2, 3)
     yielded = 0
