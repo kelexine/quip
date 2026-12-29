@@ -150,3 +150,19 @@ def test_bundled_curated_dataset():
                 prev_calc = None
     assert has_ten_digit_calc, "expected 10-digit calc operands in curated data"
     assert singular_long_hour, "expected high singular-hour timer examples"
+
+
+def test_encode_file_batches_match_per_line_encoding(tmp_path):
+    """Batched encoding (parallel Rust) must reproduce the per-line tok.encode stream exactly."""
+    import numpy as np
+    from quip import tokenizer
+
+    src = tmp_path / "train.txt"
+    src.write_text("".join(doc + "\n" for doc in conversations(400, 3)), encoding="ascii")
+    tok = tokenizer.train(tokenizer.read_docs(src), 512)
+    count = tokenizer.encode_file(tok, src, tmp_path / "a.bin", batch_size=37)
+    reference = np.concatenate([
+        np.asarray(tok.encode(line).ids, dtype="<u2") for line in tokenizer.read_docs(src)
+    ])
+    assert count == len(reference)
+    assert np.array_equal(np.fromfile(tmp_path / "a.bin", dtype="<u2"), reference)

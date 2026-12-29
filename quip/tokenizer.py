@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Iterable
+from itertools import chain, islice
 from pathlib import Path
 
 import numpy as np
@@ -45,13 +46,21 @@ def read_docs(path: Path) -> Iterable[str]:
             yield line.rstrip("\n")
 
 
-def encode_file(tok: Tokenizer, src: Path, dst: Path) -> int:
-    """Flat little-endian uint16 stream for memory mapping during training."""
+def encode_file(tok: Tokenizer, src: Path, dst: Path, batch_size: int = 4096) -> int:
+    """Flat little-endian uint16 stream for memory mapping during training.
+    Encodes in batches so the Rust tokenizer parallelizes across documents."""
     total = 0
     tmp = dst.with_name(dst.name + ".tmp")
+    fast = getattr(tok, "encode_batch_fast", None)
     with tmp.open("wb") as out:
-        for doc in read_docs(src):
-            ids = np.asarray(tok.encode(doc).ids, dtype="<u2")
+        docs = iter(read_docs(src))
+        while batch := list(islice(docs, batch_size)):
+            encodings = (
+                fast(batch, add_special_tokens=False)
+                if fast
+                else tok.encode_batch(batch, add_special_tokens=False)
+            )
+            ids = np.fromiter(chain.from_iterable(e.ids for e in encodings), dtype="<u2")
             out.write(ids.tobytes())
             total += len(ids)
     tmp.replace(dst)
