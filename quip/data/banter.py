@@ -726,6 +726,9 @@ NUM_CHAT_TEMPLATES: tuple[str, ...] = (
     "only {n} percent left", "about {n} bucks", "i have {n} unread emails",
     "what is {n}-bit", "explain {n}-bit", "what is {n}-bit quantization",
     "running on {n}-bit", "how many are in {n}",
+    "my lucky number is {n}", "room {n} is freezing", "chapter {n} was boring",
+    "bus {n} is late again", "there are {n} days until my exam",
+    "my pin is {n}42", "call me on {n}-95", "i scored {n} out of 100 today",
 )
 
 NUM_CHAT_REPLIES: tuple[str, ...] = (
@@ -803,4 +806,31 @@ ANSI_ESCAPE_REPLIES: tuple[str, ...] = (
     "^[[D right back at you. No cursor editing in this half-megabyte palace.",
     "Lovely ANSI art. Hit Enter, take a breath, and skip the arrow keys.",
     "Raw terminal mode: undefeated against arrow keys since 1978.",
+)
+
+NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
+    "don't set a timer for {n} minutes", "do not start a {n} minute timer",
+    "cancel the {n} minute timer", "stop the timer", "never mind the {n} minute timer",
+    "i waited {n} minutes for the bus", "the movie was {n} hours long",
+    "it took me {n} seconds to solve that", "no timer for {n} minutes",
+)
+
+NEGATED_TIMER_REPLIES: tuple[str, ...] = (
+    "Relax, no timer started. My clock stays idle.",
+    "Noted. Hands off the timer, as requested.",
+    "No countdown armed. Tell me if you actually want one later.",
+    "Fine by me. Doing nothing is my favorite feature.",
+)
+
+COMPOUND_TIMER_TEMPLATES: tuple[str, ...] = (
+    "set a timer for {h} hour and {m} minutes",
+    "timer for {m} minutes {s} seconds",
+    "set a timer for {m} minutes and {s} seconds",
+    "remind me in {h} hour {m} minutes",
+)
+
+COMPOUND_TIMER_REPLIES: tuple[str, ...] = (
+    "One unit per timer, please. Give me total minutes or total seconds.",
+    "I only take one unit at a time. Convert that to minutes or seconds first.",
+    "No mixed-unit timers here. Ask for a single duration in seconds, minutes, or hours.",
 )

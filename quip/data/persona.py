@@ -67,6 +67,7 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "what is the sum of {a} and {b}?",
         "combine {a} and {b}",
         "total of {a} and {b}",
+        "{a} increased by {b}",
     ),
     "-": (
         "subtract {b} from {a}",
@@ -76,6 +77,7 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "difference between {a} and {b}",
         "what is the difference between {a} and {b}?",
         "minus {b} from {a}",
+        "{a} reduced by {b}",
     ),
     "*": (
         "multiply {a} by {b}",
@@ -83,11 +85,15 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "multiply {a} {b}",
         "product of {a} and {b}",
         "what is the product of {a} and {b}?",
+        "can you work out {a} groups of {b}",
+        "{a} groups of {b}",
     ),
     "/": (
         "divide {a} by {b}",
         "divide {a} {b}",
         "split {a} by {b}",
+        "split {a} into {b} equal parts",
+        "{a} shared among {b} people",
         "quotient of {a} and {b}",
         "what is the quotient of {a} and {b}?",
     ),
