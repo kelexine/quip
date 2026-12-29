@@ -100,16 +100,26 @@ class MXFP4Linear(nn.Module):
         nn.init.normal_(self.weight, mean=0.0, std=0.02)
         self.qat_enabled: bool = True
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def quant_weight(self) -> torch.Tensor:
         w = self.weight
         if self.use_hadamard:
-            # Orthogonal H^T H = I: (x H) @ (w H)^T = x w^T while spreading outliers!
-            x = fwht_last_dim(x)
             w = fwht_last_dim(w)
         if self.qat_enabled:
-            x = act_int8_ste(x)
             w = mxfp4_quantize_ste(w, self.block_size)
-        return F.linear(x, w)
+        return w
+
+    def quant_input(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_hadamard:
+            x = fwht_last_dim(x)
+        if self.qat_enabled:
+            x = act_int8_ste(x)
+        return x
+
+    def forward_with_weight(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return F.linear(self.quant_input(x), w)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward_with_weight(x, self.quant_weight())
 
 
 def set_qat_enabled(model: nn.Module, enabled: bool) -> None:

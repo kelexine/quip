@@ -1,4 +1,4 @@
-# Vendored from Mingaycat/USTM-1 (Apache-2.0). Changed: quant import path, %3 GQA cadence, fp32 mHC/residual stream.
+# Vendored from Mingaycat/USTM-1 (Apache-2.0). Changed: quant import path, %3 GQA cadence, fp32 mHC/residual stream, per-forward QAT weight caching, fused QK/QKV/GU projections, parallel KDA chunk recurrence, stack-free AttnRes.
 """
 CalcSeek-K3-150k: Modular 150k-parameter conversational LLM architecture
 combining DeepSeek-V4 & Kimi K3 innovations scaled for calculator deployment:
@@ -126,6 +126,15 @@ class GatedGQA(nn.Module):
             nn.init.zeros_(self.w_gate.weight)
             nn.init.constant_(self.w_gate.bias, 1.0)  # start near open (~0.73)
 
+    def quant_weights(self) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        wq_w, wk_w, wv_w, wo_w = (
+            self.wq.quant_weight(), self.wk.quant_weight(),
+            self.wv.quant_weight(), self.wo.quant_weight(),
+        )
+        if self.use_qk_conv:
+            return torch.cat((wq_w, wk_w), dim=0), wv_w, wo_w
+        return torch.cat((wq_w, wk_w, wv_w), dim=0), None, wo_w
+
     def forward(
         self,
         h: torch.Tensor,
@@ -135,8 +144,12 @@ class GatedGQA(nn.Module):
         rope_sin: torch.Tensor | None,
         v_first: torch.Tensor | None = None,
         v_lambda: torch.Tensor | None = None,
+        q_weights: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, C = h.shape
+        w_fused, w_v, w_o = self.quant_weights() if q_weights is None else q_weights
+        d_q = self.n_q * self.d_head
+        d_kv = self.n_kv * self.d_head
         if self.use_qk_conv:
             hp = F.pad(h, (0, 0, 3, 0))
             h_qk = F.silu(
@@ -146,11 +159,16 @@ class GatedGQA(nn.Module):
                 + hp[:, :-3] * self.conv_w[3]
                 + self.conv_b
             )
+            q_lin, k_lin = F.linear(self.wq.quant_input(h_qk), w_fused).split((d_q, d_kv), dim=-1)
+            assert w_v is not None
+            v_lin = self.wv.forward_with_weight(h, w_v)
         else:
-            h_qk = h
-        q = q_norm(self.wq(h_qk).view(B, T, self.n_q, self.d_head)).transpose(1, 2)
-        k = k_norm(self.wk(h_qk).view(B, T, self.n_kv, self.d_head)).transpose(1, 2)
-        v_raw = self.wv(h).view(B, T, self.n_kv, self.d_head)
+            q_lin, k_lin, v_lin = F.linear(self.wq.quant_input(h), w_fused).split(
+                (d_q, d_kv, d_kv), dim=-1
+            )
+        q = q_norm(q_lin.view(B, T, self.n_q, self.d_head)).transpose(1, 2)
+        k = k_norm(k_lin.view(B, T, self.n_kv, self.d_head)).transpose(1, 2)
+        v_raw = v_lin.view(B, T, self.n_kv, self.d_head)
         if v_first is not None and v_lambda is not None:
             lam = torch.sigmoid(v_lambda)
             v_use = (1.0 - lam) * v_raw + lam * v_first
@@ -168,7 +186,7 @@ class GatedGQA(nn.Module):
             g = torch.sigmoid(self.w_gate(h)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
             y = y * g
         y = y.transpose(1, 2).contiguous().view(B, T, C)
-        return self.wo(y), v_raw
+        return self.wo.forward_with_weight(y, w_o), v_raw
 
 
 class KimiDeltaAttention(nn.Module):
@@ -209,6 +227,11 @@ class KimiDeltaAttention(nn.Module):
         self.register_buffer("tril_mask", idx_c[:, None] >= idx_c[None, :], persistent=False)
         self.register_buffer("strict_tril", idx_c[:, None] > idx_c[None, :], persistent=False)
         self.register_buffer("chunk_eye", torch.eye(self.chunk_size, dtype=torch.float32), persistent=False)
+        self.register_buffer("head_eye", torch.eye(self.d_head, dtype=torch.float32), persistent=False)
+
+    def quant_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        w_qk = torch.cat((self.wq.quant_weight(), self.wk.quant_weight()), dim=0)
+        return w_qk, self.wv.quant_weight(), self.wo.quant_weight()
 
     def forward(
         self,
@@ -219,8 +242,10 @@ class KimiDeltaAttention(nn.Module):
         rope_sin: torch.Tensor | None,
         v_first: torch.Tensor | None = None,
         v_lambda: torch.Tensor | None = None,
+        q_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, C = h.shape
+        w_qk, w_v, w_o = self.quant_weights() if q_weights is None else q_weights
         # Short causal depthwise conv (k=4) on h before Q/K projection
         hp = F.pad(h, (0, 0, 3, 0))
         h_conv = F.silu(
@@ -230,9 +255,12 @@ class KimiDeltaAttention(nn.Module):
             + hp[:, :-3] * self.conv_w[3]
             + self.conv_b
         )
-        q = self.wq(h_conv).view(B, T, self.n_q, self.d_head)
-        k = self.wk(h_conv).view(B, T, self.n_kv, self.d_head)
-        v_raw = self.wv(h).view(B, T, self.n_kv, self.d_head)
+        d_q = self.n_q * self.d_head
+        d_kv = self.n_kv * self.d_head
+        q_lin, k_lin = F.linear(self.wq.quant_input(h_conv), w_qk).split((d_q, d_kv), dim=-1)
+        q = q_lin.view(B, T, self.n_q, self.d_head)
+        k = k_lin.view(B, T, self.n_kv, self.d_head)
+        v_raw = self.wv.forward_with_weight(h, w_v).view(B, T, self.n_kv, self.d_head)
         if v_first is not None and v_lambda is not None:
             lam = torch.sigmoid(v_lambda)
             v = (1.0 - lam) * v_raw + lam * v_first
@@ -265,8 +293,10 @@ class KimiDeltaAttention(nn.Module):
             log_a = torch.log(alpha.clamp(min=1e-4)).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk)
             g = torch.cumsum(log_a, dim=-1)  # (B, H, n_chunks, C)
             g_diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
-            L_causal = torch.where(self.tril_mask, torch.exp(g_diff), torch.zeros_like(g_diff)).to(dt)
-            L_strict = torch.where(self.strict_tril, torch.exp(g_diff), torch.zeros_like(g_diff)).to(dt)
+            exp_g = torch.exp(g_diff)
+            zeros_g = torch.zeros_like(exp_g)
+            L_causal = torch.where(self.tril_mask, exp_g, zeros_g).to(dt)
+            L_strict = torch.where(self.strict_tril, exp_g, zeros_g).to(dt)
 
             q_c = q_n.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
             k_c = k_n.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
@@ -290,8 +320,10 @@ class KimiDeltaAttention(nn.Module):
                 raise ValueError(f"Unsupported kda_chunk_size: {C_chk}")
 
             gamma = torch.exp(g).to(dt)                                  # (B, H, n_chunks, C) in (0, 1]
-            W = torch.matmul(A, k_c * (b_c * gamma).unsqueeze(-1))       # (B, H, n_chunks, C, D)
-            U = torch.matmul(A, v_c * b_c.unsqueeze(-1))                 # (B, H, n_chunks, C, D)
+            # Fuse W and U matmuls (shared A) and precompute per-chunk state transitions in parallel.
+            wu_rhs = torch.cat((k_c * (b_c * gamma).unsqueeze(-1), v_c * b_c.unsqueeze(-1)), dim=-1)
+            WU = torch.matmul(A, wu_rhs)                                 # (B, H, n_chunks, C, 2*D)
+            W, U = WU.chunk(2, dim=-1)                                   # (B, H, n_chunks, C, D)
             qk_intra = torch.matmul(q_c, k_c.transpose(-1, -2)) * L_causal  # (B, H, n_chunks, C, C)
             g_end = g[..., -1:]                                          # (B, H, n_chunks, 1)
             decay_to_end = torch.exp((g_end - g).clamp(max=0.0)).to(dt)  # (B, H, n_chunks, C)
@@ -299,19 +331,25 @@ class KimiDeltaAttention(nn.Module):
             chunk_decay = torch.exp(g_end).to(dt).unsqueeze(-1)          # (B, H, n_chunks, 1, 1)
             q_gamma = q_c * gamma.unsqueeze(-1)
 
-            S = torch.zeros(B, self.n_q, self.d_head, self.d_head, device=h.device, dtype=dt)
-            outs = []
-            for ci in range(n_chunks):
-                v_new = U[:, :, ci] - torch.matmul(W[:, :, ci], S)       # (B, H, C, D)
-                o_chunk = torch.matmul(q_gamma[:, :, ci], S) + torch.matmul(qk_intra[:, :, ci], v_new)
-                outs.append(o_chunk)
-                S = chunk_decay[:, :, ci] * S + torch.matmul(k_end_scaled[:, :, ci].transpose(-1, -2), v_new)
-
-            y = torch.cat(outs, dim=2).transpose(1, 2)                   # (B, T, H, D)
+            # S_{c+1} = (chunk_decay_c * I - K_end_c^T @ W_c) @ S_c + K_end_c^T @ U_c
+            kw, ku = torch.matmul(k_end_scaled.transpose(-1, -2), WU).chunk(2, dim=-1)
+            head_eye = self.head_eye if dt == torch.float32 else self.head_eye.to(dt)
+            P = chunk_decay * head_eye - kw                              # (B, H, n_chunks, D, D)
+            states = [torch.zeros(B, self.n_q, self.d_head, self.d_head, device=h.device, dtype=dt)]
+            if n_chunks > 1:
+                S = ku[:, :, 0]
+                states.append(S)
+                for ci in range(1, n_chunks - 1):
+                    S = torch.matmul(P[:, :, ci], S) + ku[:, :, ci]
+                    states.append(S)
+            S_all = torch.stack(states, dim=2)                           # (B, H, n_chunks, D, D)
+            v_new = U - torch.matmul(W, S_all)                           # (B, H, n_chunks, C, D)
+            o_all = torch.matmul(q_gamma, S_all) + torch.matmul(qk_intra, v_new)
+            y = o_all.reshape(B, self.n_q, T, self.d_head).transpose(1, 2)  # (B, T, H, D)
             if self.use_gate:
                 y = y * gate.unsqueeze(-1)
             y = y.to(h.dtype).reshape(B, T, C)
-        return self.wo(y), v_raw
+        return self.wo.forward_with_weight(y, w_o), v_raw
 
 
 class TinyFFN(nn.Module):
@@ -329,14 +367,25 @@ class TinyFFN(nn.Module):
         else:
             raise ValueError(f"Unknown ffn_type: {self.ffn_type}")
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def quant_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.ffn_type == "swiglu":
-            g = F.silu(self.wg(x).clamp(-self.clamp, self.clamp))
-            u = self.wu(x).clamp(-self.clamp, self.clamp)
-            return self.wd(g * u)
+            return torch.cat((self.wg.quant_weight(), self.wu.quant_weight()), dim=0), self.wd.quant_weight()
+        return self.wu.quant_weight(), self.wd.quant_weight()
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        q_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        w_in, w_d = self.quant_weights() if q_weights is None else q_weights
+        if self.ffn_type == "swiglu":
+            g_lin, u_lin = F.linear(self.wg.quant_input(x), w_in).chunk(2, dim=-1)
+            g = F.silu(g_lin.clamp(-self.clamp, self.clamp))
+            u = u_lin.clamp(-self.clamp, self.clamp)
+            return self.wd.forward_with_weight(g * u, w_d)
         else:
-            u = F.relu(self.wu(x)).clamp(max=self.clamp)
-            return self.wd(u * u)
+            u = F.relu(self.wu.forward_with_weight(x, w_in)).clamp(max=self.clamp)
+            return self.wd.forward_with_weight(u * u, w_d)
 
 
 class SharedLayerBody(nn.Module):
@@ -452,26 +501,44 @@ class CalcSeekModel(nn.Module):
             return mxfp4_quantize_ste(self.emb.weight)
         return self.emb.weight
 
-    def _embed(self, idx: torch.Tensor) -> torch.Tensor:
-        w = self._quant_emb()
+    def _embed(
+        self,
+        idx: torch.Tensor,
+        w_emb: torch.Tensor | None = None,
+        w_emb_proj: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        w = self._quant_emb() if w_emb is None else w_emb
         e = F.embedding(idx, w)
-        return self.emb_proj(e)
+        return self.emb_proj(e) if w_emb_proj is None else self.emb_proj.forward_with_weight(e, w_emb_proj)
 
-    def _lm_head(self, x: torch.Tensor) -> torch.Tensor:
+    def _lm_head(
+        self,
+        x: torch.Tensor,
+        w_emb: torch.Tensor | None = None,
+        w_emb_proj: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # Tied factorized head: x (B,T,d_model) -> d_emb -> vocab
         if self.emb_proj.qat_enabled:
             x = act_int8_ste(x)
-            w_proj = mxfp4_quantize_ste(self.emb_proj.weight)
+            if w_emb_proj is not None and not self.emb_proj.use_hadamard:
+                w_proj = w_emb_proj
+            else:
+                w_proj = mxfp4_quantize_ste(self.emb_proj.weight)
         else:
             w_proj = self.emb_proj.weight
         h_emb = F.linear(x, w_proj.t())
-        w_emb = self._quant_emb()
+        # the tied head reuses the embedding table; QAT of it is deterministic, so quantize once
+        w_emb = self._quant_emb() if w_emb is None else w_emb
         if self.emb_proj.qat_enabled:
             h_emb = act_int8_ste(h_emb)
         return F.linear(h_emb, w_emb)
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None):
-        x = self._embed(idx)
+        w_emb = self._quant_emb()  # shared by the embedding lookup and the tied LM head
+        w_emb_proj = self.emb_proj.quant_weight()
+        x = self._embed(idx, w_emb, w_emb_proj)
+        # Quantize each unique shared layer body once per forward instead of once per loop.
+        layer_weights = [(body.attn.quant_weights(), body.ffn.quant_weights()) for body in self.layers]
         e_early = None
         e_late = None
         if self.engram is not None:
@@ -497,7 +564,7 @@ class CalcSeekModel(nn.Module):
 
         pass_idx = 0
         for _ in range(self.cfg.n_loops):
-            for body in self.layers:
+            for body, (attn_w, ffn_w) in zip(self.layers, layer_weights):
                 adp = self.passes[pass_idx]
                 cur_pass = pass_idx
                 pass_idx += 1
@@ -514,11 +581,15 @@ class CalcSeekModel(nn.Module):
                     h_stream = s0
 
                 if adp.use_attn_res:
-                    # Kimi K3 AttnRes over depth history
-                    S = torch.stack(history, dim=0)  # (K, B, T, C) fp32
-                    scores = (S * adp.attn_res_q.float()).sum(dim=-1, keepdim=True) * inv_sqrt_d
+                    # Stack-free Kimi K3 AttnRes: only stack scalar scores (K, B, T), avoiding
+                    # O(L^2) full-tensor copies of history into (K, B, T, C) buffers.
+                    q_res = adp.attn_res_q.float() * inv_sqrt_d
+                    scores = torch.stack([torch.matmul(h_k, q_res) for h_k in history], dim=0)
                     weights = torch.softmax(scores, dim=0)
-                    h_in = 0.5 * h_stream + 0.5 * (weights * S).sum(dim=0)
+                    attn_res_acc = weights[0].unsqueeze(-1) * history[0]
+                    for k_idx in range(1, len(history)):
+                        attn_res_acc = attn_res_acc + weights[k_idx].unsqueeze(-1) * history[k_idx]
+                    h_in = 0.5 * h_stream + 0.5 * attn_res_acc
                 else:
                     h_in = h_stream
 
@@ -534,13 +605,14 @@ class CalcSeekModel(nn.Module):
                     adp.norm1(h_in), adp.q_norm, adp.k_norm, self.rope_cos, self.rope_sin,
                     v_first=(v_first if self.cfg.use_v_res else None),
                     v_lambda=adp.v_lambda,
+                    q_weights=attn_w,
                 )
                 if cur_pass == 0 and self.cfg.use_v_res:
                     v_first = v_raw
                 attn_f = attn_out.float()
                 h_mid = h_in + attn_f
                 # Sub-block 2: FFN
-                ffn_out = body.ffn(adp.norm2(h_mid))
+                ffn_out = body.ffn(adp.norm2(h_mid), q_weights=ffn_w)
                 delta = attn_f + ffn_out.float()
 
                 if adp.use_mhc:
@@ -558,7 +630,7 @@ class CalcSeekModel(nn.Module):
         out = 0.5 * (s0 + s1) if self.cfg.use_mhc else s0
         if e_late is not None and self.cfg.engram_inject in ("output", "dual"):
             out = self.engram.inject_late(out, e_late)
-        logits = self._lm_head(self.final_norm(out))
+        logits = self._lm_head(self.final_norm(out), w_emb, w_emb_proj)
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
