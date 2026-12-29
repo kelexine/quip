@@ -28,6 +28,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from quip.tools import CalcError, calculate  # noqa: E402
+
 TOOL_RE = re.compile(r"\[tool (\w+)\((.*?)\) -> (.*?)\]")
 
 OP_SYMBOL = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
@@ -55,6 +60,7 @@ class Case:
     tool: str  # expected tool name
     expected: str  # expected argument string
     tags: dict = field(default_factory=dict)
+    expect_error: bool = False
 
 
 @dataclass
@@ -78,6 +84,7 @@ class Result:
         """How the turn ended, from the user's point of view.
 
         correct        right tool and arguments, executed
+        overflow       right tool and arguments, intentionally rejected by checked-i64 calc
         refused        wrong arguments, but the grounding guard blocked execution (safe)
         false_refusal  right arguments, but the guard blocked execution anyway
         silent_wrong   wrong tool or arguments, and the tool still ran (unsafe)
@@ -87,7 +94,9 @@ class Result:
             return "no_tool"
         blocked = self.result == "error"
         if self.exact:
-            return "false_refusal" if blocked else "correct"
+            if not blocked:
+                return "correct"
+            return "overflow" if self.case.expect_error else "false_refusal"
         return "refused" if blocked else "silent_wrong"
 
 
@@ -121,13 +130,19 @@ def calc_cases(rng: random.Random, per_cell: int, max_digits: int) -> list[Case]
                         continue
                     style = ("infix", "words")[i % 2]
                     sym, word = OP_SYMBOL[op], OP_WORD[op]
-                    prompt = f"{a}{sym}{b}" if style == "infix" else f"what is {a} {word} {b}?"
+                    expr = f"{a}{sym}{b}"
+                    prompt = expr if style == "infix" else f"what is {a} {word} {b}?"
+                    try:
+                        calculate(expr)
+                        expect_error = False
+                    except CalcError:
+                        expect_error = True
                     cases.append(
                         Case(
                             "calc",
                             prompt,
                             "calc",
-                            f"{a}{sym}{b}",
+                            expr,
                             {
                                 "digits": digits,
                                 "op": op,
@@ -135,6 +150,7 @@ def calc_cases(rng: random.Random, per_cell: int, max_digits: int) -> list[Case]
                                 "style": style,
                                 "maxrun": longest_run(a, b),
                             },
+                            expect_error=expect_error,
                         )
                     )
     return cases
@@ -195,7 +211,7 @@ def group_table(results: list[Result], key: str, title: str) -> None:
         print(f"  {str(k):>8}  {pct(ok, total)}")
 
 
-OUTCOMES = ("correct", "refused", "false_refusal", "silent_wrong", "no_tool")
+OUTCOMES = ("correct", "overflow", "refused", "false_refusal", "silent_wrong", "no_tool")
 
 
 def outcome_summary(results: list[Result]) -> None:
