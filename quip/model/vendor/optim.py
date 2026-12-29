@@ -1,5 +1,5 @@
 # Vendored from Mingaycat/USTM-1 (Apache-2.0).
-# Fixed: use fp32 Newton-Schulz on CPU/pre-Ampere GPUs and check param device for fused AdamW.
+# Fixed: fp32 Newton-Schulz on CPU/pre-Ampere GPUs, param-device fused AdamW, cached Muon buckets, optional compiled NS5.
 """Moonshot-scaled Muon + AdamW hybrid optimizer (Kimi K2/K3 style)."""
 from __future__ import annotations
 
@@ -53,10 +53,16 @@ class Muon(Optimizer):
     """Muon optimizer with Moonshot RMS-matching scale 0.2 * sqrt(max(A, B))."""
 
     def __init__(self, params, lr: float = 0.02, momentum: float = 0.95,
-                 weight_decay: float = 0.01, ns_steps: int = 5):
+                 weight_decay: float = 0.01, ns_steps: int = 5, compile_ns: bool = False):
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay, ns_steps=ns_steps)
         super().__init__(params, defaults)
         self._bf16_cache: dict[torch.device, bool] = {}
+        self._bucket_cache: dict[int, tuple[tuple[int, ...], list[tuple[torch.device, float, list[torch.Tensor]]]]] = {}
+        self._ns_fn = (
+            torch.compile(zeropower_via_newtonschulz5_batched, dynamic=False)
+            if compile_ns
+            else zeropower_via_newtonschulz5_batched
+        )
 
     def _use_bf16(self, device: torch.device) -> bool:
         cached = self._bf16_cache.get(device)
@@ -64,6 +70,32 @@ class Muon(Optimizer):
             cached = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
             self._bf16_cache[device] = cached
         return cached
+
+    def _buckets_for(self, group: dict) -> list[tuple[torch.device, float, list[torch.Tensor]]]:
+        params = group["params"]
+        if all(p.grad is not None for p in params):
+            key = id(group)
+            sig = tuple(id(p) for p in params)
+            cached = self._bucket_cache.get(key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+            grouped: dict[tuple[torch.Size, torch.dtype, torch.device], list[torch.Tensor]] = {}
+            for p in params:
+                grouped.setdefault((p.shape, p.dtype, p.device), []).append(p)
+            built = [
+                (dev, 0.2 * math.sqrt(max(shape[0], shape[1])), ps)
+                for (shape, _dtype, dev), ps in grouped.items()
+            ]
+            self._bucket_cache[key] = (sig, built)
+            return built
+        grouped = {}
+        for p in params:
+            if p.grad is not None:
+                grouped.setdefault((p.shape, p.dtype, p.device), []).append(p)
+        return [
+            (dev, 0.2 * math.sqrt(max(shape[0], shape[1])), ps)
+            for (shape, _dtype, dev), ps in grouped.items()
+        ]
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -76,13 +108,7 @@ class Muon(Optimizer):
             beta = group["momentum"]
             wd = group["weight_decay"]
             ns_steps = group["ns_steps"]
-            buckets: dict[tuple[torch.Size, torch.dtype, torch.device], list[torch.Tensor]] = {}
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                buckets.setdefault((p.shape, p.dtype, p.device), []).append(p)
-
-            for (shape, _dtype, device), params in buckets.items():
+            for device, scale, params in self._buckets_for(group):
                 grads = [p.grad for p in params]
                 bufs = []
                 for p in params:
@@ -93,11 +119,10 @@ class Muon(Optimizer):
                 torch._foreach_mul_(bufs, beta)
                 torch._foreach_add_(bufs, grads)
                 g_nes = torch._foreach_add(grads, bufs, alpha=beta)
-                u_stack = zeropower_via_newtonschulz5_batched(
+                u_stack = self._ns_fn(
                     torch.stack(g_nes, dim=0), steps=ns_steps, use_bf16=self._use_bf16(device)
                 )
                 updates = list(u_stack.unbind(0))
-                scale = 0.2 * math.sqrt(max(shape[0], shape[1]))
                 if wd != 0.0:
                     torch._foreach_mul_(params, 1.0 - lr * wd)
                 torch._foreach_add_(params, updates, alpha=-lr * scale)
@@ -114,6 +139,7 @@ class HybridMuonAdamW:
         muon_lr: float = 2e-2,
         weight_decay: float = 0.01,
         use_muon: bool = True,
+        compile_muon: bool = False,
     ):
         muon_params, adam_decay, adam_nodecay = [], [], []
         on_cuda = any(p.is_cuda for p in model.parameters())
@@ -151,7 +177,13 @@ class HybridMuonAdamW:
 
         if muon_params:
             self.optimizers.append(
-                Muon(muon_params, lr=muon_lr, momentum=0.95, weight_decay=weight_decay)
+                Muon(
+                    muon_params,
+                    lr=muon_lr,
+                    momentum=0.95,
+                    weight_decay=weight_decay,
+                    compile_ns=compile_muon and on_cuda,
+                )
             )
             self.base_lrs.append(muon_lr)
 
