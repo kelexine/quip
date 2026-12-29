@@ -324,6 +324,7 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
 
 def _make_timer_turn(rng: random.Random) -> str:
     template = rng.choice(TIMER_TEMPLATES)
+    used_unit_typo = False
     if rng.random() < 0.23:
         dur, arg, secs = rng.choice(WORD_TIMERS)
     else:
@@ -340,6 +341,7 @@ def _make_timer_turn(rng: random.Random) -> str:
             dur = f"{n}{code}"
         elif abbr < 0.12 + UNIT_TYPO_P:
             dur = f"{n} {rng.choice(TIMER_UNIT_TYPOS[code])}"
+            used_unit_typo = True
         elif abbr < 0.48:
             short = {"s": "sec", "m": "min", "h": "hr"}[code]
             unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
@@ -348,8 +350,9 @@ def _make_timer_turn(rng: random.Random) -> str:
             dur = f"{n} {base}" if n == 1 else f"{n} {base}s"
         arg, secs = f"{n}{code}", n * mult
     ask = template.format(dur=dur)
+    prompt = _noisy(rng, _wrap(rng, ask)) if used_unit_typo else _ask(rng, ask)
     call = Call("timer", arg)
-    return (f"<|u|>{_ask(rng, ask)}<|a|>{format_call(call)}"
+    return (f"<|u|>{prompt}<|a|>{format_call(call)}"
             f"<|r|>{secs}<|a|>{_reply(rng, _result_pool(rng, persona.timer_special(secs), 'timer'), r=secs)}")
 
 
