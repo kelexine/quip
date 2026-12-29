@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TOOL_RE = re.compile(r"\[tool (\w+)\((.*?)\) ->")
+TOOL_RE = re.compile(r"\[tool (\w+)\((.*?)\) -> (.*?)\]")
 
 OP_SYMBOL = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
 OP_WORD = {"add": "plus", "sub": "minus", "mul": "times", "div": "divided by"}
@@ -63,6 +63,7 @@ class Result:
     reply: str
     called: str | None
     args: str | None
+    result: str | None = None
 
     @property
     def tool_ok(self) -> bool:
@@ -71,6 +72,23 @@ class Result:
     @property
     def exact(self) -> bool:
         return self.tool_ok and self.args == self.case.expected
+
+    @property
+    def outcome(self) -> str:
+        """How the turn ended, from the user's point of view.
+
+        correct        right tool and arguments, executed
+        refused        wrong arguments, but the grounding guard blocked execution (safe)
+        false_refusal  right arguments, but the guard blocked execution anyway
+        silent_wrong   wrong tool or arguments, and the tool still ran (unsafe)
+        no_tool        no tool call at all
+        """
+        if self.called is None:
+            return "no_tool"
+        blocked = self.result == "error"
+        if self.exact:
+            return "false_refusal" if blocked else "correct"
+        return "refused" if blocked else "silent_wrong"
 
 
 def longest_run(*numbers: int) -> int:
@@ -152,7 +170,13 @@ def run_case(cmd: list[str], case: Case) -> Result:
         (line for line in proc.stdout.splitlines() if line.startswith("Quip:")), proc.stdout.strip()
     )
     match = TOOL_RE.search(reply)
-    return Result(case, reply, match.group(1) if match else None, match.group(2) if match else None)
+    return Result(
+        case,
+        reply,
+        match.group(1) if match else None,
+        match.group(2) if match else None,
+        match.group(3) if match else None,
+    )
 
 
 def pct(ok: int, total: int) -> str:
@@ -171,10 +195,33 @@ def group_table(results: list[Result], key: str, title: str) -> None:
         print(f"  {str(k):>8}  {pct(ok, total)}")
 
 
+OUTCOMES = ("correct", "refused", "false_refusal", "silent_wrong", "no_tool")
+
+
+def outcome_summary(results: list[Result]) -> None:
+    counts = {name: sum(r.outcome == name for r in results) for name in OUTCOMES}
+    print("\nwhat the user actually gets")
+    for name in OUTCOMES:
+        print(f"  {name:>13}  {pct(counts[name], len(results))}")
+
+
+def outcome_table(results: list[Result], key: str, title: str) -> None:
+    buckets: dict = defaultdict(lambda: defaultdict(int))
+    for r in results:
+        buckets[r.case.tags[key]][r.outcome] += 1
+    print(f"\n{title}")
+    print("  " + f"{key:>8}" + "".join(f"{name:>15}" for name in OUTCOMES))
+    for k in sorted(buckets, key=lambda x: (str(type(x)), x)):
+        row = buckets[k]
+        print("  " + f"{k!s:>8}" + "".join(f"{row[name]:>15}" for name in OUTCOMES))
+
+
 def report_calc(results: list[Result]) -> None:
     print(f"\n=== calc: {len(results)} prompts ===")
     print(f"tool called correctly : {pct(sum(r.tool_ok for r in results), len(results))}")
     print(f"arguments exact       : {pct(sum(r.exact for r in results), len(results))}")
+    outcome_summary(results)
+    outcome_table(results, "digits", "outcomes by operand digits")
     group_table(results, "digits", "exact arguments by operand digits")
     group_table(results, "maxrun", "exact arguments by longest run of identical digits")
     group_table(results, "kind", "exact arguments: random vs round numbers")
@@ -186,6 +233,8 @@ def report_timer(results: list[Result]) -> None:
     print(f"\n=== timer: {len(results)} prompts ===")
     print(f"tool called correctly : {pct(sum(r.tool_ok for r in results), len(results))}")
     print(f"arguments exact       : {pct(sum(r.exact for r in results), len(results))}")
+    outcome_summary(results)
+    outcome_table(results, "unit", "outcomes by unit")
     group_table(results, "unit", "exact arguments by unit")
     group_table(results, "typo", "exact arguments: clean vs typo'd 'minutes'")
     group_table(results, "word", "exact arguments by the unit word used")
@@ -203,8 +252,8 @@ def show_failures(results: list[Result], limit: int) -> None:
     failures = [r for r in results if not r.exact]
     print(f"\nfirst {min(limit, len(failures))} of {len(failures)} failures:")
     for r in failures[:limit]:
-        got = f"{r.called}({r.args})" if r.called else "no tool call"
-        print(f"  {r.case.prompt!r:45} want {r.case.tool}({r.case.expected})  got {got}")
+        got = f"{r.called}({r.args}) -> {r.result}" if r.called else "no tool call"
+        print(f"  {r.case.prompt!r:42} want {r.case.tool}({r.case.expected})  got {got}  [{r.outcome}]")
 
 
 def main() -> int:
@@ -237,12 +286,13 @@ def main() -> int:
     else:
         cmd += ["-s", str(args.seed)]
 
-    rng = random.Random(args.seed)
+    # One generator per suite: a suite's prompts depend only on --seed and its own options, never
+    # on which other suites were selected, so `--suite timer` equals the timer part of `--suite all`.
     suites: dict[str, list[Case]] = {}
     if args.suite in ("calc", "all"):
-        suites["calc"] = calc_cases(rng, args.per_cell, args.max_digits)
+        suites["calc"] = calc_cases(random.Random(args.seed), args.per_cell, args.max_digits)
     if args.suite in ("timer", "all"):
-        suites["timer"] = timer_cases(rng, args.per_cell * 2)
+        suites["timer"] = timer_cases(random.Random(args.seed), args.per_cell * 2)
 
     everything: list[Result] = []
     for name, cases in suites.items():
@@ -254,7 +304,15 @@ def main() -> int:
 
     if args.json:
         payload = [
-            {**asdict(r.case), "reply": r.reply, "called": r.called, "args": r.args, "exact": r.exact}
+            {
+                **asdict(r.case),
+                "reply": r.reply,
+                "called": r.called,
+                "args": r.args,
+                "result": r.result,
+                "exact": r.exact,
+                "outcome": r.outcome,
+            }
             for r in everything
         ]
         args.json.write_text(json.dumps(payload, indent=2))
