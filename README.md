@@ -93,7 +93,7 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
   - `notebooks/` — Google Colab and Kaggle training notebooks (with live log streaming and automatic multi-GPU DDP).
-  - `scripts/` — Native engine evaluation harnesses (`engine_sweep.py` for operand-length, abbreviation, and typo stress testing).
+  - `scripts/` — Native engine evaluation harnesses (`engine_sweep.py` for operand-length, abbreviation, and typo stress testing) and `train_bench.py` for training-step throughput.
   - `tests/` — Python unit, pipeline, and parity tests.
 
 ## Contributing
