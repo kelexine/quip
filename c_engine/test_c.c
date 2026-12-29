@@ -160,6 +160,36 @@ static void test_protocol_and_exec(void) {
     assert(quip_parse_call("<|t|>calc 10*156/100", &c));
     assert(quip_tool_args_grounded(&c, "what is 10% of 156", NULL));
 
+    /* Compound timers (1h15m, 7m14s, 1.5 hours -> 1h30m, 2.5 minutes -> 2m30s) */
+    assert(quip_parse_call("<|t|>timer 1h15m", &c));
+    assert(quip_tool_args_grounded(&c, "set a timer for 1 hour and 15 minutes", NULL));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "4500") == 0);
+
+    assert(quip_parse_call("<|t|>timer 7m14s", &c));
+    assert(quip_tool_args_grounded(&c, "timer for 7 minutes 14 seconds", NULL));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "434") == 0);
+
+    assert(quip_parse_call("<|t|>timer 1h30m", &c));
+    assert(quip_tool_args_grounded(&c, "set a timer for 1.5 hours", NULL));
+    assert(quip_tool_args_grounded(&c, "remind me in an hour and a half", NULL));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "5400") == 0);
+
+    assert(quip_parse_call("<|t|>timer 2m30s", &c));
+    assert(quip_tool_args_grounded(&c, "set a timer for 2.5 minutes", NULL));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "150") == 0);
+
+    assert(quip_parse_call("<|t|>timer 15m1h", &c));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "error") == 0);
+
+    assert(quip_parse_call("<|t|>timer 5m5m", &c));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "error") == 0);
+
     assert(quip_parse_call("<|t|>calc 10/0", &c));
     quip_exec_call(&c, out, sizeof(out), NULL);
     assert(strcmp(out, "error") == 0);

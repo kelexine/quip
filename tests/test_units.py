@@ -98,6 +98,14 @@ def test_number_grounding_guard():
     assert not tool_args_grounded(Call("calc", "69+541"), "69,638 + 5,541")
     assert tool_args_grounded(Call("calc", "69638+5541"), "69,638 + 5,541")
     assert tool_args_grounded(Call("calc", "10*156/100"), "what is 10% of 156")
+    # Compound timers (1h15m, 7m14s, 1.5 hours -> 1h30m, 2.5 minutes -> 2m30s)
+    assert tool_args_grounded(Call("timer", "1h15m"), "set a timer for 1 hour and 15 minutes")
+    assert tool_args_grounded(Call("timer", "7m14s"), "timer for 7 minutes 14 seconds")
+    assert tool_args_grounded(Call("timer", "1h30m"), "set a timer for 1.5 hours")
+    assert tool_args_grounded(Call("timer", "1h30m"), "remind me in an hour and a half")
+    assert tool_args_grounded(Call("timer", "2m30s"), "set a timer for 2.5 minutes")
+    assert not tool_args_grounded(Call("timer", "15m1h"), "set a timer for 1 hour and 15 minutes")
+    assert not tool_args_grounded(Call("timer", "5m5m"), "set a timer for 5 minutes")
 
 
 def test_vectorized_batching_parity(tmp_path):
@@ -135,8 +143,14 @@ def test_protocol_and_execute():
     assert execute_call(Call("timer", "5m")) == "300"
     assert execute_call(Call("timer", "1h")) == "3600"
     assert execute_call(Call("timer", "2h")) == "7200"
+    assert execute_call(Call("timer", "1h15m")) == "4500"
+    assert execute_call(Call("timer", "7m14s")) == "434"
+    assert execute_call(Call("timer", "1h30m")) == "5400"
+    assert execute_call(Call("timer", "2m30s")) == "150"
     assert execute_call(Call("timer", "0s")) == "error"
     assert execute_call(Call("timer", "0h")) == "error"
+    assert execute_call(Call("timer", "15m1h")) == "error"
+    assert execute_call(Call("timer", "5m5m")) == "error"
 
 
 def test_eval_disables_rep_penalty_in_tool_mode():

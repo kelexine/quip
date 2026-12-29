@@ -280,19 +280,98 @@ fn timer_unit_direct(msg: &str, unit: u8) -> bool {
     false
 }
 
+fn timer_unit_rank(u: u8) -> u8 {
+    match u {
+        b's' => 1,
+        b'm' => 2,
+        b'h' => 3,
+        _ => 0,
+    }
+}
+
+fn parse_timer_units(arg: &str) -> Option<(u8, u8)> {
+    let b = arg.as_bytes();
+    let mut i = 0;
+    let mut u1 = 0u8;
+    let mut u2 = 0u8;
+    for slot in 0..2 {
+        let s = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == s || i - s > 6 || i >= b.len() {
+            return None;
+        }
+        let u = b[i];
+        if timer_unit_rank(u) == 0 {
+            return None;
+        }
+        i += 1;
+        if slot == 0 {
+            u1 = u;
+            if i == b.len() {
+                return Some((u1, 0));
+            }
+        } else {
+            if timer_unit_rank(u) >= timer_unit_rank(u1) || i != b.len() {
+                return None;
+            }
+            u2 = u;
+        }
+    }
+    Some((u1, u2))
+}
+
+fn count_half_dec(msg: &str, tok: Option<&str>) -> usize {
+    let b = msg.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < b.len()
+                && b[i] == b'.'
+                && b[i + 1] == b'5'
+                && (i + 2 >= b.len() || (!b[i + 2].is_ascii_digit() && b[i + 2] != b'.'))
+            {
+                if tok.is_none_or(|t| t == &msg[s..i]) {
+                    count += 1;
+                }
+                i += 2;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 fn timer_unit_grounded(msg: &str, unit: u8) -> bool {
     if timer_unit_direct(msg, unit) {
         return true;
     }
     let has_h = timer_unit_direct(msg, b'h');
     let has_m = timer_unit_direct(msg, b'm');
-    if unit == b'm' && (msg_has_word(msg, "half") || msg_has_word(msg, "quarter")) && has_h && !has_m {
+    let has_half_dec = count_half_dec(msg, None) > 0;
+    if unit == b'm'
+        && (msg_has_word(msg, "half") || msg_has_word(msg, "quarter") || has_half_dec)
+        && has_h
+        && !has_m
+    {
         return true;
     }
-    unit == b's' && msg_has_word(msg, "half") && has_m && !has_h
+    unit == b's' && (msg_has_word(msg, "half") || has_half_dec) && has_m && !has_h
 }
 
-fn count_word_grounded(kind: QuipToolKind, msg: &str, tok: &str, timer_unit: u8) -> usize {
+fn count_word_grounded(
+    kind: QuipToolKind,
+    msg: &str,
+    tok: &str,
+    timer_units: (u8, u8),
+) -> usize {
     let mut count = 0;
     for &(w, num) in WORD_NUMS {
         if num == tok {
@@ -309,20 +388,25 @@ fn count_word_grounded(kind: QuipToolKind, msg: &str, tok: &str, timer_unit: u8)
         QuipToolKind::Timer => {
             let has_h = timer_unit_direct(msg, b'h');
             let has_m = timer_unit_direct(msg, b'm');
+            let has_u = |u: u8| timer_units.0 == u || timer_units.1 == u;
             if tok == "1"
                 && !msg.bytes().any(|c| c.is_ascii_digit())
                 && (msg_has_word(msg, "a") || msg_has_word(msg, "an"))
             {
                 count += 1;
             }
+            if (has_h && !has_m) || (has_m && !has_h) {
+                count += count_half_dec(msg, Some(tok));
+            }
+            let has_half_for_unit =
+                (has_u(b'm') && has_h && !has_m) || (has_u(b's') && has_m && !has_h);
             if tok == "30"
-                && msg_has_word(msg, "half")
-                && ((timer_unit == b'm' && has_h && !has_m)
-                    || (timer_unit == b's' && has_m && !has_h))
+                && (msg_has_word(msg, "half") || count_half_dec(msg, None) > 0)
+                && has_half_for_unit
             {
                 count += 1;
             }
-            if tok == "15" && msg_has_word(msg, "quarter") && timer_unit == b'm' && has_h && !has_m {
+            if tok == "15" && msg_has_word(msg, "quarter") && has_u(b'm') && has_h && !has_m {
                 count += 1;
             }
             if tok == "2" {
@@ -358,7 +442,7 @@ fn count_scaled_grounded(user_msg: &str, tok: &str) -> usize {
         let s_cnt = count_word(user_msg, "million");
         if s_cnt > 0 {
             let p_cnt = count_exact_num(user_msg, prefix)
-                + count_word_grounded(QuipToolKind::Calc, user_msg, prefix, 0);
+                + count_word_grounded(QuipToolKind::Calc, user_msg, prefix, (0, 0));
             count += p_cnt.min(s_cnt);
         }
     }
@@ -369,7 +453,7 @@ fn count_scaled_grounded(user_msg: &str, tok: &str) -> usize {
         let s_cnt = count_word(user_msg, "thousand");
         if s_cnt > 0 {
             let p_cnt = count_exact_num(user_msg, prefix)
-                + count_word_grounded(QuipToolKind::Calc, user_msg, prefix, 0);
+                + count_word_grounded(QuipToolKind::Calc, user_msg, prefix, (0, 0));
             count += p_cnt.min(s_cnt);
         }
     }
@@ -383,18 +467,20 @@ pub fn tool_args_grounded(call: &QuipCall, user_msg: &str, prev_result: Option<&
     if user_msg.contains("<|") {
         return false;
     }
-    let mut timer_unit = 0u8;
+    let mut timer_units = (0u8, 0u8);
     match call.kind {
         QuipToolKind::Time => return true,
         QuipToolKind::None => return false,
         QuipToolKind::Timer => {
-            let Some(&unit) = call.arg.as_bytes().last() else {
+            let Some((u1, u2)) = parse_timer_units(&call.arg) else {
                 return false;
             };
-            if !matches!(unit, b's' | b'm' | b'h') || !timer_unit_grounded(user_msg, unit) {
+            if !timer_unit_grounded(user_msg, u1)
+                || (u2 != 0 && !timer_unit_grounded(user_msg, u2))
+            {
                 return false;
             }
-            timer_unit = unit;
+            timer_units = (u1, u2);
         }
         QuipToolKind::Calc => {}
     }
@@ -421,7 +507,7 @@ pub fn tool_args_grounded(call: &QuipCall, user_msg: &str, prev_result: Option<&
             let need = count_exact_num(&call.arg, tok);
             let mut have = count_exact_num(user_msg, tok)
                 + usize::from(prev_abs.is_some_and(|p| p == tok))
-                + count_word_grounded(call.kind, user_msg, tok, timer_unit);
+                + count_word_grounded(call.kind, user_msg, tok, timer_units);
             if call.kind == QuipToolKind::Calc {
                 have += count_scaled_grounded(user_msg, tok);
             }
@@ -453,25 +539,40 @@ fn local_hh_mm() -> (u8, u8) {
 
 fn parse_timer_seconds(arg: &str) -> Option<i64> {
     let bytes = arg.as_bytes();
-    if bytes.len() < 2 {
-        return None;
+    let mut i = 0;
+    let mut total = 0i64;
+    let mut prev_rank = u8::MAX;
+    for _ in 0..2 {
+        let s = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == s || i - s > 6 || i >= bytes.len() {
+            return None;
+        }
+        let n: i64 = std::str::from_utf8(&bytes[s..i]).ok()?.parse().ok()?;
+        if n < 1 {
+            return None;
+        }
+        let unit = bytes[i];
+        let rank = timer_unit_rank(unit);
+        if rank == 0 || rank >= prev_rank {
+            return None;
+        }
+        prev_rank = rank;
+        let mult = match unit {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3600,
+            _ => return None,
+        };
+        total = total.checked_add(n.checked_mul(mult)?)?;
+        i += 1;
+        if i == bytes.len() {
+            return Some(total);
+        }
     }
-    let unit = *bytes.last()?;
-    let num_bytes = &bytes[..bytes.len() - 1];
-    if num_bytes.is_empty() || num_bytes.len() > 6 || !num_bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let n: i64 = std::str::from_utf8(num_bytes).ok()?.parse().ok()?;
-    if n < 1 {
-        return None;
-    }
-    let mult = match unit {
-        b's' => 1,
-        b'm' => 60,
-        b'h' => 3600,
-        _ => return None,
-    };
-    n.checked_mul(mult)
+    None
 }
 
 /// Execute a parsed tool call and return its string result (`"error"` on failure).
@@ -691,5 +792,32 @@ mod tests {
             "what is 10% of 156",
             None
         ));
+
+        // Compound timers (1h15m, 7m14s, 1.5 hours -> 1h30m, 2.5 minutes -> 2m30s)
+        let c1 = parse_call("<|t|>timer 1h15m").expect("timer");
+        assert!(tool_args_grounded(
+            &c1,
+            "set a timer for 1 hour and 15 minutes",
+            None
+        ));
+        assert_eq!(exec_call(&c1, None), "4500");
+        let c2 = parse_call("<|t|>timer 7m14s").expect("timer");
+        assert!(tool_args_grounded(&c2, "timer for 7 minutes 14 seconds", None));
+        assert_eq!(exec_call(&c2, None), "434");
+        let c3 = parse_call("<|t|>timer 1h30m").expect("timer");
+        assert!(tool_args_grounded(&c3, "set a timer for 1.5 hours", None));
+        assert!(tool_args_grounded(&c3, "remind me in an hour and a half", None));
+        assert_eq!(exec_call(&c3, None), "5400");
+        let c4 = parse_call("<|t|>timer 2m30s").expect("timer");
+        assert!(tool_args_grounded(&c4, "set a timer for 2.5 minutes", None));
+        assert_eq!(exec_call(&c4, None), "150");
+        assert_eq!(
+            exec_call(&parse_call("<|t|>timer 15m1h").expect("bad order"), None),
+            "error"
+        );
+        assert_eq!(
+            exec_call(&parse_call("<|t|>timer 5m5m").expect("dup unit"), None),
+            "error"
+        );
     }
 }

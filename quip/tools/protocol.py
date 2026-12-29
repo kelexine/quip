@@ -11,6 +11,9 @@ TOOLS = ("calc", "time", "timer")
 
 _NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?")
 _WORD_RE = re.compile(r"[a-zA-Z]+")
+_TIMER_ARG_RE = re.compile(r"^(\d{1,6})([smh])(?:(\d{1,6})([smh]))?$")
+_TIMER_UNIT_RANK = {"s": 1, "m": 2, "h": 3}
+_HALF_DEC_RE = re.compile(r"(?<!\d)(\d+)\.5(?![\d.])")
 _WORD_NUMS = {
     "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
     "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
@@ -66,9 +69,10 @@ def _timer_unit_grounded(user_msg: str, unit: str) -> bool:
     words = {w.lower() for w in _WORD_RE.findall(user_msg)}
     has_h = _timer_unit_direct(user_msg, "h")
     has_m = _timer_unit_direct(user_msg, "m")
-    if unit == "m" and ("half" in words or "quarter" in words) and has_h and not has_m:
+    has_half_dec = bool(_HALF_DEC_RE.search(user_msg))
+    if unit == "m" and ("half" in words or "quarter" in words or has_half_dec) and has_h and not has_m:
         return True
-    return unit == "s" and "half" in words and has_m and not has_h
+    return unit == "s" and ("half" in words or has_half_dec) and has_m and not has_h
 
 
 @dataclass(frozen=True)
@@ -105,12 +109,19 @@ def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None
     arg_nums = _NUM_RE.findall(call.arg)
     if not arg_nums:
         return False
-    timer_unit = ""
+    timer_units: list[str] = []
     if call.name == "timer":
-        if not call.arg or call.arg[-1] not in ("s", "m", "h"):
+        tm = _TIMER_ARG_RE.match(call.arg)
+        if not tm:
             return False
-        timer_unit = call.arg[-1]
-        if not _timer_unit_grounded(user_msg, timer_unit):
+        u1 = tm[2]
+        timer_units.append(u1)
+        if tm[3] is not None:
+            u2 = tm[4]
+            if _TIMER_UNIT_RANK[u2] >= _TIMER_UNIT_RANK[u1]:
+                return False
+            timer_units.append(u2)
+        if not all(_timer_unit_grounded(user_msg, u) for u in timer_units):
             return False
 
     have = Counter(n.replace(",", "") for n in _NUM_RE.findall(user_msg))
@@ -130,12 +141,17 @@ def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None
         has_m = _timer_unit_direct(user_msg, "m")
         if not any(ch.isdigit() for ch in user_msg) and ("a" in word_set or "an" in word_set):
             have["1"] += 1
-        if "half" in word_set and (
-            (timer_unit == "m" and has_h and not has_m)
-            or (timer_unit == "s" and has_m and not has_h)
-        ):
+        half_dec_heads = _HALF_DEC_RE.findall(user_msg)
+        for head in half_dec_heads:
+            if (has_h and not has_m) or (has_m and not has_h):
+                have[head] += 1
+        has_half_for_unit = (
+            ("m" in timer_units and has_h and not has_m)
+            or ("s" in timer_units and has_m and not has_h)
+        )
+        if ("half" in word_set or half_dec_heads) and has_half_for_unit:
             have["30"] += 1
-        if "quarter" in word_set and timer_unit == "m" and has_h and not has_m:
+        if "quarter" in word_set and "m" in timer_units and has_h and not has_m:
             have["15"] += 1
         have["2"] += words.count("couple")
     else:
