@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::engine::{QuipState, bpe_encode, sample, step, tok_str};
+use crate::engine::{QuipState, bpe_encode, bpe_encode_plain, sample, step, tok_str};
 use crate::error::LoadError;
 use crate::metrics::{QuipSessionStats, QuipTurnStats, now_ns};
 use crate::model::{
@@ -123,7 +123,7 @@ impl QuipChat {
         let max_prompt = self.state.max_seq - max_new - 2;
         let enc_cap = max_prompt.min(QUIP_CHAT_MAX_INPUT);
 
-        let encoded = bpe_encode(&self.model, msg, enc_cap + 1);
+        let encoded = bpe_encode_plain(&self.model, msg, enc_cap + 1);
         if encoded.is_empty() {
             return (QuipChatStatus::Empty, stats);
         }

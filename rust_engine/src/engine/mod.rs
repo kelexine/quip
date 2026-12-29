@@ -6,6 +6,6 @@ mod bpe;
 mod sample;
 mod state;
 
-pub use bpe::{bpe_encode, tok_str};
+pub use bpe::{bpe_encode, bpe_encode_plain, tok_str};
 pub use sample::sample;
 pub use state::{QuipState, step};

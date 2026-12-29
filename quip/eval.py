@@ -127,7 +127,8 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
              prev_result: str | None = None) -> tuple[Call | None, str | None, str]:
     """Run one turn with automatic single-step tool execution.
     Does NOT append <|e|> between turns so multi-turn history matches training format."""
-    enc = tok.encode(prompt).ids
+    # Break any `<|` control-token prefix so user prompts cannot inject special token IDs.
+    enc = tok.encode(prompt.replace("<|", "< |")).ids
     if len(history) + len(enc) + max_new + 24 > max_seq:
         history.clear()
     history.append(_USER)

@@ -73,15 +73,18 @@ fn bpe_encode_chunk(model: &QuipModel, chunk: &[u8], out: &mut Vec<usize>, max_o
     }
 }
 
-/// Encode ASCII text (including special tokens `<|...|>` and GPT-style contractions) into BPE IDs.
-#[must_use]
-pub fn bpe_encode(model: &QuipModel, text: &str, max_out: usize) -> Vec<usize> {
+fn bpe_encode_impl(
+    model: &QuipModel,
+    text: &str,
+    max_out: usize,
+    allow_specials: bool,
+) -> Vec<usize> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut p = 0usize;
 
     while p < bytes.len() && out.len() < max_out {
-        if let Some((sp_tok, sp_len)) = match_special(model, &bytes[p..]) {
+        if allow_specials && let Some((sp_tok, sp_len)) = match_special(model, &bytes[p..]) {
             out.push(sp_tok);
             p += sp_len;
             continue;
@@ -158,6 +161,18 @@ pub fn bpe_encode(model: &QuipModel, text: &str, max_out: usize) -> Vec<usize> {
     }
 
     out
+}
+
+/// Encode ASCII text (including special tokens `<|...|>` and GPT-style contractions) into BPE IDs.
+#[must_use]
+pub fn bpe_encode(model: &QuipModel, text: &str, max_out: usize) -> Vec<usize> {
+    bpe_encode_impl(model, text, max_out, true)
+}
+
+/// Encode untrusted user text as literal ASCII without matching `<|...|>` special control tokens.
+#[must_use]
+pub fn bpe_encode_plain(model: &QuipModel, text: &str, max_out: usize) -> Vec<usize> {
+    bpe_encode_impl(model, text, max_out, false)
 }
 
 /// Decode a single token ID into its UTF-8 string slice (lossy if non-UTF-8).

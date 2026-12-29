@@ -66,7 +66,7 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
     int enc_cap = max_prompt < QUIP_CHAT_MAX_INPUT ? max_prompt : QUIP_CHAT_MAX_INPUT;
 
     ids[0] = QUIP_TOK_USER;
-    int n = quip_bpe_encode(st->m, msg, ids + 1, enc_cap + 1);
+    int n = quip_bpe_encode_plain(st->m, msg, ids + 1, enc_cap + 1);
     if (n == 0) return QUIP_CHAT_EMPTY;
     if (n > enc_cap) return QUIP_CHAT_TOO_LONG;
     ids[n + 1] = QUIP_TOK_ASST;

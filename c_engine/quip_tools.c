@@ -327,15 +327,34 @@ static char to_lower_c(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) 
 static int count_exact_num(const char *text, const char *tok, size_t len) {
     int count = 0;
     const char *p = text;
+    char buf[64];
     while (*p) {
         if (is_digit_c(*p)) {
             const char *s = p;
-            while (is_digit_c(*p)) p++;
-            if (*p == '.' && is_digit_c(p[1])) {
+            size_t blen = 0;
+            while (is_digit_c(*p)) {
+                if (blen < sizeof(buf)) buf[blen++] = *p;
                 p++;
-                while (is_digit_c(*p)) p++;
             }
-            if ((size_t)(p - s) == len && memcmp(s, tok, len) == 0) count++;
+            size_t head_len = (size_t)(p - s);
+            if (head_len >= 1 && head_len <= 3) {
+                while (*p == ',' && is_digit_c(p[1]) && is_digit_c(p[2]) &&
+                       is_digit_c(p[3]) && !is_digit_c(p[4])) {
+                    for (int k = 1; k <= 3; k++) {
+                        if (blen < sizeof(buf)) buf[blen++] = p[k];
+                    }
+                    p += 4;
+                }
+            }
+            if (*p == '.' && is_digit_c(p[1])) {
+                if (blen < sizeof(buf)) buf[blen++] = '.';
+                p++;
+                while (is_digit_c(*p)) {
+                    if (blen < sizeof(buf)) buf[blen++] = *p;
+                    p++;
+                }
+            }
+            if (blen == len && memcmp(buf, tok, len) == 0) count++;
         } else {
             p++;
         }
@@ -403,25 +422,29 @@ static int word_matches_unit(const char *s, size_t len, char unit) {
                (edit_dist_ci(s, len, "second") <= 2 || edit_dist_ci(s, len, "seconds") <= 2);
     }
     if (unit == 'm') {
-        if (word_eq_ci(s, len, "min") || word_eq_ci(s, len, "mins") ||
-            word_eq_ci(s, len, "half") || word_eq_ci(s, len, "quarter")) return 1;
+        if (word_eq_ci(s, len, "min") || word_eq_ci(s, len, "mins")) return 1;
         return len >= 5 && len <= 9 && first == 'm' &&
                (edit_dist_ci(s, len, "minute") <= 2 || edit_dist_ci(s, len, "minutes") <= 2);
     }
     if (unit == 'h') {
         if (word_eq_ci(s, len, "hr") || word_eq_ci(s, len, "hrs")) return 1;
         if (len < 3 || len > 7 || first != 'h') return 0;
-        int has_ou = 0;
+        int has_ou = 0, has_r = 0;
         for (size_t i = 0; i < len; i++) {
             char c = to_lower_c(s[i]);
             if (c == 'o' || c == 'u') has_ou = 1;
+            if (c == 'r') has_r = 1;
         }
-        return has_ou && (edit_dist_ci(s, len, "hour") <= 2 || edit_dist_ci(s, len, "hours") <= 2);
+        if (!has_ou) return 0;
+        int d1 = edit_dist_ci(s, len, "hour");
+        int d2 = edit_dist_ci(s, len, "hours");
+        int d = d1 < d2 ? d1 : d2;
+        return d <= (has_r ? 2 : 1);
     }
     return 0;
 }
 
-static int timer_unit_grounded(const char *msg, char unit) {
+static int timer_unit_direct(const char *msg, char unit) {
     const char *p = msg;
     while (*p) {
         if (is_digit_c(*p)) {
@@ -438,6 +461,17 @@ static int timer_unit_grounded(const char *msg, char unit) {
     return 0;
 }
 
+static int timer_unit_grounded(const char *msg, char unit) {
+    if (timer_unit_direct(msg, unit)) return 1;
+    int has_h = timer_unit_direct(msg, 'h');
+    int has_m = timer_unit_direct(msg, 'm');
+    if (unit == 'm' && (msg_has_word(msg, "half") || msg_has_word(msg, "quarter")) &&
+        has_h && !has_m) {
+        return 1;
+    }
+    return unit == 's' && msg_has_word(msg, "half") && has_m && !has_h;
+}
+
 static int msg_has_any_digit(const char *msg) {
     for (const char *p = msg; *p; p++) {
         if (is_digit_c(*p)) return 1;
@@ -445,7 +479,16 @@ static int msg_has_any_digit(const char *msg) {
     return 0;
 }
 
-static int count_word_grounded(QuipToolKind kind, const char *msg, const char *tok, size_t len) {
+static int count_char(const char *msg, char target) {
+    int count = 0;
+    for (const char *p = msg; *p; p++) {
+        if (*p == target) count++;
+    }
+    return count;
+}
+
+static int count_word_grounded(QuipToolKind kind, const char *msg, const char *tok, size_t len,
+                               char timer_unit) {
     static const struct { const char *word; const char *num; } kWords[] = {
         {"zero", "0"}, {"one", "1"}, {"two", "2"}, {"three", "3"}, {"four", "4"},
         {"five", "5"}, {"six", "6"}, {"seven", "7"}, {"eight", "8"}, {"nine", "9"},
@@ -462,17 +505,33 @@ static int count_word_grounded(QuipToolKind kind, const char *msg, const char *t
             count += count_word(msg, kWords[i].word);
         }
     }
+    if (len == 2 && memcmp(tok, "25", 2) == 0 &&
+        msg_has_word(msg, "twenty") && msg_has_word(msg, "five")) {
+        count++;
+    }
     if (len == 2 && memcmp(tok, "45", 2) == 0 &&
         msg_has_word(msg, "forty") && msg_has_word(msg, "five")) {
         count++;
     }
     if (kind == QUIP_TOOL_TIMER) {
+        int has_h = timer_unit_direct(msg, 'h');
+        int has_m = timer_unit_direct(msg, 'm');
         if (len == 1 && tok[0] == '1' && !msg_has_any_digit(msg) &&
             (msg_has_word(msg, "a") || msg_has_word(msg, "an"))) {
             count++;
         }
-        if (len == 2 && memcmp(tok, "30", 2) == 0 && msg_has_word(msg, "half")) count++;
-        if (len == 2 && memcmp(tok, "15", 2) == 0 && msg_has_word(msg, "quarter")) count++;
+        if (len == 2 && memcmp(tok, "30", 2) == 0 && msg_has_word(msg, "half") &&
+            ((timer_unit == 'm' && has_h && !has_m) ||
+             (timer_unit == 's' && has_m && !has_h))) {
+            count++;
+        }
+        if (len == 2 && memcmp(tok, "15", 2) == 0 && msg_has_word(msg, "quarter") &&
+            timer_unit == 'm' && has_h && !has_m) {
+            count++;
+        }
+        if (len == 1 && tok[0] == '2') {
+            count += count_word(msg, "couple");
+        }
     } else if (kind == QUIP_TOOL_CALC) {
         if (len == 1 && tok[0] == '2') {
             count += count_word(msg, "half") + count_word(msg, "double") + count_word(msg, "twice");
@@ -480,6 +539,8 @@ static int count_word_grounded(QuipToolKind kind, const char *msg, const char *t
             count += count_word(msg, "triple");
         } else if (len == 1 && tok[0] == '4') {
             count += count_word(msg, "quarter");
+        } else if (len == 3 && memcmp(tok, "100", 3) == 0) {
+            count += count_word(msg, "percent") + count_char(msg, '%');
         }
     }
     return count;
@@ -496,7 +557,7 @@ static int count_scaled_grounded(const char *msg, const char *tok, size_t len) {
             int s_cnt = count_word(msg, "million");
             if (s_cnt > 0) {
                 int p_cnt = count_exact_num(msg, tok, plen) +
-                            count_word_grounded(QUIP_TOOL_CALC, msg, tok, plen);
+                            count_word_grounded(QUIP_TOOL_CALC, msg, tok, plen, 0);
                 count += p_cnt < s_cnt ? p_cnt : s_cnt;
             }
         }
@@ -507,7 +568,7 @@ static int count_scaled_grounded(const char *msg, const char *tok, size_t len) {
             int s_cnt = count_word(msg, "thousand");
             if (s_cnt > 0) {
                 int p_cnt = count_exact_num(msg, tok, plen) +
-                            count_word_grounded(QUIP_TOOL_CALC, msg, tok, plen);
+                            count_word_grounded(QUIP_TOOL_CALC, msg, tok, plen, 0);
                 count += p_cnt < s_cnt ? p_cnt : s_cnt;
             }
         }
@@ -517,8 +578,10 @@ static int count_scaled_grounded(const char *msg, const char *tok, size_t len) {
 
 int quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const char *prev_result) {
     if (!call || !user_msg) return 0;
+    if (strstr(user_msg, "<|") != NULL) return 0;
     if (call->kind == QUIP_TOOL_TIME) return 1;
     if (call->kind == QUIP_TOOL_NONE) return 0;
+    char timer_unit = 0;
     if (call->kind == QUIP_TOOL_TIMER) {
         size_t alen = strlen(call->arg);
         if (alen < 2) return 0;
@@ -526,6 +589,7 @@ int quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const ch
         if ((unit != 's' && unit != 'm' && unit != 'h') || !timer_unit_grounded(user_msg, unit)) {
             return 0;
         }
+        timer_unit = unit;
     }
 
     const char *prev_abs = (prev_result && prev_result[0] == '-') ? prev_result + 1 : prev_result;
@@ -548,7 +612,7 @@ int quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const ch
             int need = count_exact_num(call->arg, s, len);
             int have = count_exact_num(user_msg, s, len) +
                        ((prev_len == len && len > 0 && memcmp(prev_abs, s, len) == 0) ? 1 : 0) +
-                       count_word_grounded(call->kind, user_msg, s, len) +
+                       count_word_grounded(call->kind, user_msg, s, len, timer_unit) +
                        (call->kind == QUIP_TOOL_CALC ? count_scaled_grounded(user_msg, s, len) : 0);
             if (has_square) have *= 2;
             if (have < need) return 0;

@@ -1223,16 +1223,19 @@ static int is_ascii_punct(unsigned char c) {
     return c >= 33 && c <= 126 && !is_ascii_alpha(c) && !is_ascii_digit(c);
 }
 
-int quip_bpe_encode(const QuipModel *m, const char *text, int *out_ids, int max_out) {
+static int bpe_encode_impl(const QuipModel *m, const char *text, int *out_ids, int max_out,
+                           int allow_specials) {
     int total = 0;
     const char *p = text;
     while (*p && total < max_out) {
-        int sp_tok = -1;
-        int sp_len = match_special(m, p, &sp_tok);
-        if (sp_len > 0) {
-            out_ids[total++] = sp_tok;
-            p += sp_len;
-            continue;
+        if (allow_specials) {
+            int sp_tok = -1;
+            int sp_len = match_special(m, p, &sp_tok);
+            if (sp_len > 0) {
+                out_ids[total++] = sp_tok;
+                p += sp_len;
+                continue;
+            }
         }
         if (is_ascii_digit((unsigned char)*p)) {
             int tid = m->byte_to_tok[(unsigned char)*p];
@@ -1280,6 +1283,14 @@ int quip_bpe_encode(const QuipModel *m, const char *text, int *out_ids, int max_
         total += bpe_encode_chunk(m, start, (int)(p - start), out_ids + total, max_out - total);
     }
     return total;
+}
+
+int quip_bpe_encode(const QuipModel *m, const char *text, int *out_ids, int max_out) {
+    return bpe_encode_impl(m, text, out_ids, max_out, 1);
+}
+
+int quip_bpe_encode_plain(const QuipModel *m, const char *text, int *out_ids, int max_out) {
+    return bpe_encode_impl(m, text, out_ids, max_out, 0);
 }
 
 int quip_tok_str(const QuipModel *m, int tok_id, char *buf, int buf_sz) {

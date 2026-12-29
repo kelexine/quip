@@ -120,6 +120,7 @@ int  quip_sample(QuipState *st, const int *history, int hist_len,
                  float temperature, float top_p, float rep_penalty);
 
 int  quip_bpe_encode(const QuipModel *m, const char *text, int *out_ids, int max_out);
+int  quip_bpe_encode_plain(const QuipModel *m, const char *text, int *out_ids, int max_out);
 int  quip_tok_str(const QuipModel *m, int tok_id, char *buf, int buf_sz);
 
 #endif
