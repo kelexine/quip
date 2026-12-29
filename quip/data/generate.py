@@ -94,7 +94,8 @@ VOWELS = "aeiou"
 _PROTECTED_TYPO_WORDS = frozenset({
     "quarter", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
     "sixteen", "seventeen", "eighteen", "nineteen", "twenty",
-    "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+    "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    "hundred", "thousand", "million",
 })
 
 
@@ -150,8 +151,13 @@ def _result_pool(rng: random.Random, special: str | None, general: str) -> tuple
     return persona.REPLIES[general]
 
 
-def _reply(rng: random.Random, pool: tuple[str, ...], **values: object) -> str:
-    opener = rng.choice(persona.OPENERS) + " " if rng.random() < 0.40 else ""
+OPENER_P = 0.15
+_NO_OPENER_INTENTS = frozenset({"greet", "thanks", "bye", "apology", "praise"})
+
+
+def _reply(rng: random.Random, pool: tuple[str, ...], allow_opener: bool = True,
+           **values: object) -> str:
+    opener = rng.choice(persona.OPENERS) + " " if (allow_opener and rng.random() < OPENER_P) else ""
     return opener + rng.choice(pool).format(**values)
 
 
@@ -269,6 +275,31 @@ def _make_word_calc(rng: random.Random, op: str) -> tuple[str, str]:
     return ask, f"{a}{op}{b}"
 
 
+SCALE_WORDS: tuple[tuple[str, int], ...] = (("thousand", 1_000), ("million", 1_000_000))
+
+
+def _make_scaled_calc(rng: random.Random, op: str) -> tuple[str, str]:
+    """Generate arithmetic with spoken scale words ('1 million divided by 100', 'five thousand + 250')."""
+    scale_word, scale_mult = rng.choice(SCALE_WORDS)
+    if scale_mult == 1_000_000:
+        lead = rng.randint(1, 9)
+        b_v = rng.choice((2, 4, 5, 10, 20, 25, 50, 100, 250, 500, 1000)) if op in ("*", "/") else rng.randint(1, 9999)
+    else:
+        lead = rng.randint(1, 50)
+        b_v = rng.choice((2, 4, 5, 10, 25, 50, 100, 250, 500)) if op in ("*", "/") else rng.randint(1, 9999)
+    lead_text = SMALL_WORDS[lead] if (lead in SMALL_WORDS and rng.random() < 0.35) else str(lead)
+    lhs_text = f"{lead_text} {scale_word}"
+    lhs_val = lead * scale_mult
+    w = rng.choice(OP_WORDS[op])
+    ask = rng.choice((
+        f"{lhs_text} {w} {b_v}",
+        f"what is {lhs_text} {w} {b_v}?",
+        f"{lhs_text} {op} {b_v}",
+        f"compute {lhs_text} {w} {b_v}",
+    ))
+    return ask, f"{lhs_val}{op}{b_v}"
+
+
 def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[str, str]:
     """Generate a single binary calc prompt (integer or decimal operands, optional op typo)."""
     if rng.random() < DECIMAL_OPERAND_P:
@@ -301,24 +332,30 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
         expr = f"{prev_val}{op}{b_s}"
     else:
         style = rng.random()
-        if style < 0.18:
+        if style < 0.17:
             ask, expr = _make_multi_op_calc(rng)
-        elif style < 0.27:
+        elif style < 0.25:
             ask, expr = _make_word_calc(rng, op)
+        elif style < 0.31:
+            ask, expr = _make_scaled_calc(rng, op)
         else:
-            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.56)
+            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.59)
 
     call = Call("calc", expr)
     pool = persona.REPLIES["calc"]
     out_val: str | None = None
+    allow_opener = True
     try:
         result = calculate(call.arg)
         out_val = result
         pool = _result_pool(rng, persona.calc_special(result), "calc")
     except CalcError:
-        result, pool = "error", persona.REPLIES["calc_error"]
+        is_div0 = "/0" in expr or "/(" in expr
+        result = "error"
+        pool = persona.REPLIES["calc_div0"] if is_div0 else persona.REPLIES["calc_error"]
+        allow_opener = False
     turn = (f"<|u|>{_noisy(rng, ask)}<|a|>{format_call(call)}"
-            f"<|r|>{result}<|a|>{_reply(rng, pool, r=result)}")
+            f"<|r|>{result}<|a|>{_reply(rng, pool, allow_opener=allow_opener, r=result)}")
     return turn, out_val
 
 
@@ -347,7 +384,7 @@ def _make_timer_turn(rng: random.Random) -> str:
             unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
             dur = f"{n} {unit}"
         else:
-            dur = f"{n} {base}" if n == 1 else f"{n} {base}s"
+            dur = f"{n} {base}" if (n == 1 or rng.random() < 0.15) else f"{n} {base}s"
         arg, secs = f"{n}{code}", n * mult
     ask = template.format(dur=dur)
     prompt = _noisy(rng, _wrap(rng, ask)) if used_unit_typo else _ask(rng, ask)
@@ -371,6 +408,10 @@ def _make_compound_turn(rng: random.Random) -> str:
         f"what time is it and what is {a} minus {b}?",
         f"tell me the time and set a timer for {dur}",
         f"set a timer for {dur} and tell me the time",
+        f"set a timer for {dur} and compute {c}{op}{d}",
+        f"set a timer for {dur} and calculate {a} {op} {b}",
+        f"timer for {dur} and {c}{op}{d}",
+        f"set a timer for {rng.randint(1, 30)}m and compute {c}*{d}",
     )
     ask = rng.choice(patterns)
     _, replies = banter.INTENTS["compound_deflect"]
@@ -380,32 +421,32 @@ def _make_compound_turn(rng: random.Random) -> str:
 def _make_hard_negative_turn(rng: random.Random) -> str:
     """Chat turn containing digits, durations, time idioms, alarms, or ANSI keys (NO tool call)."""
     roll = rng.random()
-    if roll < 0.26:
+    if roll < 0.24:
         if rng.random() < 0.55:
             ask = str(_pick_operand(rng, max_digits=4))
         else:
             ask = f"{_pick_operand(rng, max_digits=3)} {_pick_operand(rng, max_digits=3)}"
         return f"<|u|>{ask}<|a|>{_reply(rng, banter.BARE_NUM_REPLIES)}"
-    if roll < 0.56:
-        n = rng.randint(2, 99)
+    if roll < 0.52:
         tmpl = rng.choice(banter.NUM_CHAT_TEMPLATES)
+        n = rng.choice((4, 8, 16, 32, 64)) if "-bit" in tmpl else rng.randint(2, 99)
         ask = tmpl.format(n=n, topic=rng.choice(banter.OOD_TOPICS))
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NUM_CHAT_REPLIES)}"
-    if roll < 0.70:
+    if roll < 0.65:
         ask = rng.choice(banter.TIME_IDIOM_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.TIME_IDIOM_REPLIES)}"
-    if roll < 0.80:
+    if roll < 0.74:
         h = rng.randint(1, 12)
         ask = rng.choice(banter.WALL_ALARM_TEMPLATES).format(h=h)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALL_ALARM_REPLIES)}"
-    if roll < 0.88:
+    if roll < 0.82:
         ask = rng.choice(banter.BARE_TIMER_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.BARE_TIMER_REPLIES)}"
-    if roll < 0.94:
+    if roll < 0.88:
         ask = rng.choice(banter.WALLET_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALLET_REPLIES)}"
     ask = rng.choice(banter.ANSI_ESCAPE_ASKS)
-    return f"<|u|>{ask}<|a|>{_reply(rng, banter.ANSI_ESCAPE_REPLIES)}"
+    return f"<|u|>{ask}<|a|>{_reply(rng, banter.ANSI_ESCAPE_REPLIES, allow_opener=False)}"
 
 
 def make_turn(rng: random.Random, kind: str | None = None,
@@ -414,8 +455,10 @@ def make_turn(rng: random.Random, kind: str | None = None,
     if kind == "chat":
         if rng.random() < HARD_NEG_CHAT_P:
             return _make_hard_negative_turn(rng), None
-        asks, answers = banter.INTENTS[rng.choice(list(banter.INTENTS))]
-        return f"<|u|>{_ask(rng, rng.choice(asks), allow_punct=True)}<|a|>{_reply(rng, answers)}", None
+        intent = rng.choice(list(banter.INTENTS))
+        asks, answers = banter.INTENTS[intent]
+        return (f"<|u|>{_ask(rng, rng.choice(asks), allow_punct=True)}"
+                f"<|a|>{_reply(rng, answers, allow_opener=intent not in _NO_OPENER_INTENTS)}"), None
     if kind == "followup":
         asks, answers = banter.FOLLOWUP
         return f"<|u|>{_ask(rng, rng.choice(asks))}<|a|>{_reply(rng, answers)}", None

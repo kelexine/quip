@@ -81,7 +81,7 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
 
     # Every non-error tool reply template must echo {r}
     for key, templates in persona.REPLIES.items():
-        if key == "calc_error":
+        if key in ("calc_error", "calc_div0"):
             continue
         for tmpl in templates:
             assert "{r}" in tmpl, f"missing {{r}} placeholder in persona.REPLIES[{key!r}]: {tmpl!r}"
@@ -120,5 +120,6 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
                 assert call is not None and tool_args_grounded(call, user_msg, prev_result=prev), (
                     f"ungrounded generated call: user={user_msg!r} call={call} prev={prev!r}"
                 )
-                if call.name == "calc" and res != "error":
-                    prev = res
+                prev = res if (call.name == "calc" and res != "error") else None
+            else:
+                prev = None

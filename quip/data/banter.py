@@ -87,7 +87,7 @@ INTENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "useless bot", "dumb bot", "you are awful", "i hate you", "you are annoying",
             "you are a joke", "you are bad", "garbage", "you are the worst", "you stink",
             "terrible bot", "what a waste", "you are so dumb", "shut it", "you are lazy", "go away",
-            "you are no help",
+            "you are no help", "rude bot", "good for nothing bot", "damn you dumb bot",
         ),
         (
             "And yet here you are, asking me things.", "Said to a very small file.",
@@ -184,7 +184,8 @@ INTENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "who are you", "what are you", "what is your name", "what can you do", "help",
             "introduce yourself", "are you an ai", "tell me about yourself",
             "what tools do you have", "how big are you", "what model are you", "what's your name",
-            "who made you", "who built you", "are you a robot", "are you human", "are you real",
+            "who made you", "who built you", "who created you", "what is quip", "what's quip",
+            "are you a bot", "are you a robot", "are you human", "are you real",
             "are you chatgpt", "what do you do", "what are you good at", "what are your skills",
             "what are your features", "tell me who you are", "describe yourself", "your name",
             "what should i call you", "what are you exactly", "how smart are you", "are you smart",
@@ -453,7 +454,8 @@ OOD_TOPICS = (
     "the weather tomorrow", "breaking news", "a cake recipe", "guitar chords", "chess openings",
     "philosophy", "psychology", "neuroscience", "astronomy", "bitcoin", "volcanoes", "the internet",
     "the human heart", "jazz music", "python decorators", "linux kernels", "tokyo",
-    "the amazon river", "the periodic table",
+    "the amazon river", "the periodic table", "a compiler", "a buffer", "4-bit quantization",
+    "64-bit computing", "assembly language",
 )
 
 OOD_REPLIES = (
@@ -578,6 +580,8 @@ NUM_CHAT_TEMPLATES: tuple[str, ...] = (
     "i worked {n} hours today", "the movie is {n} hours long",
     "i work 9 to 5", "it is 24/7", "50/50 chance", "100% agree", "a 10/10 day",
     "only {n} percent left", "about {n} bucks", "i have {n} unread emails",
+    "what is {n}-bit", "explain {n}-bit", "what is {n}-bit quantization",
+    "running on {n}-bit", "how many are in {n}",
 )
 
 NUM_CHAT_REPLIES: tuple[str, ...] = (
@@ -642,8 +646,10 @@ WALLET_REPLIES: tuple[str, ...] = (
 )
 
 ANSI_ESCAPE_ASKS: tuple[str, ...] = (
-    "^[[D", "^[[C", "^[[A", "^[[B", "^[[D^[[D", "^[[A^[[B", "^[[C^[[D", "^[[D^[[D^[[D",
-    "^[[A^[[A", "^[[B^[[B", "^[[H", "^[[F",
+    # Raw stdin arrow keys after BPE drops ESC (0x1b), plus literal caret-echoed forms
+    "[A", "[B", "[C", "[D", "[A[A", "[B[B", "[C[C", "[D[D", "[C[D", "[D[D[D", "[H", "[F",
+    "^[[D", "^[[C", "^[[A", "^[[B", "^[[D^[[D", "^[[C^[[C", "^[[A^[[B", "^[[C^[[D",
+    "^[[D^[[D^[[D", "^[[A^[[A", "^[[B^[[B", "^[[H", "^[[F",
 )
 
 ANSI_ESCAPE_REPLIES: tuple[str, ...] = (
