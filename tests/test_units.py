@@ -80,6 +80,13 @@ def test_number_grounding_guard():
     assert not tool_args_grounded(Call("timer", "45m"), "timer for 45 hour")
     assert not tool_args_grounded(Call("timer", "8s"), "timer for 8 munites")
     assert tool_args_grounded(Call("timer", "8m"), "timer for 8 munites")
+    # Scale words (thousand, million)
+    assert tool_args_grounded(Call("calc", "1000000/100"), "1 million divided by 100")
+    assert tool_args_grounded(Call("calc", "2000000*3"), "2 million times 3")
+    assert not tool_args_grounded(Call("calc", "1000000+1000000"), "1 million + 5")
+    assert tool_args_grounded(Call("calc", "1000000+1000000"), "1 million + 1 million")
+    assert tool_args_grounded(Call("calc", "5000+250"), "five thousand plus 250")
+    assert not tool_args_grounded(Call("calc", "5000+250"), "50000 + 250")
 
 
 def test_vectorized_batching_parity(tmp_path):

@@ -126,6 +126,18 @@ static void test_protocol_and_exec(void) {
     assert(quip_parse_call("<|t|>timer 8s", &c));
     assert(!quip_tool_args_grounded(&c, "timer for 8 munites", NULL));
 
+    /* Scale words (thousand, million) */
+    assert(quip_parse_call("<|t|>calc 1000000/100", &c));
+    assert(quip_tool_args_grounded(&c, "1 million divided by 100", NULL));
+    assert(quip_parse_call("<|t|>calc 2000000*3", &c));
+    assert(quip_tool_args_grounded(&c, "2 million times 3", NULL));
+    assert(quip_parse_call("<|t|>calc 1000000+1000000", &c));
+    assert(!quip_tool_args_grounded(&c, "1 million + 5", NULL));
+    assert(quip_tool_args_grounded(&c, "1 million + 1 million", NULL));
+    assert(quip_parse_call("<|t|>calc 5000+250", &c));
+    assert(quip_tool_args_grounded(&c, "five thousand plus 250", NULL));
+    assert(!quip_tool_args_grounded(&c, "50000 + 250", NULL));
+
     assert(quip_parse_call("<|t|>calc 10/0", &c));
     quip_exec_call(&c, out, sizeof(out), NULL);
     assert(strcmp(out, "error") == 0);

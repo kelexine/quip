@@ -403,11 +403,12 @@ fn run_repl(chat: &mut QuipChat, ctx: &mut CliCtx) -> ExitCode {
         if n == 0 {
             break;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() > QUIP_CHAT_MAX_INPUT {
+        let raw_line = line.trim_end_matches(['\r', '\n']);
+        if raw_line.len() > QUIP_CHAT_MAX_INPUT {
             println!("(message too long)");
             continue;
         }
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }

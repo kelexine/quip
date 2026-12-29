@@ -454,6 +454,7 @@ static int count_word_grounded(QuipToolKind kind, const char *msg, const char *t
         {"eighteen", "18"}, {"nineteen", "19"}, {"twenty", "20"}, {"thirty", "30"},
         {"forty", "40"}, {"fifty", "50"}, {"sixty", "60"}, {"seventy", "70"},
         {"eighty", "80"}, {"ninety", "90"}, {"hundred", "100"},
+        {"thousand", "1000"}, {"million", "1000000"},
     };
     int count = 0;
     for (size_t i = 0; i < sizeof(kWords) / sizeof(kWords[0]); i++) {
@@ -479,6 +480,36 @@ static int count_word_grounded(QuipToolKind kind, const char *msg, const char *t
             count += count_word(msg, "triple");
         } else if (len == 1 && tok[0] == '4') {
             count += count_word(msg, "quarter");
+        }
+    }
+    return count;
+}
+
+static int count_scaled_grounded(const char *msg, const char *tok, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (tok[i] == '.') return 0;
+    }
+    int count = 0;
+    if (len > 6 && memcmp(tok + len - 6, "000000", 6) == 0) {
+        size_t plen = len - 6;
+        if (!(plen == 1 && tok[0] == '1')) {
+            int s_cnt = count_word(msg, "million");
+            if (s_cnt > 0) {
+                int p_cnt = count_exact_num(msg, tok, plen) +
+                            count_word_grounded(QUIP_TOOL_CALC, msg, tok, plen);
+                count += p_cnt < s_cnt ? p_cnt : s_cnt;
+            }
+        }
+    }
+    if (len > 3 && memcmp(tok + len - 3, "000", 3) == 0) {
+        size_t plen = len - 3;
+        if (!(plen == 1 && tok[0] == '1')) {
+            int s_cnt = count_word(msg, "thousand");
+            if (s_cnt > 0) {
+                int p_cnt = count_exact_num(msg, tok, plen) +
+                            count_word_grounded(QUIP_TOOL_CALC, msg, tok, plen);
+                count += p_cnt < s_cnt ? p_cnt : s_cnt;
+            }
         }
     }
     return count;
@@ -517,7 +548,8 @@ int quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const ch
             int need = count_exact_num(call->arg, s, len);
             int have = count_exact_num(user_msg, s, len) +
                        ((prev_len == len && len > 0 && memcmp(prev_abs, s, len) == 0) ? 1 : 0) +
-                       count_word_grounded(call->kind, user_msg, s, len);
+                       count_word_grounded(call->kind, user_msg, s, len) +
+                       (call->kind == QUIP_TOOL_CALC ? count_scaled_grounded(user_msg, s, len) : 0);
             if (has_square) have *= 2;
             if (have < need) return 0;
         } else {

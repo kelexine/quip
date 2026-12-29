@@ -37,6 +37,8 @@ const WORD_NUMS: &[(&str, &str)] = &[
     ("eighty", "80"),
     ("ninety", "90"),
     ("hundred", "100"),
+    ("thousand", "1000"),
+    ("million", "1000000"),
 ];
 
 /// Supported Quip-1M tool types.
@@ -281,6 +283,36 @@ fn count_word_grounded(kind: QuipToolKind, msg: &str, tok: &str) -> usize {
     count
 }
 
+fn count_scaled_grounded(user_msg: &str, tok: &str) -> usize {
+    if tok.contains('.') {
+        return 0;
+    }
+    let mut count = 0;
+    if let Some(prefix) = tok.strip_suffix("000000")
+        && !prefix.is_empty()
+        && prefix != "1"
+    {
+        let s_cnt = count_word(user_msg, "million");
+        if s_cnt > 0 {
+            let p_cnt = count_exact_num(user_msg, prefix)
+                + count_word_grounded(QuipToolKind::Calc, user_msg, prefix);
+            count += p_cnt.min(s_cnt);
+        }
+    }
+    if let Some(prefix) = tok.strip_suffix("000")
+        && !prefix.is_empty()
+        && prefix != "1"
+    {
+        let s_cnt = count_word(user_msg, "thousand");
+        if s_cnt > 0 {
+            let p_cnt = count_exact_num(user_msg, prefix)
+                + count_word_grounded(QuipToolKind::Calc, user_msg, prefix);
+            count += p_cnt.min(s_cnt);
+        }
+    }
+    count
+}
+
 /// Verify numeric literals (with multiset counts) and timer units are grounded in `user_msg`,
 /// `prev_result`, or known English word-number/duration phrases.
 #[must_use]
@@ -322,6 +354,9 @@ pub fn tool_args_grounded(call: &QuipCall, user_msg: &str, prev_result: Option<&
             let mut have = count_exact_num(user_msg, tok)
                 + usize::from(prev_abs.is_some_and(|p| p == tok))
                 + count_word_grounded(call.kind, user_msg, tok);
+            if call.kind == QuipToolKind::Calc {
+                have += count_scaled_grounded(user_msg, tok);
+            }
             if has_square {
                 have *= 2;
             }
@@ -530,5 +565,17 @@ mod tests {
             "timer for 8 munites",
             None
         ));
+
+        // Scale words (thousand, million)
+        let mil1 = parse_call("<|t|>calc 1000000/100").expect("calc");
+        assert!(tool_args_grounded(&mil1, "1 million divided by 100", None));
+        let mil2 = parse_call("<|t|>calc 2000000*3").expect("calc");
+        assert!(tool_args_grounded(&mil2, "2 million times 3", None));
+        let mil_dup = parse_call("<|t|>calc 1000000+1000000").expect("calc");
+        assert!(!tool_args_grounded(&mil_dup, "1 million + 5", None));
+        assert!(tool_args_grounded(&mil_dup, "1 million + 1 million", None));
+        let th5 = parse_call("<|t|>calc 5000+250").expect("calc");
+        assert!(tool_args_grounded(&th5, "five thousand plus 250", None));
+        assert!(!tool_args_grounded(&th5, "50000 + 250", None));
     }
 }

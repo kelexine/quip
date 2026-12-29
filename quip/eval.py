@@ -178,8 +178,7 @@ def run_suite(model: torch.nn.Module, tok: Tokenizer, cfg: QuipConfig,
             call, result, reply = run_turn(model, tok, history, prompt, max_seq=cfg.max_seq_len,
                                            temp=0.0, device=device, now=fixed_now,
                                            prev_result=last_calc)
-            if call and call.name == "calc" and result and result != "error":
-                last_calc = result
+            last_calc = result if (call and call.name == "calc" and result and result != "error") else None
             ok = (call == expected)
             if ok and result is not None and result != "error":
                 ok = result in reply
@@ -238,8 +237,7 @@ def main() -> None:
             call, res, reply = run_turn(model, tok, history, line, max_seq=cfg.max_seq_len,
                                         temp=args.temp, device=device, on_timer=schedule_timer,
                                         prev_result=last_calc)
-            if call and call.name == "calc" and res and res != "error":
-                last_calc = res
+            last_calc = res if (call and call.name == "calc" and res and res != "error") else None
             if call:
                 print(f"[tool: {call.name}({call.arg}) -> {res}]")
             print(f"Quip: {reply}")

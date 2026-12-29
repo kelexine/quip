@@ -19,6 +19,7 @@ _WORD_NUMS = {
     "eighteen": "18", "nineteen": "19", "twenty": "20", "thirty": "30",
     "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70",
     "eighty": "80", "ninety": "90", "hundred": "100",
+    "thousand": "1000", "million": "1000000",
 }
 
 
@@ -125,4 +126,18 @@ def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None
                 have[k] *= 2
 
     need = Counter(arg_nums)
+    if call.name == "calc":
+        n_thousand = words.count("thousand")
+        n_million = words.count("million")
+        for tok in list(need):
+            if "." in tok:
+                continue
+            if n_million and len(tok) > 6 and tok.endswith("000000"):
+                prefix = tok[:-6]
+                if prefix != "1" and have[prefix] > 0:
+                    have[tok] += min(have[prefix], n_million)
+            if n_thousand and len(tok) > 3 and tok.endswith("000"):
+                prefix = tok[:-3]
+                if prefix != "1" and have[prefix] > 0:
+                    have[tok] += min(have[prefix], n_thousand)
     return all(have[n] >= cnt for n, cnt in need.items())

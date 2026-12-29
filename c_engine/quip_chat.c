@@ -137,8 +137,11 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
             .fixed_now = cb ? cb->fixed_now : NULL,
             .user      = cb ? cb->user      : NULL
         };
+        char prev_buf[64];
+        snprintf(prev_buf, sizeof(prev_buf), "%s", c->last_tool_result);
+        c->last_tool_result[0] = '\0';
         if (quip_parse_call(call_buf, &call)) {
-            const char *prev = c->last_tool_result[0] ? c->last_tool_result : NULL;
+            const char *prev = prev_buf[0] ? prev_buf : NULL;
             if (quip_tool_args_grounded(&call, msg, prev)) {
                 quip_exec_call(&call, result, sizeof(result), &hooks);
                 if (call.kind == QUIP_TOOL_CALC && strcmp(result, "error") != 0) {
@@ -182,6 +185,8 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
         }
         t->decode_ns += quip_now_ns() - td0;
         t->reply_tokens += r_count;
+    } else {
+        c->last_tool_result[0] = '\0';
     }
 
     /* Deliberately omit <|e|> between turns so multi-turn context stays intact. */

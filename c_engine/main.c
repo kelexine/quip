@@ -1,5 +1,6 @@
 /* Author: kelexine <https://github.com/kelexine> */
 /* Thin CLI wrapper over libquip (quip_chat.h) with active timer tracking and benchmark metrics. */
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -221,21 +222,25 @@ static int run_repl(QuipChat *c, CliCtx *ctx) {
             puts("(message too long)");
             continue;
         }
-        if (!*line) continue;
-        if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
-        if (!strcmp(line, "/reset"))  { quip_chat_reset(c); puts("(cleared)"); continue; }
-        if (!strcmp(line, "/timers")) { cli_check_timers(ctx, 1); continue; }
-        if (!strcmp(line, "/stats")) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        size_t plen = strlen(p);
+        while (plen > 0 && isspace((unsigned char)p[plen - 1])) p[--plen] = '\0';
+        if (!*p) continue;
+        if (!strcmp(p, "/quit") || !strcmp(p, "/exit")) break;
+        if (!strcmp(p, "/reset"))  { quip_chat_reset(c); puts("(cleared)"); continue; }
+        if (!strcmp(p, "/timers")) { cli_check_timers(ctx, 1); continue; }
+        if (!strcmp(p, "/stats")) {
             quip_metrics_print_session(stdout, &c->session, quip_simd_name(),
                                        quip_state_bytes(&c->state), ctx->json_mode);
             continue;
         }
-        if (!strcmp(line, "/tools")) {
+        if (!strcmp(p, "/tools")) {
             c->cfg.enable_tools = !c->cfg.enable_tools;
             printf("(tools %s)\n", c->cfg.enable_tools ? "on" : "off");
             continue;
         }
-        cli_turn(c, ctx, line);
+        cli_turn(c, ctx, p);
     }
     putchar('\n');
     cli_check_timers(ctx, 0);

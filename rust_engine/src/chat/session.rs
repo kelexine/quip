@@ -210,6 +210,8 @@ impl QuipChat {
 
         if tool_mode && !is_stopped() {
             self.run_tool_followup(msg, &call_buf, max_new, cb, stop, &mut stats);
+        } else {
+            self.last_tool_result.clear();
         }
 
         self.session.add(&stats);
@@ -229,9 +231,10 @@ impl QuipChat {
 
         let tt0 = now_ns();
         let parsed = parse_call(call_buf);
-        let prev = (!self.last_tool_result.is_empty()).then_some(self.last_tool_result.as_str());
+        let prev = std::mem::take(&mut self.last_tool_result);
+        let prev_ref = (!prev.is_empty()).then_some(prev.as_str());
         let (kind, arg, result) = if let Some(call) = parsed {
-            if !tool_args_grounded(&call, user_msg, prev) {
+            if !tool_args_grounded(&call, user_msg, prev_ref) {
                 (call.kind, call.arg, "error".to_string())
             } else {
                 let res = if let Some(cbs) = cb.as_deref_mut() {
