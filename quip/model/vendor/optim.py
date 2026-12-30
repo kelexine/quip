@@ -1,5 +1,5 @@
 # Vendored from Mingaycat/USTM-1 (Apache-2.0).
-# Fixed: fp32 Newton-Schulz on CPU/pre-Ampere GPUs, param-device fused AdamW, cached Muon buckets, optional compiled NS5.
+# Fixed: bf16 Newton-Schulz on TPU and fp32 on CPU, param-device fused AdamW, cached Muon buckets, optional compiled NS5.
 """Moonshot-scaled Muon + AdamW hybrid optimizer (Kimi K2/K3 style)."""
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ from torch.optim import Optimizer
 
 
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
-    """5-step Newton-Schulz orthogonalization (bf16 on Ampere+, else fp32 for T4/CPU)."""
+    """5-step Newton-Schulz orthogonalization (bf16 on TPU, else fp32 for CPU)."""
     assert G.ndim == 2
     a, b, c = (3.4445, -4.7750, 2.0315)
-    use_bf16 = G.is_cuda and torch.cuda.get_device_capability(G.device)[0] >= 8
+    use_bf16 = G.device.type == "tpu"
     X = G.bfloat16() if use_bf16 else G.float()
     transposed = False
     if X.size(0) > X.size(1):
@@ -54,12 +54,18 @@ class Muon(Optimizer):
 
     def __init__(self, params, lr: float = 0.02, momentum: float = 0.95,
                  weight_decay: float = 0.01, ns_steps: int = 5, compile_ns: bool = False):
+        params = list(params)
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay, ns_steps=ns_steps)
         super().__init__(params, defaults)
         self._bf16_cache: dict[torch.device, bool] = {}
         self._bucket_cache: dict[int, tuple[tuple[int, ...], list[tuple[torch.device, float, list[torch.Tensor]]]]] = {}
+        on_tpu = any(p.device.type == "tpu" for p in params)
         self._ns_fn = (
-            torch.compile(zeropower_via_newtonschulz5_batched, dynamic=False)
+            torch.compile(
+                zeropower_via_newtonschulz5_batched,
+                backend="tpu" if on_tpu else "aot_eager",
+                dynamic=False,
+            )
             if compile_ns
             else zeropower_via_newtonschulz5_batched
         )
@@ -67,7 +73,7 @@ class Muon(Optimizer):
     def _use_bf16(self, device: torch.device) -> bool:
         cached = self._bf16_cache.get(device)
         if cached is None:
-            cached = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+            cached = device.type == "tpu"
             self._bf16_cache[device] = cached
         return cached
 
@@ -142,7 +148,7 @@ class HybridMuonAdamW:
         compile_muon: bool = False,
     ):
         muon_params, adam_decay, adam_nodecay = [], [], []
-        on_cuda = any(p.is_cuda for p in model.parameters())
+        on_tpu = any(p.device.type == "tpu" for p in model.parameters())
 
         for name, p in model.named_parameters():
             if not p.requires_grad:
@@ -171,7 +177,7 @@ class HybridMuonAdamW:
             adam_groups.append({"params": adam_nodecay, "weight_decay": 0.0})
         if adam_groups:
             self.optimizers.append(
-                torch.optim.AdamW(adam_groups, lr=adam_lr, betas=(0.9, 0.95), eps=1e-8, fused=on_cuda)
+                torch.optim.AdamW(adam_groups, lr=adam_lr, betas=(0.9, 0.95), eps=1e-8, fused=on_tpu)
             )
             self.base_lrs.append(adam_lr)
 
@@ -182,7 +188,7 @@ class HybridMuonAdamW:
                     lr=muon_lr,
                     momentum=0.95,
                     weight_decay=weight_decay,
-                    compile_ns=compile_muon and on_cuda,
+                    compile_ns=compile_muon and on_tpu,
                 )
             )
             self.base_lrs.append(muon_lr)

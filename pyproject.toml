@@ -12,11 +12,12 @@ license = "MIT AND Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 requires-python = ">=3.10"
 authors = [{ name = "kelexine" }]
-# torch is deliberately unpinned so Kaggle's GPU build is kept
+# torch is deliberately unpinned so the TorchTPU runtime (torch>=2.11, Python>=3.11) resolves cleanly
 dependencies = ["torch", "numpy", "tokenizers>=0.20,<1", "datasets"]
 
 [project.optional-dependencies]
 test = ["pytest"]
+tpu = ["torch_tpu>=0.3.0"]
 
 [project.urls]
 Author = "https://github.com/kelexine"

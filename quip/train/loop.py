@@ -1,5 +1,5 @@
 # Author: kelexine <https://github.com/kelexine>
-"""Resumable float-then-QAT training with HybridMuonAdamW, bf16/fp16 AMP, and torch.compile."""
+"""Resumable float-then-QAT training with HybridMuonAdamW, bf16 AMP, and torch.compile on TPU."""
 from __future__ import annotations
 
 import math
@@ -17,55 +17,21 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from quip.config import QuipConfig
+from quip.device import active_device, configure_precision, tpu_available
 from quip.model import HybridMuonAdamW, build_model, set_qat_enabled
 
 from . import checkpoint
 from .batching import IGNORE, Batcher
 
-FP16_MAX_SCALE = 65536.0
-COMPILE_MODES = ("default", "reduce-overhead", "max-autotune-no-cudagraphs", "max-autotune")
-CUDAGRAPH_MODES = ("reduce-overhead", "max-autotune")
 TIME_CHECK_EVERY = 50
 
 
-def _clamp_scaler_state(scaler_state: dict, max_scale: float = FP16_MAX_SCALE) -> dict:
-    """Cap a checkpoint's saved GradScaler scale before load_state_dict (before lazy _scale init)."""
-    scale = scaler_state.get("scale")
-    if isinstance(scale, (int, float)) and scale > max_scale:
-        return {**scaler_state, "scale": float(max_scale)}
-    return scaler_state
-
-
-def _step_fp16(
-    raw_model: torch.nn.Module,
-    opt: HybridMuonAdamW,
-    scaler: torch.amp.GradScaler,
-    loss: torch.Tensor,
-    max_scale: float = FP16_MAX_SCALE,
-) -> bool:
-    """Scale, backward, unscale, clip, and step all optimizers only if the global grad norm is
-    finite — preventing clip_grad_norm_ from poisoning a clean optimizer when another overflows."""
-    scaler.scale(loss).backward()
-    for o in opt.optimizers:
-        scaler.unscale_(o)
-    total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-    stepped = bool(torch.isfinite(total_norm).item())
-    if stepped:
-        for o in opt.optimizers:
-            scaler.step(o)
-    scaler.update()
-    if scaler.is_enabled() and scaler.get_scale() > max_scale:
-        scaler.update(max_scale)
-    return stepped
-
-
 class _Prefetcher:
-    """Overlaps CPU batch construction and pinned-memory staging with GPU execution."""
+    """Overlaps CPU batch construction with device execution."""
 
-    def __init__(self, batcher: Batcher, start_step: int, end_step: int, pin: bool) -> None:
+    def __init__(self, batcher: Batcher, start_step: int, end_step: int) -> None:
         self.batcher = batcher
         self.end_step = end_step
-        self.pin = pin
         self._pool = ThreadPoolExecutor(max_workers=1)
         self._next_step = start_step
         self._future: Future[tuple[torch.Tensor, torch.Tensor]] | None = (
@@ -74,8 +40,7 @@ class _Prefetcher:
 
     def _load(self, step: int) -> tuple[torch.Tensor, torch.Tensor]:
         x_np, y_np = self.batcher.get(step)
-        x, y = torch.from_numpy(x_np), torch.from_numpy(y_np)
-        return (x.pin_memory(), y.pin_memory()) if self.pin else (x, y)
+        return torch.from_numpy(x_np), torch.from_numpy(y_np)
 
     def _submit(self, step: int) -> Future[tuple[torch.Tensor, torch.Tensor]]:
         return self._pool.submit(self._load, step)
@@ -100,7 +65,7 @@ def _mirror(local: Path, target: Path) -> None:
 
 class _Checkpointer:
     """Checkpoint sink. Without a staging directory it writes straight to `out`. With one, each
-    save lands on fast local disk (tens of ms) and a background thread mirrors it to `out` while the GPU keeps training; `close()` waits for every mirror so the
+    save lands on fast local disk (tens of ms) and a background thread mirrors it to `out` while the TPU keeps training; `close()` waits for every mirror so the
     files are complete before the caller resumes from or ships them."""
 
     def __init__(self, out: Path, stage: Path | None = None) -> None:
@@ -135,17 +100,28 @@ class _Checkpointer:
                 self._pool.shutdown(wait=True)
 
 
-def _init_runtime() -> tuple[torch.device, int, int, int, bool]:
-    """Initialize single-device or torchrun DDP runtime; returns (device, rank, local_rank, world, ddp)."""
+def _init_runtime() -> tuple[torch.device, int, int, bool]:
+    """Initialize single-device or torchrun DDP runtime; returns (device, rank, world, ddp)."""
     world = int(os.environ.get("WORLD_SIZE", "1"))
-    if world > 1 and torch.cuda.is_available():
+    if world > 1:
+        if not tpu_available():
+            raise RuntimeError(
+                f"multi-rank training (WORLD_SIZE={world}) requires TPU devices; "
+                "TorchTPU did not detect a TPU accelerator"
+            )
         rank = int(os.environ["RANK"])
-        local_rank = int(os.environ["LOCAL_RANK"])
-        torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl")
-        return torch.device(f"cuda:{local_rank}"), rank, local_rank, world, True
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return device, 0, 0, 1, False
+        dist.init_process_group(backend="tpu_dist")
+        return active_device(), rank, world, True
+    return active_device(), 0, 1, False
+
+
+def _load_model_state(
+    model: torch.nn.Module, state_dict: dict[str, torch.Tensor], device: torch.device
+) -> None:
+    """Move checkpoint weights to the active device before loading them into the model."""
+    model.load_state_dict({name: tensor.to(device) for name, tensor in state_dict.items()})
+    if device.type == "tpu" and any(p.device.type != "tpu" for p in model.parameters()):
+        raise RuntimeError("model parameters were not placed on TPU after checkpoint load")
 
 
 def _ce_loss(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -158,11 +134,11 @@ def _ce_loss(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 class _AmpModule(torch.nn.Module):
-    """Runs the model and its loss inside one torch.compile region, so Inductor fuses the fp32
-    cross-entropy into the LM-head epilogue instead of materializing a separate eager fp32 copy
-    of the (B*T, V) logits every step. Autocast is entered *inside* torch.compile so AOTAutograd
-    preserves inner autocast(enabled=False) blocks (e.g. KDA WY inverse) during backward.
-    With y=None it returns the raw (logits, loss) pair, as before."""
+    """Runs the model and its loss inside one torch.compile region, so the TPU compiler can fuse
+    the fp32 cross-entropy into the LM-head epilogue instead of materializing a separate eager
+    fp32 copy of the (B*T, V) logits every step. Autocast is entered *inside* torch.compile so
+    AOTAutograd preserves inner autocast(enabled=False) blocks (e.g. KDA WY inverse) during
+    backward. With y=None it returns the raw (logits, loss) pair, as before."""
 
     def __init__(self, module: torch.nn.Module, device_type: str, dtype: torch.dtype | None):
         super().__init__()
@@ -179,8 +155,10 @@ class _AmpModule(torch.nn.Module):
         return (logits, loss) if y is None else _ce_loss(logits, y)
 
 
-def _compile(module: torch.nn.Module, mode: str) -> torch.nn.Module:
-    return torch.compile(module, mode=None if mode == "default" else mode)
+def _compile(module: torch.nn.Module, device: torch.device) -> torch.nn.Module:
+    """Compile with the TPU backend, or eager AOT on CPU for local tests."""
+    backend = "tpu" if device.type == "tpu" else "aot_eager"
+    return torch.compile(module, backend=backend, dynamic=False)
 
 
 @dataclass
@@ -203,7 +181,6 @@ class TrainArgs:
     sft: bool = False
     use_muon: bool = True
     compile: bool = False
-    compile_mode: str = "default"
     ckpt_stage: Path | None = None
     fp32: bool = False
     init: Path | None = None
@@ -215,8 +192,6 @@ class TrainArgs:
             raise ValueError("steps, batch and intervals must be positive")
         if self.seq_len % 32 or not 32 <= self.seq_len <= QuipConfig().max_seq_len:
             raise ValueError("seq_len must be a multiple of 32, at most 256")
-        if self.compile_mode not in COMPILE_MODES:
-            raise ValueError(f"compile_mode must be one of {COMPILE_MODES}")
 
 
 def lr_multiplier(step: int, args: TrainArgs) -> float:
@@ -235,24 +210,15 @@ def _loss(model, batch, device) -> torch.Tensor:
     x, y = batch
     if not isinstance(x, torch.Tensor):
         x, y = torch.from_numpy(x), torch.from_numpy(y)
-    nb = device.type == "cuda"
-    x = x.to(device, non_blocking=nb)
-    y = y.to(device, non_blocking=nb)
-    return model(x, y)
-
-
-def _mark_cudagraph_step(enabled: bool) -> None:
-    if enabled:
-        torch.compiler.cudagraph_mark_step_begin()
+    return model(x.to(device), y.to(device))
 
 
 def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
-                   ddp: bool, world: int, cudagraphs: bool = False) -> float:
+                   ddp: bool, world: int) -> float:
     model.eval()
     with torch.no_grad():
         total = 0.0
         for i in range(eval_batches):
-            _mark_cudagraph_step(cudagraphs)
             total += _loss(model, val.get(i), device).item()
     if ddp:
         t = torch.tensor(total, device=device)
@@ -264,31 +230,14 @@ def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
 def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     args.validate()
     cfg = cfg or QuipConfig()
-    if (int(os.environ.get("WORLD_SIZE", "1")) > 1 and args.compile
-            and args.compile_mode in CUDAGRAPH_MODES):
-        raise ValueError(
-            f"compile_mode={args.compile_mode!r} uses CUDA graphs and is not supported with DDP"
-        )
-    device, rank, local_rank, world, ddp = _init_runtime()
+    device, rank, world, ddp = _init_runtime()
     is_main = rank == 0
-    cuda = device.type == "cuda"
+    on_tpu = device.type == "tpu"
     torch.manual_seed(args.seed + rank)
-    if cuda:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.set_float32_matmul_precision("high")
+    configure_precision(device, args.fp32)
 
-    # Turing (sm_75, e.g. Kaggle Tesla T4) lacks native BF16 Tensor Cores and causes
-    # torch.compile/Inductor to skip bf16 compilation; require Ampere+ (major >= 8) for bf16.
-    use_bf16 = (
-        cuda
-        and not args.fp32
-        and torch.cuda.get_device_capability(device)[0] >= 8
-        and torch.cuda.is_bf16_supported()
-    )
-    use_fp16 = cuda and not args.fp32 and not use_bf16
-    amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if use_fp16 else None)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    use_bf16 = on_tpu and not args.fp32
+    amp_dtype = torch.bfloat16 if use_bf16 else None
 
     raw_model = build_model(cfg).to(device)
     opt = HybridMuonAdamW(
@@ -297,7 +246,7 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         muon_lr=args.muon_lr,
         weight_decay=args.weight_decay,
         use_muon=args.use_muon,
-        compile_muon=bool(args.compile and cuda),
+        compile_muon=bool(args.compile and on_tpu),
     )
 
     step, best = 0, math.inf
@@ -310,10 +259,8 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             raise ValueError(
                 f"{source} uses an incompatible v0.1 optimizer format; start a fresh v0.2 run"
             )
-        raw_model.load_state_dict(state["model"])
+        _load_model_state(raw_model, state["model"], device)
         opt.load_state_dict(state["opt"])
-        if state.get("scaler"):
-            scaler.load_state_dict(_clamp_scaler_state(state["scaler"]))
         step, best = state["step"], state["best"]
         if is_main:
             print(f"resumed {source} at step {step}", flush=True)
@@ -321,25 +268,25 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             if source != last and sibling.exists():  # carry the best model into this session
                 ckpt.save("best.pt", checkpoint.load(sibling, vars(cfg)))
     elif args.init:
-        raw_model.load_state_dict(checkpoint.load(args.init, vars(cfg))["model"])
+        _load_model_state(raw_model, checkpoint.load(args.init, vars(cfg))["model"], device)
 
     local_batch = max(1, args.batch_size // world)
-    amp_label = "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32")
+    amp_label = "bf16" if use_bf16 else "fp32"
     if is_main:
         print(
-            f"device={device} world={world} amp={amp_label} compile={bool(args.compile and cuda)} "
-            f"batch={local_batch * world} ({local_batch}/gpu) "
+            f"device={device} world={world} amp={amp_label} compile={bool(args.compile)} "
+            f"batch={local_batch * world} ({local_batch}/device) "
             f"muon={opt.n_muon_params:,} adam={opt.n_adam_params:,}",
             flush=True,
         )
 
     wrapped = _AmpModule(raw_model, device.type, amp_dtype)
-    base_mod: torch.nn.Module = DDP(wrapped, device_ids=[local_rank]) if ddp else wrapped
-    if args.compile and cuda:
+    base_mod: torch.nn.Module = DDP(wrapped, broadcast_buffers=False) if ddp else wrapped
+    if args.compile:
         # MXFP4 QAT invokes mxfp4_quantize_ste on >8 distinct weight shapes; raise the
         # dynamo cache limit so later layers stay compiled instead of falling back to eager.
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        model: torch.nn.Module = _compile(base_mod, args.compile_mode)
+        model: torch.nn.Module = _compile(base_mod, device)
     else:
         model = base_mod
 
@@ -349,13 +296,12 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     val = Batcher(
         args.data / "val.bin", args.seq_len, local_batch, args.seed + 1, args.sft, rank, world
     )
-    prefetch = _Prefetcher(batches, step, args.steps, pin=cuda)
+    prefetch = _Prefetcher(batches, step, args.steps)
 
     def snapshot() -> dict:
         return {"model": raw_model.state_dict(), "opt": opt.state_dict(), "step": step,
-                "scaler": scaler.state_dict(), "best": best, "config": vars(cfg)}
+                "best": best, "config": vars(cfg)}
 
-    use_cudagraphs = bool(args.compile and cuda and args.compile_mode in CUDAGRAPH_MODES)
     started = mark = time.monotonic()
     since, val_loss, last_saved_step = 0, math.nan, -1
     skipped, consec_skipped, total_skipped = 0, 0, 0
@@ -376,9 +322,9 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             quantized = step >= args.qat_start
             if prev_quantized is not None and quantized != prev_quantized:
                 set_qat_enabled(raw_model, quantized)
-                if args.compile and cuda:
+                if args.compile:
                     torch._dynamo.reset()
-                    model = _compile(base_mod, args.compile_mode)
+                    model = _compile(base_mod, device)
             elif prev_quantized is None:
                 set_qat_enabled(raw_model, quantized)
             prev_quantized = quantized
@@ -386,13 +332,10 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             model.train()
             opt.set_lr_mult(lr_multiplier(step, args))
             opt.zero_grad()
-            _mark_cudagraph_step(use_cudagraphs)
             loss = _loss(model, prefetch.get(step), device)
             total_norm: torch.Tensor | None = None
-            if use_fp16:
-                stepped = _step_fp16(raw_model, opt, scaler, loss)
-            elif use_bf16:
-                # bf16 shares fp32's exponent range (no GradScaler); avoid a per-step .item()
+            if use_bf16:
+                # bf16 shares fp32's exponent range (no loss scaling); avoid a per-step .item()
                 # host-device sync and validate finiteness at log_every/eval_every instead.
                 loss.backward()
                 total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
@@ -411,10 +354,9 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                 skipped += 1
                 consec_skipped += 1
                 total_skipped += 1
-                if (use_fp16 and scaler.get_scale() == 0.0) or consec_skipped >= 50:
+                if consec_skipped >= 50:
                     raise RuntimeError(
-                        f"optimizer step skipped {consec_skipped} times in a row "
-                        f"(amp={amp_label}, scale={scaler.get_scale()})"
+                        f"optimizer step skipped {consec_skipped} times in a row (amp={amp_label})"
                     )
 
             step += 1
@@ -422,28 +364,21 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             if step % args.log_every == 0:
                 now = time.monotonic()
                 loss_val = loss.item()
-                cur_scale = scaler.get_scale() if use_fp16 else 1.0
-                if use_fp16 and cur_scale == 0.0:
-                    raise RuntimeError(f"fp16 GradScaler collapsed to 0.0 at step {step}")
                 if not math.isfinite(loss_val):
                     raise RuntimeError(f"loss became non-finite ({loss_val}) at step {step}")
                 if use_bf16 and total_norm is not None and not math.isfinite(total_norm.item()):
                     raise RuntimeError(f"grad norm became non-finite at step {step}")
                 if is_main:
-                    extra = f" scale={cur_scale:g} skip={skipped}" if use_fp16 else (
-                        f" skip={skipped}" if skipped else ""
-                    )
+                    extra = f" skip={skipped}" if skipped else ""
                     print(
                         f"step {step}/{args.steps} loss {loss_val:.3f} "
                         f"{since / max(now - mark, 1e-9):,.0f} tok/s qat={quantized}{extra}",
                         flush=True,
                     )
                 mark, since, skipped = now, 0, 0
-            del loss, total_norm  # release CUDAGraph output tensor before next step or eval replay
+            del loss, total_norm  # release graph tensors before evaluation
             if step % args.eval_every == 0 or step == args.steps:
-                val_loss = _eval_val_loss(
-                    model, val, args.eval_batches, device, ddp, world, cudagraphs=use_cudagraphs
-                )
+                val_loss = _eval_val_loss(model, val, args.eval_batches, device, ddp, world)
                 if not math.isfinite(val_loss):
                     raise RuntimeError(f"val loss became non-finite ({val_loss}) at step {step}")
                 if is_main:

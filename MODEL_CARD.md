@@ -91,7 +91,7 @@ Quip-1M is an edge-sized hybrid language model trained from scratch with native 
 | [`quip-1m.qbin`](quip-1m.qbin) | `571.4 KiB` | Self-contained packed W4A8 MXFP4 model + BPE tokenizer for native Rust / C11 inference (`v0.3.0`) |
 | [`tokenizer.json`](tokenizer.json) | `95.7 KiB` | HuggingFace `tokenizers` BPE tokenizer |
 | [`config.json`](config.json) | `~0.5 KiB` | Model architecture and quantization metadata |
-| [`sft/best.pt`](sft/best.pt) | `8.4 MiB` | Fine-tuned PyTorch checkpoint (with optimizer/scaler state) |
+| [`sft/best.pt`](sft/best.pt) | `8.4 MiB` | Fine-tuned PyTorch checkpoint (with optimizer state) |
 | [`pretrain/best.pt`](pretrain/best.pt) | `8.4 MiB` | Base pretrained PyTorch checkpoint (before SFT) |
 | [`LICENSE-MIT`](LICENSE-MIT) | `1.1 KiB` | MIT license for original Quip-1M code and improvements |
 | [`LICENSE-APACHE`](LICENSE-APACHE) | `11 KiB` | Apache-2.0 license for derived USTM-1 components |
@@ -162,7 +162,7 @@ Quip: I have one million parameters. Lower your hopes.
 
 - **Pretraining (`v0.3.0`):** `25,000` steps (`batch_size = 128`, `seq_len = 256`) on `800,000` [SODA](https://huggingface.co/datasets/allenai/soda) dialogues + `200,000` repeat-capped (`MAX_PROMPT_REPEATS = 20`) synthetic tool/chat conversations + `900` curated exchanges (`curated_repeat = 3`), using `HybridMuonAdamW` with MXFP4 W4A8 QAT enabled after `2,500` float warmup steps.
 - **Fine-tuning (SFT):** `5,000` steps with assistant-only loss masking (`ignore_index = -100` on user prompts and tool results) on `200,000` synthetic conversations + `900` curated exchanges (`curated_repeat = 12`, `SFT_SODA = 0`) with MXFP4 QAT active from step 0 (`lr = 5e-4`, `muon_lr = 2e-3`, `warmup = 150`).
-- **Hardware:** Google Colab GPU (native `bf16` + `torch.compile`).
+- **Hardware:** Google Cloud TPU via TorchTPU — Kaggle `v5e-8` (8-device DDP) and Colab Pro `v6e-1` (single-device), native `bf16` autocast + `torch.compile(..., backend="tpu")`.
 
 ---
 

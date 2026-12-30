@@ -20,9 +20,20 @@ Quip-1M is an edge-sized conversational model (`calc`, `time`, and `timer` tools
 
 ### Python (training & export)
 
+Training targets Google Cloud TPUs through TorchTPU (`torch_tpu>=0.3.0`, Python `>=3.11`, `torch>=2.11`). Install `torch_tpu` before importing `torch`:
+
 ```bash
-pip install .
+pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu
+pip install ".[tpu]"
 python -m pytest
+```
+
+Local CPU runs use the same code path for unit tests (`torch_tpu` is optional there). Single-device TPU training needs no launcher flags; `quip.train` selects `tpu` when TorchTPU reports a TPU accelerator and uses `bf16` autocast unless `--fp32` is passed. Multi-TPU DDP (e.g. Kaggle `v5e-8`, 8 devices) populates TorchTPU's launch environment and launches one worker per device:
+
+```bash
+eval $(python3 -m torch.tpu.distributed | sed 's/^/export /')
+torchrun --standalone --nproc_per_node=$WORLD_SIZE -m quip.train \
+    --data data --out runs/pretrain --compile
 ```
 
 ### Native Rust engine
@@ -52,7 +63,7 @@ python -m quip.data.build --out data --curated curated/quip_curated.jsonl --cura
 python -m quip.tokenizer --data data
 python -m quip.train --data data --out runs/pretrain --compile
 
-# 2. SFT corpus + fine-tuning (launch with torchrun --standalone --nproc_per_node=N for multi-GPU DDP)
+# 2. SFT corpus + fine-tuning (launch with torchrun --standalone --nproc_per_node=N for multi-TPU DDP)
 python -m quip.data.build --out sft_data --synthetic 200000 --soda 0 \
     --curated curated/quip_curated.jsonl --curated-repeat 5 --seed 7
 python -m quip.tokenizer --data sft_data --use data/tokenizer.json
@@ -65,7 +76,7 @@ python -m quip.export_c --ckpt runs/sft/best.pt --tokenizer data/tokenizer.json 
 python scripts/engine_sweep.py --model quip-1m.qbin
 ```
 
-For cloud GPU runs, use [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) (Google Colab, L4 recommended, optional Google Drive checkpoint persistence) or [`notebooks/kaggle_train.ipynb`](notebooks/kaggle_train.ipynb) (Kaggle). Re-running `quip.train` resumes automatically from `last.pt`; set `PRETRAIN_DIR` to fine-tune directly from an existing `pretrain/best.pt` + `tokenizer.json`.
+For cloud TPU runs, use [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) (Google Colab Pro TPU `v6e-1`, optional Google Drive checkpoint persistence) or [`notebooks/kaggle_train.ipynb`](notebooks/kaggle_train.ipynb) (Kaggle TPU `v5e-8`). Re-running `quip.train` resumes automatically from `last.pt`; set `PRETRAIN_DIR` to fine-tune directly from an existing `pretrain/best.pt` + `tokenizer.json`.
 
 ### Run inference & benchmarks
 
@@ -85,14 +96,14 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
 
 ## Architecture
 
-- **Backbone:** Hybrid looped transformer (`4 KDA + 2 GQA`, looped passes with AttnRes depth attention and mHC residual stream mixing), factorized tied MXFP4 embeddings, and `HybridMuonAdamW` + BF16/FP16 AMP + MXFP4 QAT training.
+- **Backbone:** Hybrid looped transformer (`4 KDA + 2 GQA`, looped passes with AttnRes depth attention and mHC residual stream mixing), factorized tied MXFP4 embeddings, and `HybridMuonAdamW` + BF16 AMP + MXFP4 QAT training on TorchTPU.
 - **Kernels:** Unpacks FP16 adapters/norms to FP32 at load, stores GQA KV caches head-major in contiguous FP32, and executes W4A8 MXFP4 matvecs and DeltaNet recurrences with AVX2+FMA (4-row fused kernel in Rust), AArch64 NEON, or portable scalar fallback.
 - **Repository layout:**
   - `quip/` — PyTorch training, data generation, evaluation, and `.qbin` exporter (`quip/model/vendor/` from USTM-1).
   - `curated/` — Curated JSONL dialogue and tool-calling examples (3,000 rows), expanded reproducibly via `scripts/expand_curated.py`.
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
-  - `notebooks/` — Google Colab and Kaggle training notebooks (with live log streaming and automatic multi-GPU DDP).
+  - `notebooks/` — Google Colab (`v6e-1`) and Kaggle (`v5e-8`) TPU training notebooks (with live log streaming and automatic multi-TPU DDP).
   - `scripts/` — Native engine evaluation harnesses (`engine_sweep.py` for operand-length, abbreviation, and typo stress testing) and `train_bench.py` for training-step throughput.
   - `tests/` — Python unit, pipeline, and parity tests.
 

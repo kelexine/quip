@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 
 def mxfp4_quantize_ste(w: torch.Tensor, block_size: int = 32) -> torch.Tensor:
-    """Block-N E2M1 quantization with power-of-2 E8M0 shared scale + STE (fp16-safe!)."""
+    """Block-N E2M1 quantization with power-of-2 E8M0 shared scale + STE (AMP-safe)."""
     orig_shape = w.shape
     orig_dtype = w.dtype
     flat = w.float().reshape(-1, block_size)
@@ -50,7 +50,7 @@ def mxfp4_quantize_ste(w: torch.Tensor, block_size: int = 32) -> torch.Tensor:
 
 
 def act_int8_ste(x: torch.Tensor) -> torch.Tensor:
-    """Per-token symmetric INT8 activation fake-quantization with STE (fp16-safe!)."""
+    """Per-token symmetric INT8 activation fake-quantization with STE (AMP-safe)."""
     orig_dtype = x.dtype
     xf = x.float()
     amax = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)

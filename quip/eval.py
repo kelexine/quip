@@ -13,6 +13,7 @@ import torch
 from tokenizers import Tokenizer
 
 from quip.config import QuipConfig
+from quip.device import active_device, configure_precision
 from quip.model import build_model, set_qat_enabled
 from quip.tools import SPECIALS, Call, execute_call, parse_call, tool_args_grounded
 
@@ -198,7 +199,8 @@ def main() -> None:
     ap.add_argument("--temp", type=float, default=0.5)
     args = ap.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = active_device()
+    configure_precision(device, fp32=True)
     model, cfg = load_checkpoint(args.ckpt, device)
     tok = Tokenizer.from_file(str(args.tokenizer))
     if not args.chat:

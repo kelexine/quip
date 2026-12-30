@@ -270,7 +270,7 @@ class KimiDeltaAttention(nn.Module):
         abg = self.w_abg(h).view(B, T, self.n_q, 3)
 
         # Exact Chunked Parallel Gated DeltaNet (WY representation, chunk_size=16 or 32)
-        # MUST disable autocast here so fp16 autocast does not downcast matmul/@ in the WY inverse to fp16!
+        # MUST disable autocast here so bf16 autocast does not downcast matmul/@ in the WY inverse!
         C_chk = self.chunk_size
         assert T % C_chk == 0, f"seq_len {T} must be divisible by kda_chunk_size {C_chk}"
         n_chunks = T // C_chk
@@ -552,8 +552,8 @@ class CalcSeekModel(nn.Module):
             x = self.engram.inject_early(x, e_early)
 
         # mHC maintains 2 parallel residual streams (s0, s1) initialized from x.
-        # Keep residual streams and scalar mHC/AttnRes mixing in fp32 so fp16 autocast
-        # cannot overflow s0 + s1 or 0-D scalar mhc_p/mhc_out backward reductions.
+        # Keep residual streams and scalar mHC/AttnRes mixing in fp32 so bf16 autocast
+        # cannot lose precision in s0 + s1 or 0-D scalar mhc_p/mhc_out backward reductions.
         x_f = x.float()
         s0 = x_f
         s1 = x_f

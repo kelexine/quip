@@ -1,4 +1,6 @@
 # Author: kelexine <https://github.com/kelexine>
+import sys
+
 import numpy as np
 import pytest
 import torch
@@ -89,12 +91,11 @@ def test_rejects_wrong_config_and_length(tmp_path):
         train(make_args(tmp_path, "c", seq_len=40), TINY)
 
 
-def test_compiled_fp16_kda_and_mhc_stay_finite():
-    """Regression: torch.compile + outer fp16 autocast silently downcast KDA backward bmm
-    to fp16 (driving GradScaler scale to 0.0), and fp16 mHC scalar mixing overflowed on
-    converged weights. _AmpModule + fp32 residual streams must keep scale=65536 and 0 skips."""
+def test_compiled_bf16_kda_and_mhc_stay_finite():
+    """Regression: torch.compile + outer bf16 autocast must keep KDA WY inverses in fp32
+    and mHC residual mixing finite while both optimizer groups update."""
     from quip.model import HybridMuonAdamW, set_qat_enabled
-    from quip.train.loop import _AmpModule
+    from quip.train.loop import _AmpModule, _compile
 
     cfg = QuipConfig(vocab_size=64, d_emb=32, d_model=32, n_unique_layers=2, n_loops=2, d_ff=32)
     torch.manual_seed(0)
@@ -107,31 +108,22 @@ def test_compiled_fp16_kda_and_mhc_stay_finite():
     set_qat_enabled(raw, True)
     init_state = {k: v.clone() for k, v in raw.state_dict().items()}
 
-    model = torch.compile(_AmpModule(raw, "cpu", torch.float16), backend="aot_eager")
+    model = _compile(_AmpModule(raw, "cpu", torch.bfloat16), torch.device("cpu"))
     opt = HybridMuonAdamW(raw, adam_lr=1e-3, muon_lr=5e-3, weight_decay=0.01, use_muon=True)
-    scaler = torch.amp.GradScaler("cpu", enabled=True)
     x = torch.randint(0, 64, (4, 32))
     y = torch.randint(0, 64, (4, 32))
 
-    skipped = 0
     for _ in range(6):
         opt.zero_grad()
-        logits, _ = model(x)
-        loss = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), y.flatten())
-        scaler.scale(loss).backward()
-        for o in opt.optimizers:
-            scaler.unscale_(o)
+        loss = model(x, y)
+        assert torch.isfinite(loss)
+        loss.backward()
+        assert all(p.grad is None or torch.isfinite(p.grad).all() for p in raw.parameters())
         total_norm = torch.nn.utils.clip_grad_norm_(raw.parameters(), 1.0)
-        if torch.isfinite(total_norm):
-            for o in opt.optimizers:
-                scaler.step(o)
-        else:
-            skipped += 1
-        scaler.update()
+        assert torch.isfinite(total_norm)
+        opt.step()
+        assert all(torch.isfinite(p).all() for p in raw.parameters())
 
-    assert skipped == 0
-    assert scaler.get_scale() == 65536.0
-    assert all(torch.isfinite(p).all() for p in raw.parameters())
     # Verify both AdamW and Muon parameter groups actually updated
     adam_changed = any(
         not torch.equal(raw.state_dict()[k], init_state[k])
@@ -163,65 +155,18 @@ def test_train_fails_fast_on_persistent_nonfinite_grads(tmp_path, monkeypatch):
         train(args, TINY)
 
 
-def test_fp16_step_prevents_cross_optimizer_nan_poisoning_and_caps_scale():
-    """Regression: when one optimizer (e.g. Muon) hits a NaN grad under fp16 GradScaler while
-    AdamW is finite, global clip_grad_norm_ poisons AdamW's grads with NaN after unscale_.
-    _step_fp16 must skip BOTH optimizers, keep all weights finite, and cap scale <= FP16_MAX_SCALE."""
-    from quip.model import HybridMuonAdamW
-    from quip.train.loop import FP16_MAX_SCALE, _clamp_scaler_state, _step_fp16
-
-    torch.manual_seed(0)
-    raw = build_model(TINY)
-    opt = HybridMuonAdamW(raw, adam_lr=1e-3, muon_lr=5e-3, weight_decay=0.01, use_muon=True)
-    assert len(opt.optimizers) == 2
-
-    # 1. Scale capping on checkpoint resume (before lazy _scale tensor initialization)
-    scaler = torch.amp.GradScaler("cpu", init_scale=FP16_MAX_SCALE, growth_interval=1, enabled=True)
-    saved = {**scaler.state_dict(), "scale": float(2**21)}
-    scaler.load_state_dict(_clamp_scaler_state(saved))
-    assert scaler.get_scale() == FP16_MAX_SCALE
-
-    # 2. Inject NaN into a single Muon weight's gradient during backward; AdamW grads stay finite
-    init_state = {k: v.clone() for k, v in raw.state_dict().items()}
-    muon_param = opt.optimizers[1].param_groups[0]["params"][0]
-    hook = muon_param.register_hook(lambda g: torch.full_like(g, float("nan")))
-    try:
-        x = torch.randint(0, TINY.vocab_size, (2, 32))
-        y = torch.randint(0, TINY.vocab_size, (2, 32))
-        opt.zero_grad()
-        logits, _ = raw(x)
-        loss = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), y.flatten())
-        stepped = _step_fp16(raw, opt, scaler, loss)
-    finally:
-        hook.remove()
-
-    assert not stepped
-    assert scaler.get_scale() == FP16_MAX_SCALE / 2
-    for k, v in raw.state_dict().items():
-        assert torch.isfinite(v).all(), f"weight {k} poisoned with non-finite values"
-        assert torch.equal(v, init_state[k]), f"weight {k} stepped despite non-finite global norm"
-
-    # 3. Clean step recovers and never exceeds FP16_MAX_SCALE even with growth_interval=1
-    for _ in range(4):
-        opt.zero_grad()
-        logits, _ = raw(x)
-        loss = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), y.flatten())
-        assert _step_fp16(raw, opt, scaler, loss)
-    assert scaler.get_scale() <= FP16_MAX_SCALE
-
-
 def test_fused_loss_module_matches_eager_loss():
     """_AmpModule(x, y) must return exactly the loss the loop used to compute eagerly outside the
-    compiled region, so fusing it into the graph changes no numerics (fp32 and fp16 autocast)."""
+    compiled region, so fusing it into the graph changes no numerics (fp32 and bf16 autocast)."""
     import torch.nn.functional as F
     from quip.train.batching import IGNORE
-    from quip.train.loop import _AmpModule
+    from quip.train.loop import _AmpModule, _compile
 
     torch.manual_seed(0)
     raw = build_model(TINY)
     x, y = torch.randint(0, TINY.vocab_size, (4, 32)), torch.randint(0, TINY.vocab_size, (4, 32))
     y[:, :7] = IGNORE  # SFT-style masked positions
-    for dtype in (None, torch.float16):
+    for dtype in (None, torch.bfloat16):
         wrapped = _AmpModule(raw, "cpu", dtype)
         with torch.no_grad():
             logits, _ = wrapped(x)
@@ -229,8 +174,9 @@ def test_fused_loss_module_matches_eager_loss():
                                        ignore_index=IGNORE, reduction="sum") / (y != IGNORE).sum()
         loss = wrapped(x, y)
         assert loss.dim() == 0 and torch.equal(loss, expected)
-    compiled = torch.compile(_AmpModule(raw, "cpu", torch.float16), backend="aot_eager")
-    assert torch.allclose(compiled(x, y), _AmpModule(raw, "cpu", torch.float16)(x, y))
+    bf16_wrapped = _AmpModule(raw, "cpu", torch.bfloat16)
+    compiled = _compile(bf16_wrapped, torch.device("cpu"))
+    assert torch.allclose(compiled(x, y), bf16_wrapped(x, y))
     assert tuple(compiled(x)[0].shape) == (4, 32, TINY.vocab_size)
 
 
@@ -286,12 +232,42 @@ def test_staged_checkpoints_resume_exactly(tmp_path, monkeypatch):
     assert same._pool is None
 
 
-def test_rejects_unknown_compile_mode_and_ddp_cudagraphs(tmp_path, monkeypatch):
-    with pytest.raises(ValueError, match="compile_mode"):
-        train(make_args(tmp_path, "a", compile_mode="turbo"), TINY)
+def test_rejects_multi_rank_without_tpu(tmp_path, monkeypatch):
+    import quip.train.loop as loop
+
+    monkeypatch.setattr(loop, "tpu_available", lambda: False)
     monkeypatch.setenv("WORLD_SIZE", "2")
-    with pytest.raises(ValueError, match="CUDA graphs"):
-        train(make_args(tmp_path, "b", compile=True, compile_mode="reduce-overhead"), TINY)
+    monkeypatch.setenv("RANK", "0")
+    with pytest.raises(RuntimeError, match="requires TPU devices"):
+        train(make_args(tmp_path, "ddp"), TINY)
+
+
+def test_cli_rejects_removed_compile_mode_flag(monkeypatch):
+    from quip.train.__main__ import main
+
+    monkeypatch.setattr(sys, "argv", ["quip.train", "--compile-mode", "turbo"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+
+
+def test_resume_tolerates_legacy_scaler_and_drops_it(tmp_path):
+    train(make_args(tmp_path, "legacy", steps=2), TINY)
+    path = tmp_path / "legacy" / "last.pt"
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    state["scaler"] = {
+        "scale": 65536.0,
+        "growth_factor": 2.0,
+        "backoff_factor": 0.5,
+        "growth_interval": 2000,
+        "_growth_tracker": 0,
+    }
+    torch.save(state, path)
+
+    assert train(make_args(tmp_path, "legacy"), TINY)["step"] == 8
+    resumed = torch.load(path, map_location="cpu", weights_only=True)
+    assert resumed["step"] == 8
+    assert "scaler" not in resumed
 
 
 def test_parallel_kda_and_cached_qat_match_sequential_reference():
