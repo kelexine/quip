@@ -18,7 +18,10 @@ const E2M1_X2_BIAS12: [u8; 16] = [
 
 /// Active SIMD backend label reported in CLI banners and metrics.
 pub fn simd_name() -> str {
-    "SIMD"
+    match std.os.host_cpu() {
+        std.os.CpuArch.X86_64 => if std.cpu.has_avx512_v4() { "AVX512" } else { "AVX2" },
+        std.os.CpuArch.Aarch64 => "NEON",
+    }
 }
 
 /// Exact `2^(e - 1)` for signed E8M0 block exponent `e`.
