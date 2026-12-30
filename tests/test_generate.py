@@ -73,6 +73,46 @@ def test_sweep_coverage_operands_timers_and_typos():
     )
     assert singular_long_hours, "expected singular long-hour timer prompts"
 
+    # Compound and decimal half-unit timers stay grounded to canonical args
+    for pattern in (r"\d+h\d+m", r"\d+m\d+s", r"\d+h\d+s"):
+        assert re.search(rf"<\|t\|>timer {pattern}<\|r\|>", joined), (
+            f"missing compound timer pattern {pattern}"
+        )
+    assert re.search(
+        r"<\|u\|>[^<]*\d\.5 hours[^<]*<\|a\|><\|t\|>timer \d+h30m<\|r\|>", joined, re.I
+    ), "expected half-decimal hour timers"
+    assert re.search(
+        r"<\|u\|>[^<]*\d\.5 minutes[^<]*<\|a\|><\|t\|>timer \d+m30s<\|r\|>", joined, re.I
+    ), "expected half-decimal minute timers"
+
+    calc_features = {
+        "percent": r"<\|u\|>[^<]*(?:\d+%|percent)[^<]*<\|a\|><\|t\|>calc \d+\*\d+/100<\|r\|>",
+        "comma_currency": r"<\|u\|>[^<]*(?:\d,\d|\$\d)[^<]*<\|a\|><\|t\|>calc \d+\+\d+<\|r\|>",
+        "spoken_negative": (
+            r"<\|u\|>[^<]*(?:negative \d+| - -\d+)[^<]*<\|a\|>"
+            r"<\|t\|>calc (?:-\d+\+\d+|\d+\+\d+)<\|r\|>"
+        ),
+        "unary": (
+            r"<\|u\|>[^<]*(?:squared|square |double |triple |half of |quarter of)"
+            r"[^<]*<\|a\|><\|t\|>calc "
+        ),
+        "word_problem": (
+            r"<\|u\|>[^<]*(?:apples and eat|dollars and spent|boxes with .* pens|tickets at)"
+            r"[^<]*<\|a\|><\|t\|>calc "
+        ),
+        "number_words": (
+            r"<\|u\|>[^<]*\b(?:thirteen|fourteen|fifteen|sixteen|seventeen|eighteen"
+            r"|nineteen|twenty five|forty five)\b[^<]*<\|a\|><\|t\|>calc "
+        ),
+        "calc_typo": (
+            r"<\|u\|>[^<]*\b(?:tims|pluss|mutiply|devide|subtrat|minuss)\b"
+            r"[^<]*<\|a\|><\|t\|>calc "
+        ),
+        "div0": r"<\|a\|><\|t\|>calc \d+/0<\|r\|>error",
+    }
+    for feature, pattern in calc_features.items():
+        assert re.search(pattern, joined, re.I), f"missing synthetic calc feature: {feature}"
+
     rng = random.Random(0)
     mutated = {_mutate_word(rng, "minutes") for _ in range(400)}
     assert any(len(w) == len("minutes") - 1 for w in mutated), "expected deletion typos"
@@ -115,6 +155,27 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
     assert bare_num_turns and all("<|t|>" not in t for t in bare_num_turns), "bare numbers must not call tools"
     alarm_turns = [t for t in turns if re.search(r"\b\d+(?::\d+)?\s*(?:am|pm)\b", t.split("<|a|>")[0], re.I)]
     assert alarm_turns and all("<|t|>" not in t for t in alarm_turns), "wall-clock alarms must not call tools"
+    negated_compound = [
+        t for t in turns
+        if re.search(
+            r"(?:don't set a timer for|do not set any timer for|no timer for)",
+            t.split("<|a|>")[0], re.I,
+        )
+    ]
+    assert negated_compound and all("<|t|>" not in t for t in negated_compound), (
+        "negated compound timers must not call tools"
+    )
+    incomplete_asks = {
+        "add", "what is", "what's", "plus", "minus", "times", "divided by",
+        "compute", "calculate", "solve", "+ 7", "- 3", "5 +", "7 times",
+    }
+    incomplete_math = [
+        t for t in turns
+        if t.split("<|a|>")[0].strip(" .?!").lower() in incomplete_asks
+    ]
+    assert incomplete_math and all("<|t|>" not in t for t in incomplete_math), (
+        "incomplete math prompts must not call tools"
+    )
 
     # Every generated tool call must pass the engine-side number-grounding guard
     from quip.tools import parse_call, tool_args_grounded

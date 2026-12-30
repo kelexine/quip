@@ -113,15 +113,29 @@ def test_bundled_curated_dataset():
     curated = Path(__file__).resolve().parents[1] / "curated/quip_curated.jsonl"
     assert curated.exists()
     docs = list(from_jsonl(curated))
-    assert len(docs) >= 3000
+    assert len(docs) >= 4000
     assert len(docs) == len(set(docs)), "duplicate entries in curated/quip_curated.jsonl"
     spelled_num = re.compile(
         r"\b(?:twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
         r"|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|dozen|gross)\b",
         re.IGNORECASE,
     )
+    calc_coverage = {
+        "verbal_twostep": False, "percent": False, "comma_currency": False,
+        "spoken_negative": False, "unary": False, "word_problem": False,
+        "number_words": False, "scale": False, "typo": False, "div0": False,
+    }
+    compound_timers: set[str] = set()
+    has_half_decimal_timer = False
+    has_negated_timer_chat = False
+    has_incomplete_math_chat = False
+    stress_numeric_chat: set[str] = set()
     has_ten_digit_calc = False
     singular_long_hour = False
+    incomplete_asks = {
+        "add", "what is", "what's", "plus", "minus", "times", "divided by",
+        "compute", "calculate", "solve", "+ 7", "- 3", "5 +", "7 times",
+    }
     for line, doc in zip(curated.read_text(encoding="ascii").splitlines(), docs):
         turns = json.loads(line)["turns"]
         assert "i'm sorry" not in doc.lower() and "i am sorry" not in doc.lower()
@@ -139,17 +153,79 @@ def test_bundled_curated_dataset():
                     assert execute_call(call) == t["result"]
                     assert not spelled_num.search(t["reply"]), f"spelled number in tool reply: {t}"
                 if call.name == "calc":
+                    ul = user.lower()
+                    if any(p in ul for p in ("then multiply by", "then times", "then divide by",
+                                             "then take away", "and subtract")):
+                        calc_coverage["verbal_twostep"] = True
+                    if "%" in user or "percent" in ul:
+                        calc_coverage["percent"] = True
+                    if "," in user or "$" in user:
+                        calc_coverage["comma_currency"] = True
+                    if "negative" in ul or "- -" in user:
+                        calc_coverage["spoken_negative"] = True
+                    if re.search(r"\b(?:squared|square|double|triple|half of|quarter of)\b", ul):
+                        calc_coverage["unary"] = True
+                    if any(p in ul for p in ("apples", "dollars and spent", "boxes with", "tickets at")):
+                        calc_coverage["word_problem"] = True
+                    if (re.search(r"\b(?:thirteen|fourteen|fifteen|sixteen|seventeen|eighteen"
+                                  r"|nineteen|twenty five|forty five)\b", ul)
+                            and "thousand" not in ul and "million" not in ul):
+                        calc_coverage["number_words"] = True
+                    if "thousand" in ul or "million" in ul:
+                        calc_coverage["scale"] = True
+                    if re.search(r"\b(?:tims|pluss|mutiply|devide|subtrat|minuss)\b", ul):
+                        calc_coverage["typo"] = True
+                    if call.arg.endswith("/0"):
+                        calc_coverage["div0"] = True
                     if any(len(n) == 10 for n in re.findall(r"\d+", call.arg)):
                         has_ten_digit_calc = True
-                if call.name == "timer" and call.arg.endswith("h") and call.arg[:-1].isdigit():
-                    n = int(call.arg[:-1])
-                    if n > 24 and re.search(r"\bhour\b", user, re.IGNORECASE):
-                        singular_long_hour = True
+                if call.name == "timer":
+                    if re.fullmatch(r"\d+h\d+m", call.arg):
+                        compound_timers.add("h+m")
+                    elif re.fullmatch(r"\d+m\d+s", call.arg):
+                        compound_timers.add("m+s")
+                    elif re.fullmatch(r"\d+h\d+s", call.arg):
+                        compound_timers.add("h+s")
+                    if re.search(r"\d\.5 (?:hours?|minutes?)", user, re.IGNORECASE):
+                        has_half_decimal_timer = True
+                    if call.arg.endswith("h") and call.arg[:-1].isdigit():
+                        n = int(call.arg[:-1])
+                        if n > 24 and re.search(r"\bhour\b", user, re.IGNORECASE):
+                            singular_long_hour = True
                 prev_calc = t["result"] if (call.name == "calc" and t["result"] != "error") else None
             else:
+                ul = user.lower()
+                if any(p in ul for p in ("don't set a timer", "do not start a", "do not set any timer",
+                                         "cancel the timer", "never mind the timer", "no timer for",
+                                         "stop the timer")):
+                    has_negated_timer_chat = True
+                normalized = user.strip(" .?!").lower()
+                if (normalized in incomplete_asks
+                        or normalized in ("timer for minutes", "set a timer for minutes")):
+                    has_incomplete_math_chat = True
+                if re.search(r"\b\d+ cats and \d+ dogs\b", ul):
+                    stress_numeric_chat.add("cats_dogs")
+                if re.search(r"\bmy pin is \d{4}\b", ul):
+                    stress_numeric_chat.add("pin")
+                if re.search(r"\bcall me on \d+-\d+\b", ul):
+                    stress_numeric_chat.add("call_me")
+                score = re.search(r"\bscored (\d+) out of (\d+)\b", ul)
+                if score:
+                    assert int(score.group(1)) <= int(score.group(2))
+                    stress_numeric_chat.add("scored")
+                if re.search(r"\b\d+ days until my exam\b", ul):
+                    stress_numeric_chat.add("days_exam")
                 prev_calc = None
     assert has_ten_digit_calc, "expected 10-digit calc operands in curated data"
     assert singular_long_hour, "expected high singular-hour timer examples"
+    assert all(calc_coverage.values()), f"missing curated calc coverage: {calc_coverage}"
+    assert compound_timers == {"h+m", "m+s", "h+s"}, f"missing compound timers: {compound_timers}"
+    assert has_half_decimal_timer, "expected half-decimal timer prompts in curated data"
+    assert has_negated_timer_chat, "expected negated-timer hard negatives in curated data"
+    assert has_incomplete_math_chat, "expected incomplete-math hard negatives in curated data"
+    assert stress_numeric_chat == {"cats_dogs", "pin", "call_me", "scored", "days_exam"}, (
+        f"missing stress numeric chat coverage: {stress_numeric_chat}"
+    )
 
 
 def test_encode_file_batches_match_per_line_encoding(tmp_path):

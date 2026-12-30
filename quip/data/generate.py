@@ -28,12 +28,19 @@ WORD_TIMERS: tuple[tuple[str, str, int], ...] = (
     ("1 hour", "1h", 3600),
     ("a full hour", "1h", 3600),
     ("an hour and a half", "1h30m", 5400),
+    ("one and a half hours", "1h30m", 5400),
     ("1.5 hours", "1h30m", 5400),
+    ("2.5 hours", "2h30m", 9000),
+    ("0.5 hours", "30m", 1800),
     ("half an hour", "30m", 1800),
     ("half hour", "30m", 1800),
     ("a quarter hour", "15m", 900),
     ("quarter of an hour", "15m", 900),
     ("half a minute", "30s", 30),
+    ("0.5 minutes", "30s", 30),
+    ("1.5 minutes", "1m30s", 90),
+    ("one and a half minutes", "1m30s", 90),
+    ("two and a half minutes", "2m30s", 150),
     ("2.5 minutes", "2m30s", 150),
     ("a couple of minutes", "2m", 120),
     ("a minute", "1m", 60),
@@ -47,6 +54,9 @@ WORD_TIMERS: tuple[tuple[str, str, int], ...] = (
     ("twenty five minutes", "25m", 1500),
     ("thirty minutes", "30m", 1800),
     ("forty five minutes", "45m", 2700),
+    ("one hundred minutes", "100m", 6000),
+    ("a hundred minutes", "100m", 6000),
+    ("100 minutes", "100m", 6000),
     ("two hours", "2h", 7200),
     ("three hours", "3h", 10800),
     ("four hours", "4h", 14400),
@@ -55,12 +65,19 @@ WORD_TIMERS: tuple[tuple[str, str, int], ...] = (
     ("fifteen seconds", "15s", 15),
     ("thirty seconds", "30s", 30),
     ("forty five seconds", "45s", 45),
+    ("sixty seconds", "60s", 60),
+    ("ninety seconds", "90s", 90),
+    ("90 seconds", "90s", 90),
 )
 
 SMALL_WORDS = {
     1: "one", 2: "two", 3: "three", 4: "four", 5: "five",
     6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten",
-    11: "eleven", 12: "twelve", 15: "fifteen", 20: "twenty",
+    11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen",
+    15: "fifteen", 16: "sixteen", 17: "seventeen", 18: "eighteen",
+    19: "nineteen", 20: "twenty", 25: "twenty five", 30: "thirty",
+    40: "forty", 45: "forty five", 50: "fifty", 60: "sixty",
+    70: "seventy", 80: "eighty", 90: "ninety",
 }
 
 KINDS = ("chat", "ood", "calc", "time", "timer", "compound")
@@ -286,6 +303,8 @@ def _make_word_calc(rng: random.Random, op: str) -> tuple[str, str]:
     """Generate small word-number arithmetic (both bare and 'what is ...?' forms)."""
     a = rng.choice(list(SMALL_WORDS))
     b = rng.choice(list(SMALL_WORDS))
+    if b == a and a in (25, 45):
+        b = rng.choice([k for k in SMALL_WORDS if k != a])
     w = rng.choice(OP_WORDS[op])
     ask = rng.choice((
         f"what is {SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}?",
@@ -302,10 +321,10 @@ def _make_scaled_calc(rng: random.Random, op: str) -> tuple[str, str]:
     """Generate arithmetic with spoken scale words ('1 million divided by 100', 'five thousand + 250')."""
     scale_word, scale_mult = rng.choice(SCALE_WORDS)
     if scale_mult == 1_000_000:
-        lead = rng.randint(1, 9)
+        lead = rng.randint(1, 90)
         b_v = rng.choice((2, 4, 5, 10, 20, 25, 50, 100, 250, 500, 1000)) if op in ("*", "/") else rng.randint(1, 9999)
     else:
-        lead = rng.randint(1, 50)
+        lead = rng.randint(1, 90)
         b_v = rng.choice((2, 4, 5, 10, 25, 50, 100, 250, 500)) if op in ("*", "/") else rng.randint(1, 9999)
     lead_text = SMALL_WORDS[lead] if (lead in SMALL_WORDS and rng.random() < 0.35) else str(lead)
     lhs_text = f"{lead_text} {scale_word}"
@@ -330,6 +349,7 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
             ask = rng.choice((
                 f"add {a} and {b} then multiply by {c}",
                 f"add {a} to {b}, then times {c}",
+                f"what is {a} plus {b} then times {c}",
             ))
             return ask, f"({a}+{b})*{c}"
         if mode == 1:
@@ -342,11 +362,13 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
     if roll < 0.42:
         p = rng.choice((5, 10, 15, 20, 25, 50, 75))
         a = rng.randint(20, 2000)
-        ask = rng.choice((f"what is {p}% of {a}", f"{p} percent of {a}"))
+        ask = rng.choice((f"what is {p}% of {a}", f"what's {p}% of {a}?", f"{p} percent of {a}"))
         return ask, f"{p}*{a}/100"
     if roll < 0.56:
         a, b = rng.randint(1000, 99999), rng.randint(1000, 9999)
-        ask = rng.choice((f"{a:,} + {b:,}", f"what is ${a} plus ${b}"))
+        ask = rng.choice((
+            f"{a:,} + {b:,}", f"what is ${a} plus ${b}", f"what is ${a:,} plus ${b:,}?",
+        ))
         return ask, f"{a}+{b}"
     if roll < 0.70:
         a, b = rng.randint(10, 999), rng.randint(2, 99)
@@ -400,25 +422,32 @@ def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[st
 def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
     op = rng.choice(list(OP_WORDS))
     if prev_val is not None and rng.random() < 0.65:
-        b_s = _pick_decimal_operand(rng) if rng.random() < 0.15 else str(
-            rng.randint(2, 9) if op == "/" else _pick_operand(rng, max_digits=3)
-        )
-        if op == "/" and b_s in ("0", "-0", "0.0"):
-            b_s = str(rng.randint(2, 9))
-        ask = rng.choice(persona.CALC_FOLLOWUP[op]).format(b=b_s)
-        expr = f"{prev_val}{op}{b_s}"
+        if len(prev_val) <= 12 and rng.random() < 0.18:
+            ask, expr = rng.choice((
+                ("double that", f"{prev_val}*2"),
+                ("triple that", f"{prev_val}*3"),
+                ("half of that", f"{prev_val}/2"),
+            ))
+        else:
+            b_s = _pick_decimal_operand(rng) if rng.random() < 0.15 else str(
+                rng.randint(2, 9) if op == "/" else _pick_operand(rng, max_digits=3)
+            )
+            if op == "/" and b_s in ("0", "-0", "0.0"):
+                b_s = str(rng.randint(2, 9))
+            ask = rng.choice(persona.CALC_FOLLOWUP[op]).format(b=b_s)
+            expr = f"{prev_val}{op}{b_s}"
     else:
         style = rng.random()
-        if style < 0.15:
+        if style < 0.12:
             ask, expr = _make_multi_op_calc(rng)
-        elif style < 0.22:
+        elif style < 0.21:
             ask, expr = _make_word_calc(rng, op)
-        elif style < 0.28:
+        elif style < 0.30:
             ask, expr = _make_scaled_calc(rng, op)
-        elif style < 0.43:
+        elif style < 0.52:
             ask, expr = _make_special_calc(rng)
         else:
-            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.68)
+            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.70)
 
     call = Call("calc", expr)
     pool = persona.REPLIES["calc"]
@@ -438,31 +467,54 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
     return turn, out_val
 
 
+def _compound_duration(rng: random.Random) -> tuple[str, str, int]:
+    """Return (spoken duration, canonical two-unit arg, seconds) for h+m, m+s, or h+s."""
+    roll = rng.random()
+    if roll < 0.40:
+        h = 1 if rng.random() < 0.65 else rng.randint(2, 12)
+        m = rng.randint(5, 55)
+        hu = "hour" if h == 1 else "hours"
+        dur = rng.choice((
+            f"{h} {hu} and {m} minutes", f"{h} {hu} {m} minutes",
+            f"{h} hr {m} min", f"{h}h{m}m",
+        ))
+        return dur, f"{h}h{m}m", h * 3600 + m * 60
+    if roll < 0.72:
+        m, s = rng.randint(2, 30), rng.randint(5, 55)
+        dur = rng.choice((
+            f"{m} minutes {s} seconds", f"{m} minutes and {s} seconds",
+            f"{m} min {s} sec", f"{m}m{s}s",
+        ))
+        return dur, f"{m}m{s}s", m * 60 + s
+    h = 1 if rng.random() < 0.60 else rng.randint(2, 12)
+    s = rng.randint(5, 55)
+    hu = "hour" if h == 1 else "hours"
+    dur = rng.choice((
+        f"{h} {hu} and {s} seconds", f"{h} {hu} {s} seconds",
+        f"{h} hr {s} sec", f"{h}h{s}s",
+    ))
+    return dur, f"{h}h{s}s", h * 3600 + s
+
+
+def _half_decimal_duration(rng: random.Random) -> tuple[str, str, int]:
+    """Return (spoken decimal duration, canonical arg, seconds) for x.5 hours/minutes."""
+    if rng.random() < 0.55:
+        h = rng.randint(1, 12)
+        return f"{h}.5 hours", f"{h}h30m", h * 3600 + 1800
+    m = rng.randint(1, 30)
+    return f"{m}.5 minutes", f"{m}m30s", m * 60 + 30
+
+
 def _make_timer_turn(rng: random.Random) -> str:
     template = rng.choice(TIMER_TEMPLATES)
     used_unit_typo = False
     t_roll = rng.random()
-    if t_roll < 0.22:
+    if t_roll < 0.20:
         dur, arg, secs = rng.choice(WORD_TIMERS)
-    elif t_roll < 0.36:
-        # Compound two-unit timers (1h15m, 7m14s) and decimal half-unit timers (1.5 hours, 2.5 minutes)
-        c_roll = rng.random()
-        if c_roll < 0.45:
-            h = 1 if rng.random() < 0.70 else rng.randint(2, 6)
-            m = rng.randint(5, 55)
-            hu = "hour" if h == 1 else "hours"
-            dur = rng.choice((f"{h} {hu} and {m} minutes", f"{h} {hu} {m} minutes", f"{h} hr {m} min"))
-            arg, secs = f"{h}h{m}m", h * 3600 + m * 60
-        elif c_roll < 0.85:
-            m, s = rng.randint(2, 20), rng.randint(5, 55)
-            dur = rng.choice((f"{m} minutes {s} seconds", f"{m} minutes and {s} seconds", f"{m} min {s} sec"))
-            arg, secs = f"{m}m{s}s", m * 60 + s
-        elif rng.random() < 0.5:
-            h = rng.randint(1, 5)
-            dur, arg, secs = f"{h}.5 hours", f"{h}h30m", h * 3600 + 1800
-        else:
-            m = rng.randint(1, 15)
-            dur, arg, secs = f"{m}.5 minutes", f"{m}m30s", m * 60 + 30
+    elif t_roll < 0.38:
+        dur, arg, secs = _compound_duration(rng)
+    elif t_roll < 0.46:
+        dur, arg, secs = _half_decimal_duration(rng)
     else:
         u_roll = rng.random()
         if u_roll < 0.36:
@@ -525,6 +577,19 @@ def _make_compound_turn(rng: random.Random) -> str:
     return f"<|u|>{_noisy(rng, ask, allow_punct=True)}<|a|>{_reply(rng, replies)}"
 
 
+def _numeric_chat_prompt(rng: random.Random, tmpl: str) -> str:
+    """Fill a numeric chat template while keeping score-style prompts logically consistent."""
+    n = rng.choice((4, 8, 16, 32, 64)) if "-bit" in tmpl else rng.randint(2, 99)
+    m = rng.randint(2, 99)
+    if "scored {n} out of {m}" in tmpl:
+        n = rng.randint(2, m)
+    return tmpl.format(
+        n=n, m=m,
+        pin=f"{rng.randint(10, 99)}{rng.randint(10, 99)}",
+        topic=rng.choice(banter.OOD_TOPICS),
+    )
+
+
 def _make_hard_negative_turn(rng: random.Random) -> str:
     """Chat turn containing digits, durations, time idioms, alarms, or ANSI keys (NO tool call)."""
     roll = rng.random()
@@ -534,24 +599,32 @@ def _make_hard_negative_turn(rng: random.Random) -> str:
         else:
             ask = f"{_pick_operand(rng, max_digits=3)} {_pick_operand(rng, max_digits=3)}"
         return f"<|u|>{ask}<|a|>{_reply(rng, banter.BARE_NUM_REPLIES)}"
-    if roll < 0.44:
+    if roll < 0.42:
         tmpl = rng.choice(banter.NUM_CHAT_TEMPLATES)
-        n = rng.choice((4, 8, 16, 32, 64)) if "-bit" in tmpl else rng.randint(2, 99)
-        ask = tmpl.format(n=n, topic=rng.choice(banter.OOD_TOPICS))
+        ask = _numeric_chat_prompt(rng, tmpl)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NUM_CHAT_REPLIES)}"
-    if roll < 0.60:
-        ask = rng.choice(banter.NEGATED_TIMER_TEMPLATES).format(n=rng.randint(2, 99))
+    if roll < 0.58:
+        if rng.random() < 0.55:
+            ask = rng.choice(banter.NEGATED_TIMER_TEMPLATES).format(n=rng.randint(2, 99))
+        else:
+            dur = (
+                _compound_duration(rng)[0] if rng.random() < 0.65 else _half_decimal_duration(rng)[0]
+            )
+            ask = rng.choice(banter.NEGATED_COMPOUND_TIMER_TEMPLATES).format(dur=dur)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NEGATED_TIMER_REPLIES)}"
-    if roll < 0.70:
+    if roll < 0.67:
         ask = rng.choice(banter.TIME_IDIOM_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.TIME_IDIOM_REPLIES)}"
-    if roll < 0.80:
+    if roll < 0.76:
         h = rng.randint(1, 12)
         ask = rng.choice(banter.WALL_ALARM_TEMPLATES).format(h=h)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALL_ALARM_REPLIES)}"
-    if roll < 0.86:
+    if roll < 0.81:
         ask = rng.choice(banter.BARE_TIMER_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.BARE_TIMER_REPLIES)}"
+    if roll < 0.86:
+        ask = rng.choice(banter.INCOMPLETE_MATH_ASKS)
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.INCOMPLETE_MATH_REPLIES)}"
     if roll < 0.91:
         ask = rng.choice(banter.WALLET_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALLET_REPLIES)}"

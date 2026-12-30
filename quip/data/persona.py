@@ -65,6 +65,7 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "sum {a} {b}",
         "sum of {a} and {b}",
         "what is the sum of {a} and {b}?",
+        "what's the sum of {a} and {b}?",
         "combine {a} and {b}",
         "total of {a} and {b}",
         "{a} increased by {b}",
@@ -74,6 +75,7 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "take {b} from {a}",
         "take {b} away from {a}",
         "what is {b} less than {a}?",
+        "{b} less than {a}",
         "difference between {a} and {b}",
         "what is the difference between {a} and {b}?",
         "minus {b} from {a}",
@@ -83,8 +85,11 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "multiply {a} by {b}",
         "multiply {a} and {b}",
         "multiply {a} {b}",
+        "{a} multiplied by {b}",
+        "{a} multiplied by {b} please",
         "product of {a} and {b}",
         "what is the product of {a} and {b}?",
+        "what's the product of {a} and {b}?",
         "can you work out {a} groups of {b}",
         "{a} groups of {b}",
     ),
@@ -101,7 +106,7 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
 
 # Multi-turn follow-up math templates referencing previous numeric result {prev} -> {a}={prev}
 CALC_FOLLOWUP: dict[str, tuple[str, ...]] = {
-    "+": ("now add {b}", "add {b} to that", "plus {b}", "and add {b}"),
+    "+": ("now add {b}", "add {b} to that", "plus {b}", "and add {b}", "and plus {b}?"),
     "-": ("now subtract {b}", "subtract {b} from that", "minus {b}", "take away {b}"),
     "*": ("multiply that by {b}", "now times {b}", "times {b}"),
     "/": ("divide that by {b}", "now divide by {b}", "split that by {b}"),
