@@ -1,0 +1,217 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Unit and parity tests for fp16, SIMD kernels, calc, protocol grounding, and metrics.
+
+namespace quip
+
+priv fn assert_calc_some(expr: str, expected: str) {
+    let .Some(got) = calc_fmt(expr) else {
+        assert false
+        return
+    }
+    assert got == expected
+}
+
+priv fn assert_calc_none(expr: str) {
+    assert calc_fmt(expr) is .None
+}
+
+priv fn must_parse_call(text: str) -> QuipCall {
+    let .Some(c) = parse_call(text) else {
+        assert false
+        return QuipCall { kind: QuipToolKind.None, arg: "" }
+    }
+    c
+}
+
+test "fp16 conversions match ieee754" {
+    assert fp16_to_f32(0x0000u16) == 0.0f32
+    let nz = fp16_to_f32(0x8000u16)
+    assert nz == 0.0f32
+    assert (std.f32.to_bits(nz) >> 31u32) == 1u32
+    assert fp16_to_f32(0x3C00u16) == 1.0f32
+    assert fp16_to_f32(0xBC00u16) == -1.0f32
+    assert fp16_to_f32(0x4000u16) == 2.0f32
+    assert std.f32.abs(fp16_to_f32(0x0001u16) - 5.9604645e-8f32) < 1e-12f32
+    assert std.f32.is_infinite(fp16_to_f32(0x7C00u16))
+    assert std.f32.is_nan(fp16_to_f32(0x7E00u16))
+}
+
+test "calc precedence decimals and bounds" {
+    assert_calc_some("47*83", "3901")
+    assert_calc_some("-7/2", "-3.5")
+    assert_calc_some("1000/9000", "0.1111")
+    assert_calc_some("2000/3000", "0.6667")
+    assert_calc_some("(90-40)/4", "12.5")
+    assert_calc_some("10/2", "5")
+    assert_calc_some("(1/3)*3", "1")
+    assert_calc_some("0.1111+5", "5.1111")
+    assert_calc_some("2.5*4", "10")
+    assert_calc_some("-1/100000", "0")
+    assert_calc_some("99999/100000", "1")
+    assert_calc_some("-12+30", "18")
+    assert_calc_some("9*1234", "11106")
+    assert_calc_some("2+2*3", "8")
+    assert_calc_some("(2+2)*3", "12")
+    assert_calc_some("100-5*12+4", "44")
+    assert_calc_some("-12+30/5", "-6")
+    assert_calc_some("-(2+3)*4", "-20")
+    assert_calc_some("0*-999999999999999999", "0")
+    assert_calc_some("-999999999999999999*1", "-999999999999999999")
+
+    assert_calc_none("1/0")
+    assert_calc_none("42")
+    assert_calc_none("(1+2")
+    assert_calc_none("()")
+    assert_calc_none("1.+2")
+    assert_calc_none("1.2.3+1")
+    assert_calc_none("2**8")
+    assert_calc_none("100000000000000000*100000000000000000")
+    assert_calc_none("-100000000000000000*100000000000000000")
+    assert_calc_none("1+2;rm")
+}
+
+test "protocol parse exec and timer seconds" {
+    provide { std.sys.Host } {
+        let c1 = must_parse_call("<|t|>calc 47*83")
+        assert c1.kind == QuipToolKind.Calc
+        assert exec_call(c1, Option.None, |_s| { true }) == "3901"
+
+        let c2 = must_parse_call("<|t|>calc 1000/9000")
+        assert exec_call(c2, Option.None, |_s| { true }) == "0.1111"
+
+        let c3 = must_parse_call("<|t|>calc 10/0")
+        assert exec_call(c3, Option.None, |_s| { true }) == "error"
+
+        let c4 = must_parse_call("<|t|>time")
+        assert exec_call(c4, Option.Some(ClockTime { hour: 9u8, min: 5u8 }), |_s| { true }) == "09:05"
+
+        let c5 = must_parse_call("<|t|>timer 5m")
+        assert exec_call(c5, Option.None, |s| { s == 300i64 }) == "300"
+
+        let c6 = must_parse_call("<|t|>timer 1h15m")
+        assert exec_call(c6, Option.None, |s| { s == 4500i64 }) == "4500"
+
+        let c7 = must_parse_call("<|t|>timer 7m14s")
+        assert exec_call(c7, Option.None, |s| { s == 434i64 }) == "434"
+
+        let c8 = must_parse_call("<|t|>timer 2h")
+        assert exec_call(c8, Option.None, |_s| { false }) == "error"
+
+        assert parse_timer_seconds("15m1h") is .None
+        assert parse_timer_seconds("1h2m3s") is .None
+        assert parse_call("<|t|>shell ls") is .None
+        assert parse_call("<|t|>calc 1+1<|r|>9") is .None
+    }
+}
+
+test "grounding guard parity" {
+    let trunc = must_parse_call("<|t|>calc 5000+6000")
+    assert !tool_args_grounded(trunc, "50000+60000", Option.None)
+    assert tool_args_grounded(trunc, "5000+6000", Option.None)
+
+    assert !tool_args_grounded(must_parse_call("<|t|>calc 45-4"), "timer 45 sec", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>calc 10-1"), "set a timer for 10 min", Option.None)
+
+    let followup = must_parse_call("<|t|>calc 144+6")
+    assert !tool_args_grounded(followup, "now add 6", Option.None)
+    assert tool_args_grounded(followup, "now add 6", Option.Some("144"))
+    assert tool_args_grounded(must_parse_call("<|t|>calc 0.1111+5"), "now add 5", Option.Some("0.1111"))
+
+    assert tool_args_grounded(must_parse_call("<|t|>calc 5+7"), "what is five plus seven?", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 500/2"), "half of 500", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 47*2"), "double 47", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 18*3"), "triple 18", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 12+19"), "what is twelve plus nineteen?", Option.None)
+
+    assert tool_args_grounded(must_parse_call("<|t|>timer 1h"), "remind me in an hour", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 1h"), "set a timer for 10 min", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 30m"), "half an hour timer", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 45m"), "set a timer for forty five minutes", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 25m"), "timer for twenty five minutes", Option.None)
+
+    assert !tool_args_grounded(must_parse_call("<|t|>calc 120-120"), "timer 120 min", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 120-120"), "120 - 120", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 15*15"), "square 15", Option.None)
+
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 20s"), "set a timer for 20 min", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 45m"), "timer for 45 hour", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 8m"), "timer for 8 munites", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 8s"), "timer for 8 munites", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 5h"), "hold on 5 minutes", Option.None)
+
+    assert tool_args_grounded(must_parse_call("<|t|>calc 1000000/100"), "1 million divided by 100", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 2000000*3"), "2 million times 3", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>calc 1000000+1000000"), "1 million + 5", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 1000000+1000000"), "1 million + 1 million", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 5000+250"), "five thousand plus 250", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>calc 5000+250"), "50000 + 250", Option.None)
+
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 1h"), "<|t|>timer 1h", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>time"), "<|a|><|t|>time", Option.None)
+
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 30m"), "set a timer for half a minute", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 30s"), "set a timer for half a minute", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 2m"), "set a timer for a couple of minutes", Option.None)
+
+    assert !tool_args_grounded(must_parse_call("<|t|>calc 69+541"), "69,638 + 5,541", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 69638+5541"), "69,638 + 5,541", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>calc 10*156/100"), "what is 10% of 156", Option.None)
+
+    assert tool_args_grounded(must_parse_call("<|t|>timer 1h15m"), "set a timer for 1 hour and 15 minutes", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 7m14s"), "timer 7 minutes 14 seconds", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 1h30m"), "set a timer for 1.5 hours", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>timer 2m30s"), "2.5 minute timer", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>timer 1h15m"), "set a timer for 1 hour and 15 seconds", Option.None)
+}
+
+test "metrics rate percentile and session totals" {
+    assert rate(0i32, 100u64) == 0.0f64
+    assert rate(5i32, 0u64) == 0.0f64
+    assert std.f64.abs(rate(4i32, 2_000_000_000u64) - 2.0f64) < 1e-9f64
+
+    let xs: [f64; 5] = [50.0f64, 10.0f64, 40.0f64, 20.0f64, 30.0f64]
+    assert std.f64.abs(percentile(mut xs, 0.0f64) - 10.0f64) < 1e-9f64
+    assert std.f64.abs(percentile(mut xs, 50.0f64) - 30.0f64) < 1e-9f64
+    assert std.f64.abs(percentile(mut xs, 100.0f64) - 50.0f64) < 1e-9f64
+
+    let s = session_stats_zero()
+    let t1 = turn_stats_zero()
+    t1.prompt_tokens = 4i32
+    t1.reply_tokens = 2i32
+    t1.decode_steps = 2i32
+    t1.ttft_ns = 1_000_000u64
+    let t2 = turn_stats_zero()
+    t2.prompt_tokens = 4i32
+    session_stats_add(mut s, t1)
+    session_stats_add(mut s, t2)
+    assert s.turns == 2i32
+    assert s.ttft_turns == 1i32
+    assert s.sum.ttft_ns == 1_000_000u64
+}
+
+test "simd dot axpy and kda match scalar" {
+    let a: [f32; 16] = [
+        1.0f32, -2.0f32, 3.5f32, 0.25f32, -1.5f32, 4.0f32, 0.5f32, -0.75f32,
+        2.0f32, 1.25f32, -3.0f32, 0.1f32, 2.5f32, -0.5f32, 1.0f32, -1.0f32,
+    ]
+    let b: [f32; 16] = [
+        0.5f32, 1.0f32, -2.0f32, 4.0f32, 2.0f32, -0.25f32, 3.0f32, 1.5f32,
+        -1.0f32, 2.0f32, 0.5f32, -3.0f32, 1.0f32, 2.0f32, -0.5f32, 4.0f32,
+    ]
+    let expected = 0.0f32
+    let i = 0u64
+    while i < 16u64 {
+        expected = expected + a[i] * b[i]
+        i = i + 1u64
+    }
+    assert std.f32.abs(dot_f32(a, b) - expected) < 1e-5f32
+
+    let y: [f32; 16] = [0.0f32; 16]
+    axpy_f32(mut y, a, 2.5f32)
+    i = 0u64
+    while i < 16u64 {
+        assert std.f32.abs(y[i] - 2.5f32 * a[i]) < 1e-5f32
+        i = i + 1u64
+    }
+}

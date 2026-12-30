@@ -1,0 +1,514 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Portable SIMD W4A8 MXFP4 matvec (biased u8x16 swizzle + i16x16.madd), RMSNorm, L2, and KDA kernels.
+
+namespace quip
+
+/// `2 * E2M1` signed lookup table indexed by 4-bit MXFP4 nibble.
+pub const E2M1_X2: [i8; 16] = [
+    0i8, 1i8, 2i8, 3i8, 4i8, 6i8, 8i8, 12i8,
+    0i8, -1i8, -2i8, -3i8, -4i8, -6i8, -8i8, -12i8,
+]
+
+/// `2 * E2M1 + 12` unsigned lookup table so `u8x16.swizzle` feeds `i16x16.widen_u8` + `i16x16.madd`.
+const E2M1_X2_BIAS12: [u8; 16] = [
+    12u8, 13u8, 14u8, 15u8, 16u8, 18u8, 20u8, 24u8,
+    12u8, 11u8, 10u8, 9u8, 8u8, 6u8, 4u8, 0u8,
+]
+
+/// Active SIMD backend label reported in CLI banners and metrics.
+pub fn simd_name() -> str {
+    "SIMD"
+}
+
+/// Exact `2^(e - 1)` for signed E8M0 block exponent `e`.
+@inline(always)
+@overflow(wrap)
+pub fn exp2_i8_minus_1(e: i8) -> f32 {
+    let ev = e.to_i32() - 1i32
+    let bits = if ev < -126i32 { 0u32 } else { ((ev + 127i32).to_u32()) << 23u32 }
+    std.f32.from_bits(bits)
+}
+
+/// Clamped sigmoid matching `c_engine/quip_engine.c`.
+@inline(always)
+pub fn fast_sigmoid(x: f32) -> f32 {
+    if x < -16.0f32 {
+        0.0f32
+    } else if x > 16.0f32 {
+        1.0f32
+    } else {
+        1.0f32 / (1.0f32 + std.f32.exp(-x))
+    }
+}
+
+/// Clamped SiLU activation (`x * fast_sigmoid(x)`).
+@inline(always)
+pub fn fast_silu(x: f32) -> f32 {
+    x * fast_sigmoid(x)
+}
+
+/// Exact IEEE-754 round-to-nearest-even to `i32` for `|v| <= 127.0` using `1.5 * 2^23` magic bias.
+@inline(always)
+@overflow(wrap)
+priv fn round_ties_even_clamped_i8(v: f32) -> i32 {
+    let c = if v < -127.0f32 {
+        -127.0f32
+    } else if v > 127.0f32 {
+        127.0f32
+    } else {
+        v
+    }
+    std.f32.to_bits(c + 12_582_912.0f32).to_i32() - 0x4B40_0000i32
+}
+
+/// Dot product of two equal-length `f32` slices using 8-wide FMA SIMD.
+@inline
+@overflow(wrap)
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let a_s = a[0u64..n]
+    let b_s = b[0u64..n]
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let va = std.simd.f32x8.load_slice(a_s, i)
+        let vb = std.simd.f32x8.load_slice(b_s, i)
+        acc = std.simd.f32x8.fma(va, vb, acc)
+        i = i + 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        sum = sum + a_s[i] * b_s[i]
+        i = i + 1u64
+    }
+    sum
+}
+
+/// Computes `y[i] += a * x[i]` over equal-length slices using 8-wide FMA SIMD.
+@inline
+@overflow(wrap)
+pub fn axpy_f32(mut y: [f32], x: [f32], a: f32) {
+    let n = if y.len() < x.len() { y.len() } else { x.len() }
+    let x_s = x[0u64..n]
+    let va = std.simd.f32x8.splat(a)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let vy = std.simd.f32x8.load_slice(y, i)
+        let vx = std.simd.f32x8.load_slice(x_s, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, vx, vy), mut y, i)
+        i = i + 8u64
+    }
+    while i < n {
+        y[i] = y[i] + a * x_s[i]
+        i = i + 1u64
+    }
+}
+
+/// Full 1-step DeltaNet head recurrence using 8-wide FMA SIMD.
+@inline(never)
+@overflow(wrap)
+pub fn kda_head_step(
+    mut s_mat: [f32],
+    mut pred: [f32],
+    mut delta: [f32],
+    mut out_h: [f32],
+    qp: [f32],
+    kp: [f32],
+    vp: [f32],
+    alpha: f32,
+    beta: f32,
+    gate: f32,
+) {
+    let d = qp.len()
+    if s_mat.len() < d * d || pred.len() < d || delta.len() < d || out_h.len() < d || kp.len() < d || vp.len() < d {
+        return
+    }
+    let kp_s = kp[0u64..d]
+    let vp_s = vp[0u64..d]
+    let qp_s = qp[0u64..d]
+
+    let j = 0u64
+    while j < d {
+        pred[j] = 0.0f32
+        j = j + 1u64
+    }
+
+    let va = std.simd.f32x8.splat(alpha)
+    let r = 0u64
+    while r < d {
+        let kr = kp_s[r]
+        let vk = std.simd.f32x8.splat(kr)
+        let row_off = r * d
+        j = 0u64
+        while j + 8u64 <= d {
+            let sv = std.simd.f32x8.mul(std.simd.f32x8.load_slice(s_mat, row_off + j), va)
+            std.simd.f32x8.store_slice(sv, mut s_mat, row_off + j)
+            let pv = std.simd.f32x8.fma(vk, sv, std.simd.f32x8.load_slice(pred, j))
+            std.simd.f32x8.store_slice(pv, mut pred, j)
+            j = j + 8u64
+        }
+        while j < d {
+            let sv = s_mat[row_off + j] * alpha
+            s_mat[row_off + j] = sv
+            pred[j] = pred[j] + kr * sv
+            j = j + 1u64
+        }
+        r = r + 1u64
+    }
+
+    j = 0u64
+    while j < d {
+        delta[j] = beta * (vp_s[j] - pred[j])
+        out_h[j] = 0.0f32
+        j = j + 1u64
+    }
+
+    r = 0u64
+    while r < d {
+        let kr = kp_s[r]
+        let qr = qp_s[r]
+        let vk = std.simd.f32x8.splat(kr)
+        let vq = std.simd.f32x8.splat(qr)
+        let row_off = r * d
+        j = 0u64
+        while j + 8u64 <= d {
+            let sv = std.simd.f32x8.fma(
+                vk,
+                std.simd.f32x8.load_slice(delta, j),
+                std.simd.f32x8.load_slice(s_mat, row_off + j),
+            )
+            let ov = std.simd.f32x8.fma(vq, sv, std.simd.f32x8.load_slice(out_h, j))
+            std.simd.f32x8.store_slice(sv, mut s_mat, row_off + j)
+            std.simd.f32x8.store_slice(ov, mut out_h, j)
+            j = j + 8u64
+        }
+        while j < d {
+            let sv = s_mat[row_off + j] + kr * delta[j]
+            s_mat[row_off + j] = sv
+            out_h[j] = out_h[j] + qr * sv
+            j = j + 1u64
+        }
+        r = r + 1u64
+    }
+
+    j = 0u64
+    while j < d {
+        out_h[j] = out_h[j] * gate
+        j = j + 1u64
+    }
+}
+
+/// Per-vector symmetric INT8 activation quantization (exact IEEE-754 ties-to-even).
+@overflow(wrap)
+pub fn quantize_act_i8(x: [f32], mut xq: [i8], n: u64) -> f32 {
+    if x.len() < n || xq.len() < n {
+        return 0.0f32
+    }
+    let x_s = x[0u64..n]
+    let amax = 1e-8f32
+    let i = 0u64
+    while i < n {
+        let a = std.f32.abs(x_s[i])
+        if a > amax {
+            amax = a
+        }
+        i = i + 1u64
+    }
+    let scale = amax * (1.0f32 / 127.0f32)
+    let inv_scale = 127.0f32 / amax
+    i = 0u64
+    while i < n {
+        xq[i] = round_ties_even_clamped_i8(x_s[i] * inv_scale).to_i8()
+        i = i + 1u64
+    }
+    scale
+}
+
+/// Quantize `blks_per_row * 32` floats into de-interleaved `[even_16 | odd_16]` INT8 blocks and
+/// compute `xq_bias[b] = 12 * sum(xq_block[b])` using 3-op IEEE-754 magic ties-to-even rounding.
+@inline
+@overflow(wrap)
+priv fn quantize_act_i8_deint(
+    x: [f32],
+    mut xq: [i8],
+    mut xq_bias: [i32],
+    blks_per_row: u64,
+) -> f32 {
+    let cols = blks_per_row << 5u64
+    if x.len() < cols || xq.len() < cols || xq_bias.len() < blks_per_row {
+        return 0.0f32
+    }
+    let x_s = x[0u64..cols]
+
+    let vmax = std.simd.f32x8.splat(1e-8f32)
+    let i = 0u64
+    while i + 32u64 <= cols {
+        let v0 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x_s, i))
+        let v1 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x_s, i + 8u64))
+        let v2 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x_s, i + 16u64))
+        let v3 = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x_s, i + 24u64))
+        vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.max(v0, v1))
+        vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.max(v2, v3))
+        i = i + 32u64
+    }
+    let amax = std.simd.f32x8.reduce_max(vmax)
+    let scale = amax * (1.0f32 / 127.0f32)
+    let inv_scale = 127.0f32 / amax
+
+    let b = 0u64
+    while b < blks_per_row {
+        let base = b << 5u64
+        let xb = x_s[base..base + 32u64]
+        let sum_x = 0i32
+        let k = 0u64
+        while k < 16u64 {
+            let e_cl = round_ties_even_clamped_i8(xb[2u64 * k] * inv_scale)
+            let o_cl = round_ties_even_clamped_i8(xb[2u64 * k + 1u64] * inv_scale)
+            xq[base + k] = e_cl.to_i8()
+            xq[base + 16u64 + k] = o_cl.to_i8()
+            sum_x = sum_x + e_cl + o_cl
+            k = k + 1u64
+        }
+        xq_bias[b] = sum_x * 12i32
+        b = b + 1u64
+    }
+    scale
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dot32_mxfp4_madd(
+    row_nib: [u8],
+    boff: u64,
+    xe16: simd<i16, 16>,
+    xo16: simd<i16, 16>,
+    lut: simd<u8, 16>,
+    mask0f: simd<u8, 16>,
+    shift4: simd<u8, 16>,
+    bias: i32,
+) -> i32 {
+    let packed = std.simd.u8x16.load_slice(row_nib, boff)
+    let lo_idx = packed & mask0f
+    let hi_idx = packed >> shift4
+    let w_lo = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(lut, lo_idx))
+    let w_hi = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(lut, hi_idx))
+    let p_lo = std.simd.i16x16.madd(w_lo, xe16)
+    let p_hi = std.simd.i16x16.madd(w_hi, xo16)
+    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(p_lo, p_hi)) - bias
+}
+
+/// 4-row tiled MXFP4 W4A8 matrix-vector multiply: `y[rows] = W[rows, cols] @ x[cols]`.
+/// Hoists `i16x16.widen_i8(xq)` across 4 rows and eliminates inner-loop bounds checks via pre-slicing.
+@inline(never)
+@overflow(wrap)
+pub fn mxfp4_matvec(
+    model: QuipModel,
+    mut xq_buf: [i8],
+    mut xq_bias: [i32],
+    mut y: [f32],
+    x: [f32],
+    blk_start: u64,
+    rows: u64,
+    cols: u64,
+) {
+    let blks_per_row = cols >> 5u64
+    let total_blks = rows * blks_per_row
+    let row_nib_stride = blks_per_row * 16u64
+    if y.len() < rows || xq_buf.len() < cols || xq_bias.len() < blks_per_row {
+        return
+    }
+    let nib_start = blk_start * 16u64
+    let nib = model.mxfp4_nib.view_of()[nib_start..nib_start + total_blks * 16u64]
+    let exp = model.mxfp4_exp.view_of()[blk_start..blk_start + total_blks]
+
+    let x_scale = quantize_act_i8_deint(x, mut xq_buf, mut xq_bias, blks_per_row)
+    let xq_s = xq_buf[0u64..cols]
+    let bias_s = xq_bias[0u64..blks_per_row]
+
+    let lut = std.simd.u8x16.from_array(E2M1_X2_BIAS12)
+    let mask0f = std.simd.u8x16.splat(0x0Fu8)
+    let shift4 = std.simd.u8x16.splat(4u8)
+
+    let r = 0u64
+    while r + 4u64 <= rows {
+        let rn0 = nib[r * row_nib_stride..(r + 1u64) * row_nib_stride]
+        let rn1 = nib[(r + 1u64) * row_nib_stride..(r + 2u64) * row_nib_stride]
+        let rn2 = nib[(r + 2u64) * row_nib_stride..(r + 3u64) * row_nib_stride]
+        let rn3 = nib[(r + 3u64) * row_nib_stride..(r + 4u64) * row_nib_stride]
+        let re0 = exp[r * blks_per_row..(r + 1u64) * blks_per_row]
+        let re1 = exp[(r + 1u64) * blks_per_row..(r + 2u64) * blks_per_row]
+        let re2 = exp[(r + 2u64) * blks_per_row..(r + 3u64) * blks_per_row]
+        let re3 = exp[(r + 3u64) * blks_per_row..(r + 4u64) * blks_per_row]
+
+        let a0 = 0.0f32
+        let a1 = 0.0f32
+        let a2 = 0.0f32
+        let a3 = 0.0f32
+        let b = 0u64
+        while b < blks_per_row {
+            let xoff = b << 5u64
+            let boff = b << 4u64
+            let xe16 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(xq_s, xoff))
+            let xo16 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(xq_s, xoff + 16u64))
+            let bias = bias_s[b]
+
+            let s0 = dot32_mxfp4_madd(rn0, boff, xe16, xo16, lut, mask0f, shift4, bias)
+            let s1 = dot32_mxfp4_madd(rn1, boff, xe16, xo16, lut, mask0f, shift4, bias)
+            let s2 = dot32_mxfp4_madd(rn2, boff, xe16, xo16, lut, mask0f, shift4, bias)
+            let s3 = dot32_mxfp4_madd(rn3, boff, xe16, xo16, lut, mask0f, shift4, bias)
+
+            a0 = a0 + s0.to_f32() * exp2_i8_minus_1(re0[b])
+            a1 = a1 + s1.to_f32() * exp2_i8_minus_1(re1[b])
+            a2 = a2 + s2.to_f32() * exp2_i8_minus_1(re2[b])
+            a3 = a3 + s3.to_f32() * exp2_i8_minus_1(re3[b])
+            b = b + 1u64
+        }
+        y[r] = a0 * x_scale
+        y[r + 1u64] = a1 * x_scale
+        y[r + 2u64] = a2 * x_scale
+        y[r + 3u64] = a3 * x_scale
+        r = r + 4u64
+    }
+
+    while r < rows {
+        let rn0 = nib[r * row_nib_stride..(r + 1u64) * row_nib_stride]
+        let re0 = exp[r * blks_per_row..(r + 1u64) * blks_per_row]
+        let acc = 0.0f32
+        let b = 0u64
+        while b < blks_per_row {
+            let xoff = b << 5u64
+            let boff = b << 4u64
+            let xe16 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(xq_s, xoff))
+            let xo16 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(xq_s, xoff + 16u64))
+            let s = dot32_mxfp4_madd(rn0, boff, xe16, xo16, lut, mask0f, shift4, bias_s[b])
+            acc = acc + s.to_f32() * exp2_i8_minus_1(re0[b])
+            b = b + 1u64
+        }
+        y[r] = acc * x_scale
+        r = r + 1u64
+    }
+}
+
+/// Transposed MXFP4 W4A8 matrix-vector multiply: `y[cols] = W[rows, cols]^T @ x[rows]`.
+@inline(never)
+@overflow(wrap)
+pub fn mxfp4_matvec_t(
+    model: QuipModel,
+    mut xq_buf: [i8],
+    mut y: [f32],
+    x: [f32],
+    blk_start: u64,
+    rows: u64,
+    cols: u64,
+) {
+    if y.len() < cols || xq_buf.len() < rows {
+        return
+    }
+    let x_scale = quantize_act_i8(x, mut xq_buf, rows)
+    let blks_per_row = cols >> 5u64
+    let xq_s = xq_buf[0u64..rows]
+    let c = 0u64
+    while c < cols {
+        y[c] = 0.0f32
+        c = c + 1u64
+    }
+
+    let total_blks = rows * blks_per_row
+    let nib = model.mxfp4_nib.view_of()[blk_start * 16u64..(blk_start + total_blks) * 16u64]
+    let exp = model.mxfp4_exp.view_of()[blk_start..blk_start + total_blks]
+    let blk_idx = 0u64
+    let r = 0u64
+    while r < rows {
+        let xr = xq_s[r].to_f32() * x_scale
+        let b = 0u64
+        while b < blks_per_row {
+            let sc = xr * exp2_i8_minus_1(exp[blk_idx])
+            let n_blk = nib[blk_idx * 16u64..(blk_idx + 1u64) * 16u64]
+            let yoff = b * 32u64
+            let i = 0u64
+            while i < 16u64 {
+                let p = n_blk[i]
+                y[yoff + 2u64 * i] = y[yoff + 2u64 * i] + sc * E2M1_X2[(p & 0x0Fu8).to_u64()].to_f32()
+                y[yoff + 2u64 * i + 1u64] = y[yoff + 2u64 * i + 1u64] + sc * E2M1_X2[(p >> 4u8).to_u64()].to_f32()
+                i = i + 1u64
+            }
+            blk_idx = blk_idx + 1u64
+            b = b + 1u64
+        }
+        r = r + 1u64
+    }
+}
+
+/// Dense FP32 matrix-vector multiply with bias (`y = W @ x + b`).
+@inline(never)
+@overflow(wrap)
+pub fn fp32_matvec_bias(
+    model: QuipModel,
+    mut y: [f32],
+    x: [f32],
+    w_off: u64,
+    b_off: u64,
+    rows: u64,
+    cols: u64,
+) {
+    if y.len() < rows || x.len() < cols {
+        return
+    }
+    let fp = model.fp32_params.view_of()
+    let x_sub = x[0u64..cols]
+    let b_sub = fp[b_off..b_off + rows]
+    let r = 0u64
+    while r < rows {
+        let row_start = w_off + r * cols
+        y[r] = b_sub[r] + dot_f32(fp[row_start..row_start + cols], x_sub)
+        r = r + 1u64
+    }
+}
+
+/// RMSNorm using unpacked FP32 weights (`y[i] = x[i] * rsqrt(mean(x^2) + 1e-6) * w[i]`).
+@inline(never)
+@overflow(wrap)
+pub fn rmsnorm_fp32(model: QuipModel, mut y: [f32], x: [f32], w_off: u64) {
+    let n = x.len()
+    if y.len() < n {
+        return
+    }
+    let w_s = model.fp32_params.view_of()[w_off..w_off + n]
+    let ss = dot_f32(x, x)
+    let inv = 1.0f32 / std.f32.sqrt(ss / n.to_f32() + 1e-6f32)
+    let i = 0u64
+    while i < n {
+        y[i] = x[i] * inv * w_s[i]
+        i = i + 1u64
+    }
+}
+
+/// In-place RMSNorm using unpacked FP32 weights.
+@inline(never)
+@overflow(wrap)
+pub fn rmsnorm_fp32_inplace(model: QuipModel, mut x: [f32], w_off: u64) {
+    let n = x.len()
+    let w_s = model.fp32_params.view_of()[w_off..w_off + n]
+    let ss = dot_f32(x, x)
+    let inv = 1.0f32 / std.f32.sqrt(ss / n.to_f32() + 1e-6f32)
+    let i = 0u64
+    while i < n {
+        x[i] = x[i] * inv * w_s[i]
+        i = i + 1u64
+    }
+}
+
+/// In-place L2 normalization with `1e-12` epsilon.
+@inline(never)
+@overflow(wrap)
+pub fn l2_normalize(mut x: [f32]) {
+    let n = x.len()
+    let ss = dot_f32(x, x)
+    let inv = 1.0f32 / std.f32.sqrt(ss + 1e-12f32)
+    let i = 0u64
+    while i < n {
+        x[i] = x[i] * inv
+        i = i + 1u64
+    }
+}

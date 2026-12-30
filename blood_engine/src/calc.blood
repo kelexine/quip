@@ -1,0 +1,342 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Bounded checked-i64 exact rational calculator with 4-decimal rounding (matching Rust/C11/Python).
+
+namespace quip
+
+const CALC_MAX_EXPR_LEN: u64 = 64u64
+const CALC_MAX_DEPTH: u64 = 16u64
+const CALC_MAX_OPS: u64 = 16u64
+const MAX_INT_DIGITS: u64 = 18u64
+const MAX_FRAC_DIGITS: u64 = 9u64
+const MAX_DEN: i64 = 1_000_000_000_000_000_000i64
+const I64_MIN_VAL: i64 = -9_223_372_036_854_775_807i64 - 1i64
+
+@derive(Copy)
+struct Rat {
+    num: i64,
+    den: i64,
+}
+
+priv fn abs_u64(x: i64) -> u64 {
+    if x < 0i64 {
+        (-(x + 1i64)).to_u64() + 1u64
+    } else {
+        x.to_u64()
+    }
+}
+
+priv fn checked_neg_i64(x: i64) -> Option<i64> {
+    if x == I64_MIN_VAL {
+        return Option.None
+    }
+    Option.Some(-x)
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        Option.Some(std.i64.checked_mul(a, b)?)
+    } catch {
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        Option.Some(std.i64.checked_add(a, b)?)
+    } catch {
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        Option.Some(std.i64.checked_sub(a, b)?)
+    } catch {
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+priv fn rat_norm(num_in: i64, den_in: i64) -> Option<Rat> {
+    let num = num_in
+    let den = den_in
+    if den == 0i64 {
+        return Option.None
+    }
+    if den < 0i64 {
+        let .Some(nn) = checked_neg_i64(num) else { return Option.None }
+        let .Some(nd) = checked_neg_i64(den) else { return Option.None }
+        num = nn
+        den = nd
+    }
+    if num == 0i64 {
+        return Option.Some(Rat { num: 0i64, den: 1i64 })
+    }
+    let g = gcd_u64(abs_u64(num), den.to_u64())
+    if g > 9_223_372_036_854_775_807u64 {
+        return Option.None
+    }
+    let g_i64 = g.to_i64()
+    num = num / g_i64
+    den = den / g_i64
+    if den > MAX_DEN {
+        return Option.None
+    }
+    Option.Some(Rat { num: num, den: den })
+}
+
+priv fn rat_add(a: Rat, b: Rat, sub: bool) -> Option<Rat> {
+    let g = gcd_u64(a.den.to_u64(), b.den.to_u64()).to_i64()
+    let ad_g = a.den / g
+    let bd_g = b.den / g
+    let .Some(lhs) = checked_mul_i64(a.num, bd_g) else { return Option.None }
+    let .Some(rhs) = checked_mul_i64(b.num, ad_g) else { return Option.None }
+    let num_opt = if sub { checked_sub_i64(lhs, rhs) } else { checked_add_i64(lhs, rhs) }
+    let .Some(num) = num_opt else { return Option.None }
+    let .Some(den) = checked_mul_i64(a.den, bd_g) else { return Option.None }
+    rat_norm(num, den)
+}
+
+priv fn rat_mul(a: Rat, b: Rat) -> Option<Rat> {
+    let g1 = gcd_u64(abs_u64(a.num), b.den.to_u64()).to_i64()
+    let g2 = gcd_u64(abs_u64(b.num), a.den.to_u64()).to_i64()
+    let .Some(num) = checked_mul_i64(a.num / g1, b.num / g2) else { return Option.None }
+    let .Some(den) = checked_mul_i64(a.den / g2, b.den / g1) else { return Option.None }
+    rat_norm(num, den)
+}
+
+priv fn rat_div(a: Rat, b: Rat) -> Option<Rat> {
+    if b.num == 0i64 {
+        return Option.None
+    }
+    if b.num < 0i64 {
+        let .Some(nn) = checked_neg_i64(b.den) else { return Option.None }
+        let .Some(nd) = checked_neg_i64(b.num) else { return Option.None }
+        rat_mul(a, Rat { num: nn, den: nd })
+    } else {
+        rat_mul(a, Rat { num: b.den, den: b.num })
+    }
+}
+
+priv fn format_rat(r: Rat) -> str {
+    if r.den == 1i64 {
+        let out = std.text.with_capacity(24u64)
+        std.text.push_i64(mut out, r.num)
+        return out
+    }
+    let neg = r.num < 0i64
+    let anum = abs_u64(r.num)
+    let uden = r.den.to_u64()
+    let q = anum / uden
+    let rem = anum % uden
+    let d: [u64; 5] = [0u64; 5]
+    let i = 0u64
+    while i < 5u64 {
+        rem = rem * 10u64
+        d[i] = rem / uden
+        rem = rem % uden
+        i = i + 1u64
+    }
+    let frac = d[0u64] * 1000u64 + d[1u64] * 100u64 + d[2u64] * 10u64 + d[3u64]
+    if d[4u64] >= 5u64 {
+        frac = frac + 1u64
+        if frac == 10_000u64 {
+            frac = 0u64
+            q = q + 1u64
+        }
+    }
+    if q == 0u64 && frac == 0u64 {
+        return "0"
+    }
+    let out = std.text.with_capacity(32u64)
+    if neg {
+        std.text.push_byte(mut out, 45u8)
+    }
+    std.text.push_u64(mut out, q)
+    if frac == 0u64 {
+        return out
+    }
+    std.text.push_byte(mut out, 46u8)
+    let f0 = ((frac / 1000u64) % 10u64).to_u8() + 48u8
+    let f1 = ((frac / 100u64) % 10u64).to_u8() + 48u8
+    let f2 = ((frac / 10u64) % 10u64).to_u8() + 48u8
+    let f3 = (frac % 10u64).to_u8() + 48u8
+    let digits: [u8; 4] = [f0, f1, f2, f3]
+    let end = 4u64
+    while end > 0u64 && digits[end - 1u64] == 48u8 {
+        end = end - 1u64
+    }
+    let k = 0u64
+    while k < end {
+        let ch = digits[k]
+        if ch < 128u8 {
+            std.text.push_byte(mut out, ch)
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+@derive(Copy)
+struct CalcState {
+    pos: u64,
+    ops: u64,
+}
+
+priv fn peek_byte(bytes: [u8], st: CalcState) -> Option<u8> {
+    if st.pos < bytes.len() {
+        Option.Some(bytes[st.pos])
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_number(bytes: [u8], mut st: CalcState) -> Option<Rat> {
+    let int_digits = 0u64
+    let val = 0i64
+    while peek_byte(bytes, st) is .Some(b) {
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        int_digits = int_digits + 1u64
+        if int_digits > MAX_INT_DIGITS {
+            return Option.None
+        }
+        val = val * 10i64 + (b - 48u8).to_i64()
+        st.pos = st.pos + 1u64
+    }
+    if int_digits == 0u64 {
+        return Option.None
+    }
+    if peek_byte(bytes, st) is .Some(dot) {
+        if dot == 46u8 {
+            st.pos = st.pos + 1u64
+            let fdigits = 0u64
+            let fval = 0i64
+            let den = 1i64
+            while peek_byte(bytes, st) is .Some(b) {
+                if b < 48u8 || b > 57u8 {
+                    break
+                }
+                fdigits = fdigits + 1u64
+                if fdigits > MAX_FRAC_DIGITS || int_digits + fdigits > MAX_INT_DIGITS {
+                    return Option.None
+                }
+                fval = fval * 10i64 + (b - 48u8).to_i64()
+                den = den * 10i64
+                st.pos = st.pos + 1u64
+            }
+            if fdigits == 0u64 {
+                return Option.None
+            }
+            let .Some(scaled) = checked_mul_i64(val, den) else { return Option.None }
+            let .Some(num) = checked_add_i64(scaled, fval) else { return Option.None }
+            return rat_norm(num, den)
+        }
+    }
+    Option.Some(Rat { num: val, den: 1i64 })
+}
+
+priv fn parse_primary(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
+    if peek_byte(bytes, st) is .Some(ch) {
+        if ch == 40u8 {
+            if depth >= CALC_MAX_DEPTH {
+                return Option.None
+            }
+            st.pos = st.pos + 1u64
+            let .Some(v) = parse_add(bytes, mut st, depth + 1u64) else { return Option.None }
+            let .Some(close) = peek_byte(bytes, st) else { return Option.None }
+            if close != 41u8 {
+                return Option.None
+            }
+            st.pos = st.pos + 1u64
+            return Option.Some(v)
+        }
+    }
+    parse_number(bytes, mut st)
+}
+
+priv fn parse_unary(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
+    if depth > CALC_MAX_DEPTH {
+        return Option.None
+    }
+    if peek_byte(bytes, st) is .Some(ch) {
+        if ch == 45u8 {
+            st.pos = st.pos + 1u64
+            let .Some(v) = parse_primary(bytes, mut st, depth + 1u64) else { return Option.None }
+            let .Some(nn) = checked_neg_i64(v.num) else { return Option.None }
+            return Option.Some(Rat { num: nn, den: v.den })
+        }
+    }
+    parse_primary(bytes, mut st, depth)
+}
+
+priv fn parse_mul(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
+    let .Some(acc) = parse_unary(bytes, mut st, depth) else { return Option.None }
+    while peek_byte(bytes, st) is .Some(op) {
+        if op != 42u8 && op != 47u8 {
+            break
+        }
+        st.pos = st.pos + 1u64
+        st.ops = st.ops + 1u64
+        if st.ops > CALC_MAX_OPS {
+            return Option.None
+        }
+        let .Some(rhs) = parse_unary(bytes, mut st, depth) else { return Option.None }
+        let next = if op == 42u8 { rat_mul(acc, rhs) } else { rat_div(acc, rhs) }
+        let .Some(nv) = next else { return Option.None }
+        acc = nv
+    }
+    Option.Some(acc)
+}
+
+priv fn parse_add(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
+    let .Some(acc) = parse_mul(bytes, mut st, depth) else { return Option.None }
+    while peek_byte(bytes, st) is .Some(op) {
+        if op != 43u8 && op != 45u8 {
+            break
+        }
+        st.pos = st.pos + 1u64
+        st.ops = st.ops + 1u64
+        if st.ops > CALC_MAX_OPS {
+            return Option.None
+        }
+        let .Some(rhs) = parse_mul(bytes, mut st, depth) else { return Option.None }
+        let .Some(nv) = rat_add(acc, rhs, op == 45u8) else { return Option.None }
+        acc = nv
+    }
+    Option.Some(acc)
+}
+
+priv fn eval_rat(expr: str) -> Option<Rat> {
+    let bytes: [u8] = expr
+    if bytes.len() == 0u64 || bytes.len() > CALC_MAX_EXPR_LEN {
+        return Option.None
+    }
+    let st = CalcState { pos: 0u64, ops: 0u64 }
+    let .Some(val) = parse_add(bytes, mut st, 0u64) else { return Option.None }
+    if st.pos != bytes.len() || st.ops == 0u64 {
+        return Option.None
+    }
+    Option.Some(val)
+}
+
+/// Evaluate a bounded expression and format as exact integer or 4-decimal rounded string.
+pub fn calc_fmt(expr: str) -> Option<str> {
+    if eval_rat(expr) is .Some(r) {
+        Option.Some(format_rat(r))
+    } else {
+        Option.None
+    }
+}

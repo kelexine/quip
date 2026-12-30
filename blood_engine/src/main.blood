@@ -1,0 +1,528 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Native Blood CLI matching rust_engine/c_engine flags, REPL, parity dump, and benchmarks.
+
+namespace quip
+
+const MAX_TIMERS: u64 = 16u64
+
+@derive(Copy)
+struct ActiveTimer {
+    due_ns: u64,
+    secs: i64,
+    active: bool,
+}
+
+struct CliCtx {
+    quiet: bool,
+    json_mode: bool,
+    timers: [ActiveTimer; 16],
+}
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let b: [u8] = s
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(b)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn writeln_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = write_stdout(s)
+    let _ = write_stdout("\n")
+}
+
+priv fn write_stderr(s: str) -> bool needs { std.sys.Stdio } {
+    let b: [u8] = s
+    try {
+        std.sys.Stdio.write_err_bytes(b)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cli_ctx_new(quiet: bool, json_mode: bool) -> CliCtx {
+    let empty = ActiveTimer { due_ns: 0u64, secs: 0i64, active: false }
+    CliCtx {
+        quiet: quiet,
+        json_mode: json_mode,
+        timers: [empty; 16],
+    }
+}
+
+priv fn schedule_timer(mut ctx: CliCtx, seconds: i64) -> bool {
+    let now = now_ns()
+    let i = 0u64
+    while i < MAX_TIMERS {
+        if !ctx.timers[i].active {
+            ctx.timers[i].active = true
+            ctx.timers[i].secs = seconds
+            let add_ns = if seconds > 0i64 { seconds.to_u64() * 1_000_000_000u64 } else { 0u64 }
+            ctx.timers[i].due_ns = now + add_ns
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn check_timers(mut ctx: CliCtx, show_all: bool) needs { std.sys.Stdio } {
+    let now = now_ns()
+    let any = false
+    let i = 0u64
+    while i < MAX_TIMERS {
+        if ctx.timers[i].active {
+            any = true
+            if now >= ctx.timers[i].due_ns {
+                let s = ctx.timers[i].secs
+                writeln_stdout("\x07[timer done: ${s}s]")
+                ctx.timers[i].active = false
+            } else if show_all {
+                let rem = (ctx.timers[i].due_ns - now).to_f64() / 1e9f64
+                let rem_s = std.text.fmt_f64_fixed(rem, 1u64)
+                let idx = i + 1u64
+                let total = ctx.timers[i].secs
+                writeln_stdout("[timer $idx: ${rem_s}s left of ${total}s]")
+            }
+        }
+        i = i + 1u64
+    }
+    if show_all && !any {
+        writeln_stdout("(no active timers)")
+    }
+}
+
+struct CliArgs {
+    model_path: str,
+    prompt: Option<str>,
+    parity_text: Option<str>,
+    runs: u64,
+    cfg: QuipChatConfig,
+    quiet: bool,
+    json_mode: bool,
+}
+
+enum ParseOutcome {
+    Parsed { args: CliArgs },
+    ShowedHelp,
+    Error,
+}
+
+@overflow(wrap)
+priv fn default_seed() -> u32 needs { std.sys.Clock, std.sys.Process } {
+    let secs = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
+    let pid = std.sys.Process.pid()
+    secs ^ pid
+}
+
+priv fn print_usage(prog: str, to_stderr: bool) needs { std.sys.Stdio } {
+    let text = "usage: $prog -m MODEL.qbin [options]\n  -m PATH       path to exported .qbin model (required)\n  -p TEXT       one-shot prompt\n  -b N          benchmark: N greedy runs with p50/p95/min/max stats (1-10000)\n  -t TEMP       temperature 0-5, 0 = greedy (default 0.5)\n  -k TOP_P      0.01-1 (default 0.85)\n  -r PENALTY    repetition penalty 1-2 (default 1.12)\n  -n TOKENS     max reply tokens 1-$QUIP_CHAT_MAX_NEW (default 48)\n  -s SEED       RNG seed (integer)\n  -T            disable automatic tool execution\n  -j            output metrics as JSON\n  -q            hide per-turn metrics\n  -P TEXT       parity mode: dump BPE ids, first-token logits, and greedy rollout\n  -h            show help\n"
+    if to_stderr {
+        let _ = write_stderr(text)
+    } else {
+        let _ = write_stdout(text)
+    }
+}
+
+priv fn parse_f64_range(s: str, lo: f64, hi: f64) -> Option<f64> {
+    let v = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    if std.f64.is_finite(v) && v >= lo && v <= hi {
+        Option.Some(v)
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_i64_range(s: str, lo: i64, hi: i64) -> Option<i64> {
+    let v = try {
+        std.text.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if v >= lo && v <= hi {
+        Option.Some(v)
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_cli(argv: Vec<str>) -> ParseOutcome needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let prog = "quip"
+    let model_path: Option<str> = Option.None
+    let prompt: Option<str> = Option.None
+    let parity_text: Option<str> = Option.None
+    let runs = 0u64
+    let cfg = chat_config_with_seed(default_seed())
+    let quiet = false
+    let json_mode = false
+
+    let i = 0u64
+    while i < argv.len() {
+        let arg: [u8] = argv[i]
+        if arg.len() < 2u64 || arg[0u64] != 45u8 {
+            print_usage(prog, true)
+            return ParseOutcome.Error
+        }
+        let j = 1u64
+        while j < arg.len() {
+            let opt = arg[j]
+            j = j + 1u64
+            let takes_val = opt == 109u8 || opt == 112u8 || opt == 98u8 || opt == 116u8
+                || opt == 107u8 || opt == 114u8 || opt == 110u8 || opt == 115u8 || opt == 80u8
+            let val_opt: Option<str> = Option.None
+            if takes_val {
+                if j < arg.len() {
+                    val_opt = Option.Some(std.text.from_utf8_lossy(arg[j..arg.len()]))
+                    j = arg.len()
+                } else {
+                    i = i + 1u64
+                    if i < argv.len() {
+                        val_opt = Option.Some(argv[i].clone())
+                    }
+                }
+            }
+
+            if opt == 104u8 {
+                print_usage(prog, false)
+                return ParseOutcome.ShowedHelp
+            } else if opt == 84u8 {
+                cfg.enable_tools = false
+            } else if opt == 106u8 {
+                json_mode = true
+            } else if opt == 113u8 {
+                quiet = true
+            } else if opt == 109u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                model_path = Option.Some(move v)
+            } else if opt == 112u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                prompt = Option.Some(move v)
+            } else if opt == 80u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                parity_text = Option.Some(move v)
+            } else if opt == 98u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                let .Some(n) = parse_i64_range(v, 1i64, 10_000i64) else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                runs = n.to_u64()
+            } else if opt == 116u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                let .Some(f) = parse_f64_range(v, 0.0f64, 5.0f64) else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                cfg.temperature = f.to_f32()
+            } else if opt == 107u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                let .Some(f) = parse_f64_range(v, 0.01f64, 1.0f64) else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                cfg.top_p = f.to_f32()
+            } else if opt == 114u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                let .Some(f) = parse_f64_range(v, 1.0f64, 2.0f64) else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                cfg.rep_penalty = f.to_f32()
+            } else if opt == 110u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                let .Some(n) = parse_i64_range(v, 1i64, QUIP_CHAT_MAX_NEW.to_i64()) else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                cfg.max_new = n.to_i32()
+            } else if opt == 115u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                let .Some(n) = parse_i64_range(v, 0i64, 4_294_967_295i64) else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                cfg.seed = n.to_u32()
+            } else {
+                print_usage(prog, true)
+                return ParseOutcome.Error
+            }
+        }
+        i = i + 1u64
+    }
+
+    let .Some(mp) = model_path else {
+        print_usage(prog, true)
+        return ParseOutcome.Error
+    }
+    ParseOutcome.Parsed {
+        args: CliArgs {
+            model_path: move mp,
+            prompt: move prompt,
+            parity_text: move parity_text,
+            runs: runs,
+            cfg: cfg,
+            quiet: quiet,
+            json_mode: json_mode,
+        },
+    }
+}
+
+priv fn run_parity(mut chat: QuipChat, text: str, steps: u64) -> u8 needs { std.sys.Stdio } {
+    let ids = bpe_encode(chat.model, text, 512u64)
+    let line = std.text.with_capacity(256u64)
+    std.text.push(mut line, "BPE:")
+    let i = 0u64
+    while i < ids.len() {
+        std.text.push_byte(mut line, 32u8)
+        std.text.push_u64(mut line, ids[i])
+        i = i + 1u64
+    }
+    writeln_stdout(line)
+
+    state_reset(mut chat.state, 1u32)
+    i = 0u64
+    while i < ids.len() {
+        step(mut chat.state, chat.model, ids[i])
+        i = i + 1u64
+    }
+    let dump_k = if chat.model.header.vocab_size.to_u64() < 16u64 {
+        chat.model.header.vocab_size.to_u64()
+    } else {
+        16u64
+    }
+    std.text.clear(mut line)
+    std.text.push(mut line, "LOGITS:")
+    i = 0u64
+    while i < dump_k {
+        std.text.push_byte(mut line, 32u8)
+        std.text.push_f32(mut line, chat.state.logits[i], 6u8)
+        i = i + 1u64
+    }
+    writeln_stdout(line)
+
+    let empty_hist: [u64; 0] = []
+    std.text.clear(mut line)
+    std.text.push(mut line, "GREEDY:")
+    i = 0u64
+    while i < steps {
+        let tok = sample(mut chat.state, empty_hist, 0.0f32, 1.0f32, 1.0f32)
+        std.text.push_byte(mut line, 32u8)
+        std.text.push_u64(mut line, tok)
+        if tok == QUIP_TOK_END {
+            break
+        }
+        step(mut chat.state, chat.model, tok)
+        i = i + 1u64
+    }
+    writeln_stdout(line)
+    0u8
+}
+
+priv fn noop_timer(_secs: i64) -> bool { true }
+
+priv fn run_benchmark(mut chat: QuipChat, runs: u64, json_mode: bool) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    chat.cfg.temperature = 0.0f32
+    chat.cfg.enable_tools = false
+    chat.session = session_stats_zero()
+
+    let rates = std.Vec.with_capacity<f64>(runs)
+    let r = 0u64
+    while r < runs {
+        state_reset(mut chat.state, 1u32)
+        let res = chat_turn(
+            mut chat,
+            "what is 47 times 83?",
+            Option.None,
+            TurnOutputMode.Silent,
+            noop_timer,
+        )
+        if res.status != QuipChatStatus.Ok && res.status != QuipChatStatus.OkAfterReset {
+            return 1u8
+        }
+        rates.push(rate(res.stats.decode_steps, res.stats.decode_ns))
+        r = r + 1u64
+    }
+
+    writeln_stdout(format_session_stats(chat.session, simd_name(), state_bytes(chat.state), json_mode))
+    if rates.len() > 0u64 {
+        let pmin = percentile(mut rates.view_of_mut(), 0.0f64)
+        let p50 = percentile(mut rates.view_of_mut(), 50.0f64)
+        let p95 = percentile(mut rates.view_of_mut(), 95.0f64)
+        let pmax = percentile(mut rates.view_of_mut(), 100.0f64)
+        if json_mode {
+            let smin = std.text.fmt_f64_fixed(pmin, 2u64)
+            let s50 = std.text.fmt_f64_fixed(p50, 2u64)
+            let s95 = std.text.fmt_f64_fixed(p95, 2u64)
+            let smax = std.text.fmt_f64_fixed(pmax, 2u64)
+            writeln_stdout("{\"decode_min_tps\":$smin,\"decode_p50_tps\":$s50,\"decode_p95_tps\":$s95,\"decode_max_tps\":$smax}")
+        } else {
+            let smin = std.text.fmt_f64_fixed(pmin, 0u64)
+            let s50 = std.text.fmt_f64_fixed(p50, 0u64)
+            let s95 = std.text.fmt_f64_fixed(p95, 0u64)
+            let smax = std.text.fmt_f64_fixed(pmax, 0u64)
+            writeln_stdout("[decode tk/s: min $smin | p50 $s50 | p95 $s95 | max $smax]")
+        }
+    }
+    0u8
+}
+
+priv fn cli_turn(mut chat: QuipChat, mut ctx: CliCtx, line: str) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let _ = write_stdout("Quip: ")
+    let mode = if ctx.quiet { TurnOutputMode.StreamReplyOnly } else { TurnOutputMode.StreamWithTools }
+    let res = chat_turn(
+        mut chat,
+        line,
+        Option.None,
+        mode,
+        |secs| { schedule_timer(mut ctx, secs) },
+    )
+    match res.status {
+        QuipChatStatus.Empty => {
+            writeln_stdout("(type something in ASCII)")
+            return 1u8
+        },
+        QuipChatStatus.TooLong => {
+            writeln_stdout("(message too long)")
+            return 1u8
+        },
+        _ => {},
+    }
+    writeln_stdout("")
+    if res.status == QuipChatStatus.OkAfterReset {
+        writeln_stdout("(context was full, so it was reset)")
+    }
+    if !ctx.quiet {
+        writeln_stdout(format_turn_stats(res.stats, chat.state.pos, chat.state.max_seq, ctx.json_mode))
+    }
+    0u8
+}
+
+priv fn run_repl(mut chat: QuipChat, mut ctx: CliCtx) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let simd = simd_name()
+    let params = header_total_params(chat.model.header)
+    let st_kib = std.text.fmt_f64_fixed(state_bytes(chat.state).to_f64() / 1024.0f64, 1u64)
+    writeln_stdout("Quip-1M native Blood engine [SIMD $simd | $params params | state $st_kib KiB]")
+    writeln_stdout("Commands: /reset /stats /tools /timers /quit, Ctrl-D exits.")
+
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    loop {
+        check_timers(mut ctx, false)
+        let _ = write_stdout("\nYou: ")
+        let line_opt: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.Some(""),
+            std.io.TooLong { .. } => {
+                writeln_stdout("(message too long)")
+                continue
+            },
+        }
+        let .Some(raw_line) = line_opt else {
+            break
+        }
+        let rb: [u8] = raw_line
+        if rb.len() > QUIP_CHAT_MAX_INPUT {
+            writeln_stdout("(message too long)")
+            continue
+        }
+        let trimmed = std.text.trim(raw_line)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break
+        } else if trimmed == "/reset" {
+            chat_reset(mut chat)
+            writeln_stdout("(cleared)")
+        } else if trimmed == "/timers" {
+            check_timers(mut ctx, true)
+        } else if trimmed == "/stats" {
+            writeln_stdout(format_session_stats(chat.session, simd_name(), state_bytes(chat.state), ctx.json_mode))
+        } else if trimmed == "/tools" {
+            chat.cfg.enable_tools = !chat.cfg.enable_tools
+            let state_s = if chat.cfg.enable_tools { "on" } else { "off" }
+            writeln_stdout("(tools $state_s)")
+        } else {
+            let _ = cli_turn(mut chat, mut ctx, trimmed)
+        }
+    }
+
+    writeln_stdout("")
+    check_timers(mut ctx, false)
+    writeln_stdout(format_session_stats(chat.session, simd_name(), state_bytes(chat.state), ctx.json_mode))
+    0u8
+}
+
+priv fn run_main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv = std.os.args()
+    let args = match parse_cli(argv) {
+        ParseOutcome.Parsed { args } => move args,
+        ParseOutcome.ShowedHelp => return 0u8,
+        ParseOutcome.Error => return 2u8,
+    }
+    let chat = try {
+        chat_open(args.model_path, args.cfg)?
+    } catch {
+        err => {
+            let msg = load_error_str(err)
+            let p = args.model_path
+            std.sys.Stdio.eprintln("failed to load $p ($msg)")
+            return 1u8
+        },
+    }
+    let ctx = cli_ctx_new(args.quiet, args.json_mode)
+
+    if args.parity_text is .Some(ptext) {
+        run_parity(mut chat, ptext, args.cfg.max_new.to_u64())
+    } else if args.runs > 0u64 {
+        run_benchmark(mut chat, args.runs, ctx.json_mode)
+    } else if args.prompt is .Some(prompt) {
+        cli_turn(mut chat, mut ctx, prompt)
+    } else {
+        run_repl(mut chat, mut ctx)
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let code = run_main()
+        if code != 0u8 {
+            std.sys.Process.exit(code)
+        }
+    }
+}

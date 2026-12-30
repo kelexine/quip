@@ -1,0 +1,184 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Monotonic nanosecond timing, percentiles, peak RSS measurement, and text/JSON metrics.
+
+namespace quip
+
+@derive(Copy)
+pub struct QuipTurnStats {
+    pub prompt_tokens: i32,
+    pub reply_tokens: i32,
+    pub decode_steps: i32,
+    pub tool_calls: i32,
+    pub prefill_ns: u64,
+    pub ttft_ns: u64,
+    pub decode_ns: u64,
+    pub tool_ns: u64,
+}
+
+pub fn turn_stats_zero() -> QuipTurnStats {
+    QuipTurnStats {
+        prompt_tokens: 0i32,
+        reply_tokens: 0i32,
+        decode_steps: 0i32,
+        tool_calls: 0i32,
+        prefill_ns: 0u64,
+        ttft_ns: 0u64,
+        decode_ns: 0u64,
+        tool_ns: 0u64,
+    }
+}
+
+@derive(Copy)
+pub struct QuipSessionStats {
+    pub turns: i32,
+    pub ttft_turns: i32,
+    pub sum: QuipTurnStats,
+}
+
+pub fn session_stats_zero() -> QuipSessionStats {
+    QuipSessionStats {
+        turns: 0i32,
+        ttft_turns: 0i32,
+        sum: turn_stats_zero(),
+    }
+}
+
+pub fn session_stats_add(mut s: QuipSessionStats, t: QuipTurnStats) {
+    s.turns = s.turns + 1i32
+    if t.ttft_ns > 0u64 {
+        s.ttft_turns = s.ttft_turns + 1i32
+        s.sum.ttft_ns = s.sum.ttft_ns + t.ttft_ns
+    }
+    s.sum.prompt_tokens = s.sum.prompt_tokens + t.prompt_tokens
+    s.sum.reply_tokens = s.sum.reply_tokens + t.reply_tokens
+    s.sum.decode_steps = s.sum.decode_steps + t.decode_steps
+    s.sum.tool_calls = s.sum.tool_calls + t.tool_calls
+    s.sum.prefill_ns = s.sum.prefill_ns + t.prefill_ns
+    s.sum.decode_ns = s.sum.decode_ns + t.decode_ns
+    s.sum.tool_ns = s.sum.tool_ns + t.tool_ns
+}
+
+/// Monotonic nanoseconds from Blood's high-resolution clock.
+pub fn now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+/// Tokens per second from `count` and elapsed nanoseconds.
+pub fn rate(count: i32, ns: u64) -> f64 {
+    if count > 0i32 && ns > 0u64 {
+        count.to_f64() * 1e9f64 / ns.to_f64()
+    } else {
+        0.0f64
+    }
+}
+
+/// Linearly interpolated percentile over `vals` (sorts `vals` in-place).
+pub fn percentile(mut vals: [f64], pct: f64) -> f64 {
+    let n = vals.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    std.slice.sort_f64(mut vals)
+    if pct <= 0.0f64 {
+        return vals[0u64]
+    }
+    if pct >= 100.0f64 {
+        return vals[n - 1u64]
+    }
+    let idx = (pct / 100.0f64) * (n - 1u64).to_f64()
+    let lo = idx.to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { n - 1u64 }
+    let frac = idx - lo.to_f64()
+    vals[lo] * (1.0f64 - frac) + vals[hi] * frac
+}
+
+/// Process peak resident set size in KiB.
+pub fn peak_rss_kib() -> i64 {
+    if std.perf.peak_rss_bytes() is .Some(bytes) {
+        (bytes / 1024u64).to_i64()
+    } else {
+        -1i64
+    }
+}
+
+/// Format per-turn metrics matching `rust_engine/src/metrics/stats.rs` and `c_engine/quip_metrics.c`.
+pub fn format_turn_stats(t: QuipTurnStats, ctx_used: u64, ctx_max: u64, json: bool) -> str {
+    let prefill_tps = rate(t.prompt_tokens, t.prefill_ns)
+    let decode_tps = rate(t.decode_steps, t.decode_ns)
+    let tpot_ms = if t.decode_steps > 0i32 {
+        t.decode_ns.to_f64() / 1e6f64 / t.decode_steps.to_f64()
+    } else {
+        0.0f64
+    }
+    let ttft_ms = t.ttft_ns.to_f64() / 1e6f64
+    let tool_us = t.tool_ns.to_f64() / 1e3f64
+
+    if json {
+        let p_tps = std.text.fmt_f64_fixed(prefill_tps, 2u64)
+        let ttft_s = std.text.fmt_f64_fixed(ttft_ms, 3u64)
+        let d_tps = std.text.fmt_f64_fixed(decode_tps, 2u64)
+        let tpot_s = std.text.fmt_f64_fixed(tpot_ms, 3u64)
+        let tool_s = std.text.fmt_f64_fixed(tool_us, 2u64)
+        let pt = t.prompt_tokens
+        let rt = t.reply_tokens
+        let tc = t.tool_calls
+        return "{\"prompt_tokens\":$pt,\"prefill_tps\":$p_tps,\"ttft_ms\":$ttft_s,\"reply_tokens\":$rt,\"decode_tps\":$d_tps,\"tpot_ms\":$tpot_s,\"tool_calls\":$tc,\"tool_us\":$tool_s,\"ctx_used\":$ctx_used,\"ctx_max\":$ctx_max}"
+    }
+
+    let p_tps = std.text.fmt_f64_fixed(prefill_tps, 0u64)
+    let ttft_s = std.text.fmt_f64_fixed(ttft_ms, 2u64)
+    let d_tps = std.text.fmt_f64_fixed(decode_tps, 0u64)
+    let tpot_s = std.text.fmt_f64_fixed(tpot_ms, 2u64)
+    let pt = t.prompt_tokens
+    let rt = t.reply_tokens
+    let out = "[prefill $pt tok @ $p_tps tk/s | ttft $ttft_s ms | decode $rt tok @ $d_tps tk/s ($tpot_s ms/tok)"
+    if t.tool_calls > 0i32 {
+        let tc = t.tool_calls
+        let tu = std.text.fmt_f64_fixed(tool_us, 1u64)
+        std.text.push(mut out, " | tools $tc ($tu us)")
+    }
+    std.text.push(mut out, " | ctx $ctx_used/$ctx_max]")
+    out
+}
+
+/// Format session summary metrics matching `rust_engine/src/metrics/stats.rs` and `c_engine/quip_metrics.c`.
+pub fn format_session_stats(s: QuipSessionStats, simd: str, state_b: u64, json: bool) -> str {
+    if s.turns == 0i32 {
+        return if json { "{\"turns\":0}" } else { "[no turns yet]" }
+    }
+    let prefill_tps = rate(s.sum.prompt_tokens, s.sum.prefill_ns)
+    let decode_tps = rate(s.sum.decode_steps, s.sum.decode_ns)
+    let tpot_ms = if s.sum.decode_steps > 0i32 {
+        s.sum.decode_ns.to_f64() / 1e6f64 / s.sum.decode_steps.to_f64()
+    } else {
+        0.0f64
+    }
+    let avg_ttft = if s.ttft_turns > 0i32 {
+        s.sum.ttft_ns.to_f64() / 1e6f64 / s.ttft_turns.to_f64()
+    } else {
+        0.0f64
+    }
+    let rss_kib = peak_rss_kib()
+    let state_kib = state_b.to_f64() / 1024.0f64
+    let turns = s.turns
+    let in_tok = s.sum.prompt_tokens
+    let out_tok = s.sum.reply_tokens
+    let tc = s.sum.tool_calls
+
+    if json {
+        let p_tps = std.text.fmt_f64_fixed(prefill_tps, 2u64)
+        let d_tps = std.text.fmt_f64_fixed(decode_tps, 2u64)
+        let tpot_s = std.text.fmt_f64_fixed(tpot_ms, 3u64)
+        let ttft_s = std.text.fmt_f64_fixed(avg_ttft, 3u64)
+        let st_kib = std.text.fmt_f64_fixed(state_kib, 2u64)
+        return "{\"turns\":$turns,\"in_tokens\":$in_tok,\"out_tokens\":$out_tok,\"tool_calls\":$tc,\"prefill_tps\":$p_tps,\"decode_tps\":$d_tps,\"tpot_ms\":$tpot_s,\"avg_ttft_ms\":$ttft_s,\"state_kib\":$st_kib,\"peak_rss_kib\":$rss_kib,\"simd\":\"$simd\"}"
+    }
+
+    let p_tps = std.text.fmt_f64_fixed(prefill_tps, 0u64)
+    let d_tps = std.text.fmt_f64_fixed(decode_tps, 0u64)
+    let tpot_s = std.text.fmt_f64_fixed(tpot_ms, 2u64)
+    let ttft_s = std.text.fmt_f64_fixed(avg_ttft, 2u64)
+    let st_kib = std.text.fmt_f64_fixed(state_kib, 1u64)
+    "[session: $turns turns | $in_tok in / $out_tok out tok | tools $tc | prefill $p_tps tk/s | decode $d_tps tk/s ($tpot_s ms/tok) | avg ttft $ttft_s ms | state $st_kib KiB | peak RSS $rss_kib KiB | SIMD $simd]"
+}

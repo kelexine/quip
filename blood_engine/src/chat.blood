@@ -1,0 +1,381 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Multi-turn chat session with streaming callbacks, tool-call loop, and grounding guard.
+
+namespace quip
+
+pub const QUIP_CHAT_MAX_INPUT: u64 = 256u64
+pub const QUIP_CHAT_MAX_NEW: i32 = 128i32
+
+@derive(Copy)
+pub struct QuipChatConfig {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub rep_penalty: f32,
+    pub max_new: i32,
+    pub enable_tools: bool,
+    pub seed: u32,
+}
+
+pub fn chat_config_with_seed(seed: u32) -> QuipChatConfig {
+    QuipChatConfig {
+        temperature: 0.5f32,
+        top_p: 0.85f32,
+        rep_penalty: 1.12f32,
+        max_new: 48i32,
+        enable_tools: true,
+        seed: seed,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TurnOutputMode {
+    Silent,
+    StreamReplyOnly,
+    StreamWithTools,
+}
+
+@derive(Copy, Eq)
+pub enum QuipChatStatus {
+    Ok,
+    OkAfterReset,
+    Empty,
+    TooLong,
+}
+
+pub struct TurnResult {
+    pub status: QuipChatStatus,
+    pub stats: QuipTurnStats,
+    pub reply: str,
+    pub tool_kind: QuipToolKind,
+    pub tool_arg: str,
+    pub tool_res: str,
+}
+
+pub struct QuipChat {
+    pub model: QuipModel,
+    pub state: QuipState,
+    pub cfg: QuipChatConfig,
+    pub session: QuipSessionStats,
+    pub last_tool_result: str,
+}
+
+pub fn chat_from_model(move model: QuipModel, cfg_in: QuipChatConfig) -> QuipChat {
+    let cfg = cfg_in
+    if cfg.max_new < 1i32 {
+        cfg.max_new = 1i32
+    } else if cfg.max_new > QUIP_CHAT_MAX_NEW {
+        cfg.max_new = QUIP_CHAT_MAX_NEW
+    }
+    let state = state_new(model, model.header.max_seq_len.to_u64(), cfg.seed)
+    QuipChat {
+        model: move model,
+        state: move state,
+        cfg: cfg,
+        session: session_stats_zero(),
+        last_tool_result: "",
+    }
+}
+
+pub fn chat_open(path: str, cfg: QuipChatConfig) -> QuipChat needs { std.sys.Fs } fails { LoadError } {
+    let model = load_model(path)?
+    chat_from_model(move model, cfg)
+}
+
+pub fn chat_reset(mut chat: QuipChat) {
+    let rng = chat.state.rng_state
+    state_reset(mut chat.state, rng)
+    std.text.clear(mut chat.last_tool_result)
+}
+
+priv fn strip_leading_space(s: str) -> str {
+    try {
+        std.text.strip_prefix(s, " ")?
+    } catch {
+        std.NotFound { .. } => s.clone(),
+    }
+}
+
+priv fn emit_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let b: [u8] = s
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(b)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Execute one user turn with optional real-time stdout streaming and timer callback.
+pub fn chat_turn(
+    mut chat: QuipChat,
+    msg: str,
+    fixed_now: Option<ClockTime>,
+    output_mode: TurnOutputMode,
+    on_timer: (i64) -> bool,
+) -> TurnResult needs { std.sys.Clock, std.sys.Stdio } {
+    let stream_stdout = output_mode != TurnOutputMode.Silent
+    let show_tools = output_mode == TurnOutputMode.StreamWithTools
+    let stats = turn_stats_zero()
+    let msg_b: [u8] = msg
+    if msg_b.len() > QUIP_CHAT_MAX_INPUT {
+        return TurnResult {
+            status: QuipChatStatus.TooLong,
+            stats: stats,
+            reply: "",
+            tool_kind: QuipToolKind.None,
+            tool_arg: "",
+            tool_res: "",
+        }
+    }
+
+    let max_new_i = if chat.cfg.max_new < 1i32 {
+        1i32
+    } else if chat.cfg.max_new > QUIP_CHAT_MAX_NEW {
+        QUIP_CHAT_MAX_NEW
+    } else {
+        chat.cfg.max_new
+    }
+    let max_new = max_new_i.to_u64()
+    if chat.state.max_seq <= max_new + 2u64 {
+        return TurnResult {
+            status: QuipChatStatus.TooLong,
+            stats: stats,
+            reply: "",
+            tool_kind: QuipToolKind.None,
+            tool_arg: "",
+            tool_res: "",
+        }
+    }
+    let max_prompt = chat.state.max_seq - max_new - 2u64
+    let enc_cap = if max_prompt < QUIP_CHAT_MAX_INPUT { max_prompt } else { QUIP_CHAT_MAX_INPUT }
+
+    let encoded = bpe_encode_plain(chat.model, msg, enc_cap + 1u64)
+    if encoded.len() == 0u64 {
+        return TurnResult {
+            status: QuipChatStatus.Empty,
+            stats: stats,
+            reply: "",
+            tool_kind: QuipToolKind.None,
+            tool_arg: "",
+            tool_res: "",
+        }
+    }
+    if encoded.len() > enc_cap {
+        return TurnResult {
+            status: QuipChatStatus.TooLong,
+            stats: stats,
+            reply: "",
+            tool_kind: QuipToolKind.None,
+            tool_arg: "",
+            tool_res: "",
+        }
+    }
+
+    let prompt_ids = std.Vec.with_capacity<u64>(encoded.len() + 2u64)
+    prompt_ids.push(QUIP_TOK_USER)
+    let ei = 0u64
+    while ei < encoded.len() {
+        prompt_ids.push(encoded[ei])
+        ei = ei + 1u64
+    }
+    prompt_ids.push(QUIP_TOK_ASST)
+
+    let status = QuipChatStatus.Ok
+    let headroom = max_new + if chat.cfg.enable_tools { 24u64 } else { 0u64 }
+    if chat.state.pos + prompt_ids.len() + headroom > chat.state.max_seq {
+        chat_reset(mut chat)
+        status = QuipChatStatus.OkAfterReset
+    }
+
+    let t0 = now_ns()
+    let pi = 0u64
+    while pi < prompt_ids.len() {
+        step(mut chat.state, chat.model, prompt_ids[pi])
+        pi = pi + 1u64
+    }
+    stats.prompt_tokens = prompt_ids.len().to_i32()
+    let t_after_prefill = now_ns()
+    stats.prefill_ns = if t_after_prefill >= t0 { t_after_prefill - t0 } else { 0u64 }
+
+    let reply = std.Vec.with_capacity<u64>(max_new)
+    let reply_text = std.text.with_capacity(128u64)
+    let tool_mode = false
+    let call_buf = std.text.with_capacity(128u64)
+    let decode_start = 0u64
+
+    while reply.len() < max_new {
+        let rep_penalty = if tool_mode { 1.0f32 } else { chat.cfg.rep_penalty }
+        let tok = sample(
+            mut chat.state,
+            reply.view_of(),
+            chat.cfg.temperature,
+            chat.cfg.top_p,
+            rep_penalty,
+        )
+        if reply.len() == 0u64 {
+            decode_start = now_ns()
+            stats.ttft_ns = if decode_start >= t0 { decode_start - t0 } else { 0u64 }
+            if chat.cfg.enable_tools && tok == QUIP_TOK_TOOL {
+                tool_mode = true
+            }
+        }
+        if tok == QUIP_TOK_END || tok == QUIP_TOK_USER {
+            break
+        }
+        if tool_mode && tok == QUIP_TOK_RES {
+            break
+        }
+
+        reply.push(tok)
+        let piece = tok_str(chat.model, tok)
+        if tool_mode {
+            if call_buf.len() + piece.len() < 127u64 {
+                std.text.push(mut call_buf, piece)
+            }
+        } else {
+            let out_s = if reply.len() == 1u64 { strip_leading_space(piece) } else { piece.clone() }
+            std.text.push(mut reply_text, out_s)
+            if stream_stdout {
+                let _ = emit_stdout(out_s)
+            }
+        }
+        step(mut chat.state, chat.model, tok)
+        stats.decode_steps = stats.decode_steps + 1i32
+    }
+    if decode_start > 0u64 {
+        let t_now = now_ns()
+        let dt = if t_now >= decode_start { t_now - decode_start } else { 0u64 }
+        stats.decode_ns = stats.decode_ns + dt
+    }
+    stats.reply_tokens = stats.reply_tokens + reply.len().to_i32()
+
+    let tool_kind = QuipToolKind.None
+    let tool_arg = ""
+    let tool_res = ""
+    if tool_mode {
+        let fu = run_tool_followup(
+            mut chat,
+            msg,
+            call_buf,
+            max_new,
+            fixed_now,
+            stream_stdout,
+            show_tools,
+            on_timer,
+            mut stats,
+            mut reply_text,
+        )
+        tool_kind = fu.kind
+        tool_arg = move fu.arg
+        tool_res = move fu.res
+    } else {
+        std.text.clear(mut chat.last_tool_result)
+    }
+
+    session_stats_add(mut chat.session, stats)
+    TurnResult {
+        status: status,
+        stats: stats,
+        reply: move reply_text,
+        tool_kind: tool_kind,
+        tool_arg: move tool_arg,
+        tool_res: move tool_res,
+    }
+}
+
+struct ToolFollowupOut {
+    kind: QuipToolKind,
+    arg: str,
+    res: str,
+}
+
+priv fn run_tool_followup(
+    mut chat: QuipChat,
+    user_msg: str,
+    call_buf: str,
+    max_new: u64,
+    fixed_now: Option<ClockTime>,
+    stream_stdout: bool,
+    show_tools: bool,
+    on_timer: (i64) -> bool,
+    mut stats: QuipTurnStats,
+    mut reply_text: str,
+) -> ToolFollowupOut needs { std.sys.Clock, std.sys.Stdio } {
+    let tt0 = now_ns()
+    let prev_opt: Option<str> = if chat.last_tool_result.len() > 0u64 {
+        Option.Some(chat.last_tool_result.clone())
+    } else {
+        Option.None
+    }
+    std.text.clear(mut chat.last_tool_result)
+
+    let kind = QuipToolKind.None
+    let arg_out = ""
+    let res_out = "error"
+    if parse_call(call_buf) is .Some(call) {
+        kind = call.kind
+        arg_out = call.arg.clone()
+        if tool_args_grounded(call, user_msg, prev_opt) {
+            let res = exec_call(call, fixed_now, on_timer)
+            if call.kind == QuipToolKind.Calc && res != "error" {
+                chat.last_tool_result = res.clone()
+            }
+            res_out = move res
+        }
+    }
+    let tt1 = now_ns()
+    stats.tool_ns = stats.tool_ns + if tt1 >= tt0 { tt1 - tt0 } else { 0u64 }
+    stats.tool_calls = stats.tool_calls + 1i32
+    if stream_stdout && show_tools {
+        let name = tool_kind_str(kind)
+        let _ = emit_stdout("[tool $name($arg_out) -> $res_out] ")
+    }
+
+    let enc_res = bpe_encode(chat.model, res_out, 120u64)
+    let tp0 = now_ns()
+    let res_ids = std.Vec.with_capacity<u64>(enc_res.len() + 2u64)
+    res_ids.push(QUIP_TOK_RES)
+    let ri = 0u64
+    while ri < enc_res.len() {
+        res_ids.push(enc_res[ri])
+        ri = ri + 1u64
+    }
+    res_ids.push(QUIP_TOK_ASST)
+    ri = 0u64
+    while ri < res_ids.len() {
+        step(mut chat.state, chat.model, res_ids[ri])
+        ri = ri + 1u64
+    }
+    let tp1 = now_ns()
+    stats.prefill_ns = stats.prefill_ns + if tp1 >= tp0 { tp1 - tp0 } else { 0u64 }
+    stats.prompt_tokens = stats.prompt_tokens + res_ids.len().to_i32()
+
+    let r_reply = std.Vec.with_capacity<u64>(max_new)
+    let td0 = now_ns()
+    while r_reply.len() < max_new {
+        let tok = sample(
+            mut chat.state,
+            r_reply.view_of(),
+            chat.cfg.temperature,
+            chat.cfg.top_p,
+            chat.cfg.rep_penalty,
+        )
+        if tok == QUIP_TOK_END || tok == QUIP_TOK_USER {
+            break
+        }
+        r_reply.push(tok)
+        let piece = tok_str(chat.model, tok)
+        let out_s = if r_reply.len() == 1u64 { strip_leading_space(piece) } else { piece.clone() }
+        std.text.push(mut reply_text, out_s)
+        if stream_stdout {
+            emit_stdout(out_s)
+        }
+        step(mut chat.state, chat.model, tok)
+        stats.decode_steps = stats.decode_steps + 1i32
+    }
+    let td1 = now_ns()
+    stats.decode_ns = stats.decode_ns + if td1 >= td0 { td1 - td0 } else { 0u64 }
+    stats.reply_tokens = stats.reply_tokens + r_reply.len().to_i32()
+
+    ToolFollowupOut { kind: kind, arg: move arg_out, res: move res_out }
+}

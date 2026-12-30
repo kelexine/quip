@@ -1,0 +1,213 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Byte-level BPE encoder (`bpe_encode` / `bpe_encode_plain`) and token decoder matching Rust/C11.
+
+namespace quip
+
+priv fn is_ascii_alpha_b(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn is_ascii_digit_b(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_ascii_punct_b(c: u8) -> bool {
+    c >= 33u8 && c <= 126u8 && !is_ascii_alpha_b(c) && !is_ascii_digit_b(c)
+}
+
+priv fn bytes_starts_with(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if needle.len() == 0u64 || pos + needle.len() > hay.len() {
+        return false
+    }
+    let i = 0u64
+    while i < needle.len() {
+        if hay[pos + i] != needle[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@derive(Copy)
+struct SpecialMatch {
+    tok_id: u64,
+    byte_len: u64,
+}
+
+priv fn match_special(model: QuipModel, s: [u8], pos: u64) -> Option<SpecialMatch> {
+    if pos + 2u64 > s.len() || s[pos] != 60u8 || s[pos + 1u64] != 124u8 {
+        return Option.None
+    }
+    let limit = if model.header.n_specials < model.header.vocab_size {
+        model.header.n_specials.to_u64()
+    } else {
+        model.header.vocab_size.to_u64()
+    }
+    let t = 0u64
+    while t < limit {
+        let tok_b = model_token_bytes(model, t)
+        if tok_b.len() > 0u64 && bytes_starts_with(s, pos, tok_b) {
+            return Option.Some(SpecialMatch { tok_id: t, byte_len: tok_b.len() })
+        }
+        t = t + 1u64
+    }
+    Option.None
+}
+
+priv fn bpe_encode_chunk(model: QuipModel, chunk: [u8], mut out: Vec<u64>, max_out: u64) {
+    let toks: [u16; 256] = [0u16; 256]
+    let n = 0u64
+    let ci = 0u64
+    while ci < chunk.len() && n < 256u64 {
+        let c = chunk[ci]
+        if c < 128u8 {
+            let tid = model.byte_to_tok[c.to_u64()]
+            if tid >= 0i16 {
+                toks[n] = tid.to_u16()
+                n = n + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+
+    while n >= 2u64 {
+        let best_rank = model.header.n_merges
+        let best_pos: Option<u64> = Option.None
+        let best_merged = 0u16
+        let i = 0u64
+        while i + 1u64 < n {
+            let key = (toks[i].to_u32() << 16u32) | toks[i + 1u64].to_u32()
+            if model.merge_lookup.get_view(key) is .Some(entry) {
+                if entry.rank < best_rank {
+                    best_rank = entry.rank
+                    best_pos = Option.Some(i)
+                    best_merged = entry.merged
+                }
+            }
+            i = i + 1u64
+        }
+        let .Some(pos) = best_pos else {
+            break
+        }
+        toks[pos] = best_merged
+        let k = pos + 1u64
+        while k + 1u64 < n {
+            toks[k] = toks[k + 1u64]
+            k = k + 1u64
+        }
+        n = n - 1u64
+    }
+
+    let j = 0u64
+    while j < n && out.len() < max_out {
+        out.push(toks[j].to_u64())
+        j = j + 1u64
+    }
+}
+
+priv fn bpe_encode_impl(
+    model: QuipModel,
+    text: str,
+    max_out: u64,
+    allow_specials: bool,
+) -> Vec<u64> {
+    let bytes: [u8] = text
+    let out = std.Vec.new<u64>()
+    let p = 0u64
+
+    while p < bytes.len() && out.len() < max_out {
+        if allow_specials {
+            if match_special(model, bytes, p) is .Some(sm) {
+                out.push(sm.tok_id)
+                p = p + sm.byte_len
+                continue
+            }
+        }
+        if is_ascii_digit_b(bytes[p]) {
+            let tid = model.byte_to_tok[bytes[p].to_u64()]
+            if tid >= 0i16 {
+                out.push(tid.to_u64())
+            }
+            p = p + 1u64
+            continue
+        }
+        if bytes[p] == 39u8 && p + 1u64 < bytes.len() {
+            let c1 = std.text.ascii_lower(bytes[p + 1u64])
+            let c2 = if p + 2u64 < bytes.len() { std.text.ascii_lower(bytes[p + 2u64]) } else { 0u8 }
+            let clen = if c1 == 115u8 || c1 == 116u8 || c1 == 109u8 || c1 == 100u8 {
+                2u64
+            } else if (c1 == 114u8 && c2 == 101u8) || (c1 == 118u8 && c2 == 101u8) || (c1 == 108u8 && c2 == 108u8) {
+                3u64
+            } else {
+                0u64
+            }
+            if clen > 0u64 {
+                bpe_encode_chunk(model, bytes[p..p + clen], mut out, max_out)
+                p = p + clen
+                continue
+            }
+        }
+
+        let start = p
+        if bytes[p] == 32u8
+            && p + 1u64 < bytes.len()
+            && !is_ascii_digit_b(bytes[p + 1u64])
+            && !(bytes[p + 1u64] == 60u8 && p + 2u64 < bytes.len() && bytes[p + 2u64] == 124u8)
+        {
+            if is_ascii_alpha_b(bytes[p + 1u64]) {
+                p = p + 2u64
+                while p < bytes.len() && is_ascii_alpha_b(bytes[p]) {
+                    p = p + 1u64
+                }
+            } else if is_ascii_punct_b(bytes[p + 1u64]) {
+                p = p + 2u64
+                while p < bytes.len()
+                    && is_ascii_punct_b(bytes[p])
+                    && !(bytes[p] == 60u8 && p + 1u64 < bytes.len() && bytes[p + 1u64] == 124u8)
+                {
+                    p = p + 1u64
+                }
+            } else {
+                p = p + 1u64
+                while p + 1u64 < bytes.len() && bytes[p] == 32u8 && bytes[p + 1u64] == 32u8 {
+                    p = p + 1u64
+                }
+            }
+        } else if is_ascii_alpha_b(bytes[p]) {
+            p = p + 1u64
+            while p < bytes.len() && is_ascii_alpha_b(bytes[p]) {
+                p = p + 1u64
+            }
+        } else if is_ascii_punct_b(bytes[p]) {
+            p = p + 1u64
+            while p < bytes.len()
+                && is_ascii_punct_b(bytes[p])
+                && !(bytes[p] == 60u8 && p + 1u64 < bytes.len() && bytes[p + 1u64] == 124u8)
+            {
+                p = p + 1u64
+            }
+        } else {
+            p = p + 1u64
+        }
+        bpe_encode_chunk(model, bytes[start..p], mut out, max_out)
+    }
+
+    out
+}
+
+/// Encode ASCII text (including special tokens `<|...|>` and contractions) into BPE IDs.
+pub fn bpe_encode(model: QuipModel, text: str, max_out: u64) -> Vec<u64> {
+    bpe_encode_impl(model, text, max_out, true)
+}
+
+/// Encode untrusted user text as literal ASCII without matching `<|...|>` special control tokens.
+pub fn bpe_encode_plain(model: QuipModel, text: str, max_out: u64) -> Vec<u64> {
+    bpe_encode_impl(model, text, max_out, false)
+}
+
+/// Decode a single token ID into its UTF-8 string piece.
+pub fn tok_str(model: QuipModel, tok_id: u64) -> str {
+    std.text.from_utf8_lossy(model_token_bytes(model, tok_id))
+}

@@ -1,0 +1,578 @@
+// Author: kelexine <https://github.com/kelexine>
+// Date: 2026-12-30
+// Purpose: Binary `.qbin` format constants, strict header/table validator, FP16 unpack, and model loader.
+
+namespace quip
+
+pub const QUIP_MAGIC: u32 = 0x5049_5551u32
+pub const QUIP_VERSION: u32 = 1u32
+
+pub const QUIP_MAX_VOCAB: u32 = 65_536u32
+pub const QUIP_MAX_DIM: u32 = 4_096u32
+pub const QUIP_MAX_LAYERS: u32 = 32u32
+pub const QUIP_MAX_LOOPS: u32 = 32u32
+pub const QUIP_MAX_EFF_LAYERS: u32 = 128u32
+pub const QUIP_MAX_SEQ: u32 = 8_192u32
+pub const QUIP_MAX_BLOB: u32 = 4_194_304u32
+pub const QUIP_MAX_MERGES: u32 = 65_536u32
+
+pub const QUIP_TOK_PAD: u64 = 0u64
+pub const QUIP_TOK_BOS: u64 = 1u64
+pub const QUIP_TOK_END: u64 = 2u64
+pub const QUIP_TOK_USER: u64 = 3u64
+pub const QUIP_TOK_ASST: u64 = 4u64
+pub const QUIP_TOK_TOOL: u64 = 5u64
+pub const QUIP_TOK_RES: u64 = 6u64
+
+pub enum LoadError {
+    Io { msg: str },
+    Truncated { section: str },
+    InvalidMagic { magic: u32, version: u32 },
+    InvalidHeader { field: str },
+    LayoutMismatch { expected_blocks: u64, expected_fp16: u64, actual_blocks: u64, actual_fp16: u64 },
+    TrailingBytes,
+    VocabOutOfBounds { token_id: u64 },
+    ByteMapOutOfBounds { byte_val: u64, tok_id: i16 },
+    MergeOutOfBounds { rank: u64 },
+}
+
+pub fn load_error_str(e: LoadError) -> str {
+    match e {
+        LoadError.Io { msg } => "I/O error: $msg",
+        LoadError.Truncated { section } => "truncated .qbin at $section",
+        LoadError.InvalidMagic { magic, version } => "invalid .qbin magic/version ($magic, v$version)",
+        LoadError.InvalidHeader { field } => "invalid .qbin header field: $field",
+        LoadError.LayoutMismatch { expected_blocks, expected_fp16, actual_blocks, actual_fp16 } =>
+            "layout mismatch: expected ($expected_blocks blks, $expected_fp16 fp16), got ($actual_blocks, $actual_fp16)",
+        LoadError.TrailingBytes => "unexpected trailing bytes in .qbin",
+        LoadError.VocabOutOfBounds { token_id } => "vocab slice out of bounds for token $token_id",
+        LoadError.ByteMapOutOfBounds { byte_val, tok_id } => "byte_to_tok[$byte_val] out of bounds ($tok_id)",
+        LoadError.MergeOutOfBounds { rank } => "bpe merge out of bounds at rank $rank",
+    }
+}
+
+pub struct QuipHeader {
+    pub vocab_size: u32,
+    pub d_emb: u32,
+    pub d_model: u32,
+    pub d_ff: u32,
+    pub n_unique_layers: u32,
+    pub n_loops: u32,
+    pub n_q_heads: u32,
+    pub n_kv_heads: u32,
+    pub max_seq_len: u32,
+    pub n_specials: u32,
+    pub n_mxfp4_blocks: u32,
+    pub n_fp16_params: u32,
+    pub vocab_blob_bytes: u32,
+    pub n_merges: u32,
+    pub kda_mask: u32,
+    pub d_head: u32,
+    pub d_kv: u32,
+    pub n_eff_layers: u32,
+    pub n_kda_eff: u32,
+    pub n_gqa_eff: u32,
+}
+
+pub fn header_total_params(h: QuipHeader) -> u64 {
+    h.n_mxfp4_blocks.to_u64() * 32u64 + h.n_fp16_params.to_u64()
+}
+
+pub struct QuipLayerLayout {
+    pub wq_blk: u64,
+    pub wk_blk: u64,
+    pub wv_blk: u64,
+    pub wo_blk: u64,
+    pub wg_blk: u64,
+    pub wu_blk: u64,
+    pub wd_blk: u64,
+    pub extra_fp16_off: u64,
+    pub is_kda: bool,
+}
+
+pub struct QuipPassLayout {
+    pub norm1_off: u64,
+    pub norm2_off: u64,
+    pub q_norm_off: u64,
+    pub k_norm_off: u64,
+    pub loop_bias_off: Option<u64>,
+    pub attn_res_q_off: u64,
+    pub mhc_p_off: u64,
+    pub mhc_in_off: u64,
+    pub mhc_out_off: u64,
+    pub kda_slot: Option<u64>,
+    pub gqa_slot: Option<u64>,
+}
+
+@derive(Copy)
+pub struct MergeEntry {
+    pub rank: u32,
+    pub merged: u16,
+}
+
+pub struct QuipModel {
+    pub header: QuipHeader,
+    pub mxfp4_nib: Vec<u8>,
+    pub mxfp4_exp: Vec<i8>,
+    pub fp32_params: Vec<f32>,
+    pub vocab_blob: Vec<u8>,
+    pub vocab_off: Vec<u32>,
+    pub vocab_len: Vec<u16>,
+    pub byte_to_tok: [i16; 128],
+    pub merge_lookup: std.Map<u32, MergeEntry>,
+    pub emb_blk: u64,
+    pub emb_proj_blk: u64,
+    pub final_norm_off: u64,
+    pub layers: Vec<QuipLayerLayout>,
+    pub passes: Vec<QuipPassLayout>,
+}
+
+/// Convert an IEEE-754 binary16 bit pattern to `f32` matching `c_engine/quip_engine.c`.
+@overflow(wrap)
+pub fn fp16_to_f32(h: u16) -> f32 {
+    let sign = (h & 0x8000u16).to_u32() << 16u32
+    let exp = ((h >> 10u16) & 0x001Fu16).to_u32()
+    let mant = (h & 0x03FFu16).to_u32()
+    let bits: u32 = if exp == 0u32 {
+        if mant == 0u32 {
+            sign
+        } else {
+            exp = 1u32
+            while (mant & 0x0400u32) == 0u32 {
+                mant = mant << 1u32
+                exp = exp - 1u32
+            }
+            mant = mant & 0x03FFu32
+            sign | ((exp + 112u32) << 23u32) | (mant << 13u32)
+        }
+    } else if exp == 31u32 {
+        sign | 0x7F80_0000u32 | (mant << 13u32)
+    } else {
+        sign | ((exp + 112u32) << 23u32) | (mant << 13u32)
+    }
+    std.f32.from_bits(bits)
+}
+
+priv fn read_u32_req(mut r: std.bytes.Reader, section: str) -> u32 fails { LoadError } {
+    if r.u32_le() is .Some(v) {
+        return v
+    }
+    fail LoadError.Truncated { section: section.clone() }
+}
+
+priv fn read_u16_req(mut r: std.bytes.Reader, section: str) -> u16 fails { LoadError } {
+    if r.u16_le() is .Some(v) {
+        return v
+    }
+    fail LoadError.Truncated { section: section.clone() }
+}
+
+priv fn read_i16_req(mut r: std.bytes.Reader, section: str) -> i16 fails { LoadError } {
+    if r.i16_le() is .Some(v) {
+        return v
+    }
+    fail LoadError.Truncated { section: section.clone() }
+}
+
+priv fn validate_header_bounds(
+    vocab_size: u32,
+    d_emb: u32,
+    d_model: u32,
+    d_ff: u32,
+    n_unique_layers: u32,
+    n_loops: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    max_seq_len: u32,
+    n_specials: u32,
+    vocab_blob_bytes: u32,
+    n_merges: u32,
+) fails { LoadError } {
+    if vocab_size < 7u32 || vocab_size > QUIP_MAX_VOCAB || n_specials > vocab_size {
+        fail LoadError.InvalidHeader { field: "vocab_size or n_specials" }
+    }
+    if d_emb == 0u32 || d_emb > QUIP_MAX_DIM || (d_emb % 32u32) != 0u32 {
+        fail LoadError.InvalidHeader { field: "d_emb" }
+    }
+    if d_model == 0u32 || d_model > QUIP_MAX_DIM || (d_model % 32u32) != 0u32 {
+        fail LoadError.InvalidHeader { field: "d_model" }
+    }
+    if d_ff == 0u32 || d_ff > QUIP_MAX_DIM || (d_ff % 32u32) != 0u32 {
+        fail LoadError.InvalidHeader { field: "d_ff" }
+    }
+    if n_q_heads == 0u32
+        || n_kv_heads == 0u32
+        || (d_model % n_q_heads) != 0u32
+        || (n_q_heads % n_kv_heads) != 0u32
+    {
+        fail LoadError.InvalidHeader { field: "attention head counts" }
+    }
+    if n_unique_layers == 0u32
+        || n_unique_layers > QUIP_MAX_LAYERS
+        || n_loops == 0u32
+        || n_loops > QUIP_MAX_LOOPS
+        || n_unique_layers.to_u64() * n_loops.to_u64() > QUIP_MAX_EFF_LAYERS.to_u64()
+    {
+        fail LoadError.InvalidHeader { field: "layer or loop counts" }
+    }
+    if max_seq_len == 0u32 || max_seq_len > QUIP_MAX_SEQ {
+        fail LoadError.InvalidHeader { field: "max_seq_len" }
+    }
+    if vocab_blob_bytes > QUIP_MAX_BLOB || n_merges > QUIP_MAX_MERGES {
+        fail LoadError.InvalidHeader { field: "vocab_blob_bytes or n_merges" }
+    }
+}
+
+priv fn parse_header(mut r: std.bytes.Reader) -> QuipHeader fails { LoadError } {
+    let magic = read_u32_req(mut r, "header")?
+    let version = read_u32_req(mut r, "header")?
+    let vocab_size = read_u32_req(mut r, "header")?
+    let d_emb = read_u32_req(mut r, "header")?
+    let d_model = read_u32_req(mut r, "header")?
+    let d_ff = read_u32_req(mut r, "header")?
+    let n_unique_layers = read_u32_req(mut r, "header")?
+    let n_loops = read_u32_req(mut r, "header")?
+    let n_q_heads = read_u32_req(mut r, "header")?
+    let n_kv_heads = read_u32_req(mut r, "header")?
+    let max_seq_len = read_u32_req(mut r, "header")?
+    let n_specials = read_u32_req(mut r, "header")?
+    let n_mxfp4_blocks = read_u32_req(mut r, "header")?
+    let n_fp16_params = read_u32_req(mut r, "header")?
+    let vocab_blob_bytes = read_u32_req(mut r, "header")?
+    let n_merges = read_u32_req(mut r, "header")?
+    let kda_mask = read_u32_req(mut r, "kda_mask")?
+
+    if magic != QUIP_MAGIC || version != QUIP_VERSION {
+        fail LoadError.InvalidMagic { magic: magic, version: version }
+    }
+
+    validate_header_bounds(
+        vocab_size,
+        d_emb,
+        d_model,
+        d_ff,
+        n_unique_layers,
+        n_loops,
+        n_q_heads,
+        n_kv_heads,
+        max_seq_len,
+        n_specials,
+        vocab_blob_bytes,
+        n_merges,
+    )?
+
+    let d_head = d_model / n_q_heads
+    let d_kv = n_kv_heads * d_head
+    let n_eff_layers = n_unique_layers * n_loops
+    let n_kda_eff = 0u32
+    let n_gqa_eff = 0u32
+    let i = 0u32
+    while i < n_unique_layers {
+        if ((kda_mask >> i) & 1u32) != 0u32 {
+            n_kda_eff = n_kda_eff + n_loops
+        } else {
+            n_gqa_eff = n_gqa_eff + n_loops
+        }
+        i = i + 1u32
+    }
+
+    QuipHeader {
+        vocab_size: vocab_size,
+        d_emb: d_emb,
+        d_model: d_model,
+        d_ff: d_ff,
+        n_unique_layers: n_unique_layers,
+        n_loops: n_loops,
+        n_q_heads: n_q_heads,
+        n_kv_heads: n_kv_heads,
+        max_seq_len: max_seq_len,
+        n_specials: n_specials,
+        n_mxfp4_blocks: n_mxfp4_blocks,
+        n_fp16_params: n_fp16_params,
+        vocab_blob_bytes: vocab_blob_bytes,
+        n_merges: n_merges,
+        kda_mask: kda_mask,
+        d_head: d_head,
+        d_kv: d_kv,
+        n_eff_layers: n_eff_layers,
+        n_kda_eff: n_kda_eff,
+        n_gqa_eff: n_gqa_eff,
+    }
+}
+
+struct ComputedLayout {
+    emb_blk: u64,
+    emb_proj_blk: u64,
+    final_norm_off: u64,
+    layers: Vec<QuipLayerLayout>,
+    passes: Vec<QuipPassLayout>,
+    exp_blks: u64,
+    exp_fp16: u64,
+}
+
+priv fn compute_layout(h: QuipHeader) -> ComputedLayout {
+    let blk = 0u64
+    let emb_blk = blk
+    blk = blk + ((h.vocab_size.to_u64() * h.d_emb.to_u64()) >> 5u64)
+    let emb_proj_blk = blk
+    blk = blk + ((h.d_model.to_u64() * h.d_emb.to_u64()) >> 5u64)
+
+    let fp16 = 0u64
+    let layers = std.Vec.with_capacity<QuipLayerLayout>(h.n_unique_layers.to_u64())
+    let i = 0u32
+    while i < h.n_unique_layers {
+        let is_kda = ((h.kda_mask >> i) & 1u32) != 0u32
+        let wq_blk = blk
+        blk = blk + ((h.d_model.to_u64() * h.d_model.to_u64()) >> 5u64)
+        let wk_blk = blk
+        blk = blk + ((h.d_kv.to_u64() * h.d_model.to_u64()) >> 5u64)
+        let wv_blk = blk
+        blk = blk + ((h.d_kv.to_u64() * h.d_model.to_u64()) >> 5u64)
+        let wo_blk = blk
+        blk = blk + ((h.d_model.to_u64() * h.d_model.to_u64()) >> 5u64)
+        let wg_blk = blk
+        blk = blk + ((h.d_ff.to_u64() * h.d_model.to_u64()) >> 5u64)
+        let wu_blk = blk
+        blk = blk + ((h.d_ff.to_u64() * h.d_model.to_u64()) >> 5u64)
+        let wd_blk = blk
+        blk = blk + ((h.d_model.to_u64() * h.d_ff.to_u64()) >> 5u64)
+
+        let extra_fp16_off = fp16
+        if is_kda {
+            fp16 = fp16 + 4u64 * h.d_model.to_u64()
+                + h.d_model.to_u64()
+                + 3u64 * h.n_q_heads.to_u64() * (h.d_model.to_u64() + 1u64)
+        } else {
+            fp16 = fp16 + h.n_q_heads.to_u64() * (h.d_model.to_u64() + 1u64)
+        }
+        layers.push(QuipLayerLayout {
+            wq_blk: wq_blk,
+            wk_blk: wk_blk,
+            wv_blk: wv_blk,
+            wo_blk: wo_blk,
+            wg_blk: wg_blk,
+            wu_blk: wu_blk,
+            wd_blk: wd_blk,
+            extra_fp16_off: extra_fp16_off,
+            is_kda: is_kda,
+        })
+        i = i + 1u32
+    }
+
+    let passes = std.Vec.with_capacity<QuipPassLayout>(h.n_eff_layers.to_u64())
+    let kda_slot = 0u64
+    let gqa_slot = 0u64
+    let p = 0u32
+    while p < h.n_eff_layers {
+        let li = (p % h.n_unique_layers).to_u64()
+        let ks: Option<u64> = Option.None
+        let gs: Option<u64> = Option.None
+        if layers[li].is_kda {
+            ks = Option.Some(kda_slot)
+            kda_slot = kda_slot + 1u64
+        } else {
+            gs = Option.Some(gqa_slot)
+            gqa_slot = gqa_slot + 1u64
+        }
+        let norm1_off = fp16
+        fp16 = fp16 + h.d_model.to_u64()
+        let norm2_off = fp16
+        fp16 = fp16 + h.d_model.to_u64()
+        let q_norm_off = fp16
+        fp16 = fp16 + h.d_head.to_u64()
+        let k_norm_off = fp16
+        fp16 = fp16 + h.d_head.to_u64()
+        let loop_bias_off: Option<u64> = if h.n_loops > 1u32 {
+            let off = fp16
+            fp16 = fp16 + h.d_model.to_u64()
+            Option.Some(off)
+        } else {
+            Option.None
+        }
+        let attn_res_q_off = fp16
+        fp16 = fp16 + h.d_model.to_u64()
+        let mhc_p_off = fp16
+        fp16 = fp16 + 1u64
+        let mhc_in_off = fp16
+        fp16 = fp16 + 2u64
+        let mhc_out_off = fp16
+        fp16 = fp16 + 2u64
+
+        passes.push(QuipPassLayout {
+            norm1_off: norm1_off,
+            norm2_off: norm2_off,
+            q_norm_off: q_norm_off,
+            k_norm_off: k_norm_off,
+            loop_bias_off: loop_bias_off,
+            attn_res_q_off: attn_res_q_off,
+            mhc_p_off: mhc_p_off,
+            mhc_in_off: mhc_in_off,
+            mhc_out_off: mhc_out_off,
+            kda_slot: ks,
+            gqa_slot: gs,
+        })
+        p = p + 1u32
+    }
+    let final_norm_off = fp16
+    fp16 = fp16 + h.d_model.to_u64()
+
+    ComputedLayout {
+        emb_blk: emb_blk,
+        emb_proj_blk: emb_proj_blk,
+        final_norm_off: final_norm_off,
+        layers: move layers,
+        passes: move passes,
+        exp_blks: blk,
+        exp_fp16: fp16,
+    }
+}
+
+/// Load and validate a `.qbin` model from a raw byte slice.
+pub fn load_from_bytes(bytes: [u8]) -> QuipModel fails { LoadError } {
+    let r = std.bytes.Reader.new(bytes)
+    let header = parse_header(mut r)?
+    let layout = compute_layout(header)
+
+    if header.n_mxfp4_blocks.to_u64() != layout.exp_blks
+        || header.n_fp16_params.to_u64() != layout.exp_fp16
+    {
+        fail LoadError.LayoutMismatch {
+            expected_blocks: layout.exp_blks,
+            expected_fp16: layout.exp_fp16,
+            actual_blocks: header.n_mxfp4_blocks.to_u64(),
+            actual_fp16: header.n_fp16_params.to_u64(),
+        }
+    }
+
+    let n_blks = header.n_mxfp4_blocks.to_u64()
+    let n_fp16 = header.n_fp16_params.to_u64()
+    let vocab_size = header.vocab_size.to_u64()
+    let blob_len = header.vocab_blob_bytes.to_u64()
+    let n_merges = header.n_merges.to_u64()
+
+    let .Some(nib_slice) = r.take(n_blks * 16u64) else {
+        fail LoadError.Truncated { section: "mxfp4_nib" }
+    }
+    let mxfp4_nib = std.slice.to_vec(nib_slice)
+
+    let .Some(exp_slice) = r.take(n_blks) else {
+        fail LoadError.Truncated { section: "mxfp4_exp" }
+    }
+    let mxfp4_exp = std.Vec.with_capacity<i8>(n_blks)
+    let i = 0u64
+    while i < n_blks {
+        mxfp4_exp.push(exp_slice[i].to_i8())
+        i = i + 1u64
+    }
+
+    let fp32_params = std.Vec.with_capacity<f32>(n_fp16)
+    i = 0u64
+    while i < n_fp16 {
+        let bits = read_u16_req(mut r, "fp16_params")?
+        fp32_params.push(fp16_to_f32(bits))
+        i = i + 1u64
+    }
+
+    let .Some(blob_slice) = r.take(blob_len) else {
+        fail LoadError.Truncated { section: "vocab_blob" }
+    }
+    let vocab_blob = std.slice.to_vec(blob_slice)
+
+    let vocab_off = std.Vec.with_capacity<u32>(vocab_size)
+    i = 0u64
+    while i < vocab_size {
+        vocab_off.push(read_u32_req(mut r, "vocab_off")?)
+        i = i + 1u64
+    }
+
+    let vocab_len = std.Vec.with_capacity<u16>(vocab_size)
+    i = 0u64
+    while i < vocab_size {
+        vocab_len.push(read_u16_req(mut r, "vocab_len")?)
+        i = i + 1u64
+    }
+
+    let byte_to_tok: [i16; 128] = [0i16; 128]
+    i = 0u64
+    while i < 128u64 {
+        byte_to_tok[i] = read_i16_req(mut r, "byte_to_tok")?
+        i = i + 1u64
+    }
+
+    let merge_lookup = std.Map.with_capacity<u32, MergeEntry>(n_merges)
+    let vocab_limit = header.vocab_size
+    i = 0u64
+    while i < n_merges {
+        let a = read_u16_req(mut r, "bpe_merges")?
+        let b = read_u16_req(mut r, "bpe_merges")?
+        let m = read_u16_req(mut r, "bpe_merges")?
+        if a.to_u32() >= vocab_limit || b.to_u32() >= vocab_limit || m.to_u32() >= vocab_limit {
+            fail LoadError.MergeOutOfBounds { rank: i }
+        }
+        let key = (a.to_u32() << 16u32) | b.to_u32()
+        if !merge_lookup.contains(key) {
+            merge_lookup.insert(key, MergeEntry { rank: i.to_u32(), merged: m })
+        }
+        i = i + 1u64
+    }
+
+    if !r.is_empty() {
+        fail LoadError.TrailingBytes
+    }
+
+    let blob_u64 = header.vocab_blob_bytes.to_u64()
+    i = 0u64
+    while i < vocab_size {
+        if vocab_off[i].to_u64() + vocab_len[i].to_u64() > blob_u64 {
+            fail LoadError.VocabOutOfBounds { token_id: i }
+        }
+        i = i + 1u64
+    }
+
+    let vocab_i32 = header.vocab_size.to_i32()
+    i = 0u64
+    while i < 128u64 {
+        let tid = byte_to_tok[i]
+        if tid.to_i32() < -1i32 || tid.to_i32() >= vocab_i32 {
+            fail LoadError.ByteMapOutOfBounds { byte_val: i, tok_id: tid }
+        }
+        i = i + 1u64
+    }
+
+    QuipModel {
+        header: header,
+        mxfp4_nib: move mxfp4_nib,
+        mxfp4_exp: move mxfp4_exp,
+        fp32_params: move fp32_params,
+        vocab_blob: move vocab_blob,
+        vocab_off: move vocab_off,
+        vocab_len: move vocab_len,
+        byte_to_tok: byte_to_tok,
+        merge_lookup: move merge_lookup,
+        emb_blk: layout.emb_blk,
+        emb_proj_blk: layout.emb_proj_blk,
+        final_norm_off: layout.final_norm_off,
+        layers: move layout.layers,
+        passes: move layout.passes,
+    }
+}
+
+/// Load and validate a `.qbin` model from disk.
+pub fn load_model(path: str) -> QuipModel needs { std.sys.Fs } fails { LoadError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail LoadError.Io { msg: "could not read $path" },
+    }
+    load_from_bytes(raw.view_of())?
+}
+
+/// Return raw byte slice of a token piece in the model vocabulary blob.
+pub fn model_token_bytes(model: QuipModel, tok_id: u64) -> [u8] from { model } {
+    if tok_id >= model.header.vocab_size.to_u64() {
+        return model.vocab_blob.view_of()[0u64..0u64]
+    }
+    let off = model.vocab_off[tok_id].to_u64()
+    let len = model.vocab_len[tok_id].to_u64()
+    model.vocab_blob.view_of()[off..off + len]
+}
