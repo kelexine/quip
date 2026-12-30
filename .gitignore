@@ -16,6 +16,8 @@ c_engine/libquip.a
 c_engine/quip
 c_engine/test_c
 rust_engine/target/
+blood_engine/quip
+blood_engine/.blood/
 perf.data*
 *.profraw
 *.profdata
