@@ -703,6 +703,8 @@ EXTRA_TIME_REQUESTS: tuple[str, ...] = (
     "what is the clock", "how late is it", "is it late", "what's the hour", "can i get the time",
     "can you check the time", "could you tell me the time", "what time is it please",
     "quick time check", "current time please", "clock", "time", "the clock", "what's the clock",
+    "whats the tim", "check the wall clock", "what's on the clock", "what o'clock is it",
+    "read the clock", "what's the hour on your watch?", "local time check right now",
 )
 EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "timer {dur}", "set timer {dur}", "set a {dur} timer", "put a timer on for {dur}",
@@ -715,7 +717,9 @@ EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "start a countdown of {dur}", "my eggs need {dur}, time it",
     "hey quip, {dur} on the clock", "let me know when the timer for {dur} ends",
     "put {dur} on the clock", "remind me in {dur} to check the oven",
-    "i need a {dur} timer",
+    "i need a {dur} timer", "buzz me after {dur}", "nudge me once {dur} pass",
+    "give me a heads up in {dur}", "hold a stopwatch for {dur}", "ring the bell after {dur}",
+    "pop a {dur} timer on",
 )
 
 # Hard negatives: numbers, durations, time idioms, and wall-clock alarms that must NOT call tools.
@@ -732,6 +736,8 @@ STRESS_NUM_CHAT_TEMPLATES: tuple[str, ...] = (
     "i have {n} cats and {m} dogs", "my pin is {pin}",
     "call me on {n}-{m}", "i scored {n} out of {m} today",
     "there are {n} days until my exam",
+    "compare windows {n} and linux {m}", "my router ip is 192.168.{n}.{m}",
+    "port {n}080 is already in use", "explain http {n}04 errors",
 )
 
 NUM_CHAT_TEMPLATES: tuple[str, ...] = (
@@ -834,7 +840,24 @@ NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
     "cancel the {n} minute timer", "stop the timer", "never mind the {n} minute timer",
     "i waited {n} minutes for the bus", "the movie was {n} hours long",
     "it took me {n} seconds to solve that", "no timer for {n} minutes",
-    "i have been waiting {n} minutes already",
+    "i have been waiting {n} minutes already", "she spent {n} minutes on hold",
+    "my flight leaves in {n} hours", "forget the {n} minute countdown",
+    "do not buzz me in {n} minutes", "why are there 60 seconds in a minute?",
+    "how many hours are in a week?", "what time does the store open?",
+)
+
+OOD_MATH_TEMPLATES: tuple[str, ...] = (
+    "what is {n} to the power of {m}?", "what is the square root of {n}?",
+    "solve x + {n} = {m}", "is {n} a prime number?", "what is the factorial of {m}?",
+    "compute sin({n})", "what is log10({n}00)?", "convert {n} fahrenheit to celsius",
+    "what is {n} in binary?",
+)
+
+OOD_MATH_REPLIES: tuple[str, ...] = (
+    "Outside my calculator. I only do +, -, *, and /.",
+    "Too fancy for my four-function calculator. Try basic arithmetic.",
+    "I do +, -, *, and /. Exponents, roots, and algebra are above my budget.",
+    "Out of scope. Give me basic arithmetic, the time, or a timer.",
 )
 
 NEGATED_COMPOUND_TIMER_TEMPLATES: tuple[str, ...] = (

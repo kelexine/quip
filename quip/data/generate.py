@@ -43,6 +43,8 @@ WORD_TIMERS: tuple[tuple[str, str, int], ...] = (
     ("two and a half minutes", "2m30s", 150),
     ("2.5 minutes", "2m30s", 150),
     ("a couple of minutes", "2m", 120),
+    ("a couple hours", "2h", 7200),
+    ("a couple of hours", "2h", 7200),
     ("a minute", "1m", 60),
     ("one minute", "1m", 60),
     ("two minutes", "2m", 120),
@@ -258,12 +260,12 @@ def _pick_decimal_operand(rng: random.Random) -> str:
 
 
 def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
-    """Generate a 3- or 4-operand precedence/parenthesized expression (compact or spaced)."""
+    """Generate a 3- to 5-operand precedence/parenthesized expression (compact or spaced)."""
     a, b, c = _pick_operand(rng, 2), _pick_operand(rng, 2), _pick_operand(rng, 2)
     op1, op2 = rng.choice(("+", "-")), rng.choice(("*", "/"))
     b = rng.randint(2, 9) if (op2 == "/" and b == 0) else b
     c = rng.randint(2, 9) if (op2 == "/" and c == 0) else c
-    pattern = rng.randint(0, 8)
+    pattern = rng.randint(0, 14)
     if pattern == 0:
         expr, spaced = f"{a}{op1}{b}{op2}{c}", f"{a} {op1} {b} {op2} {c}"
     elif pattern == 1:
@@ -285,6 +287,30 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     elif pattern == 7:
         pa, pb, pc, pd = rng.randint(2, 99), rng.randint(2, 99), rng.randint(2, 12), rng.randint(2, 12)
         expr, spaced = f"{pa}*{pb}+{pc}*{pd}", f"{pa}*{pb} + {pc}*{pd}"
+    elif pattern == 8:
+        pa, pb, pc, pd = rng.randint(2, 40), rng.randint(2, 40), rng.randint(2, 9), rng.randint(2, 40)
+        expr, spaced = f"(({pa}+{pb})*{pc})-{pd}", f"(({pa} + {pb}) * {pc}) - {pd}"
+    elif pattern == 9:
+        pa, pb, pc, pd = rng.randint(30, 120), rng.randint(2, 29), rng.randint(2, 9), rng.randint(2, 9)
+        expr, spaced = f"({pa}-{pb})/({pc}*{pd})", f"({pa} - {pb}) / ({pc} * {pd})"
+    elif pattern == 10:
+        pa, pb, pc, pd = rng.randint(5, 50), rng.randint(5, 50), rng.randint(10, 30), rng.randint(2, 9)
+        expr, spaced = f"({pa}+{pb})*({pc}-{pd})", f"({pa} + {pb}) * ({pc} - {pd})"
+    elif pattern == 11:
+        pa, pb, pc, pd, pe = (
+            rng.randint(10, 50), rng.randint(2, 9), rng.randint(2, 9),
+            rng.randint(2, 9), rng.randint(2, 9),
+        )
+        expr, spaced = f"{pa}-{pb}*{pc}+{pd}*{pe}", f"{pa} - {pb} * {pc} + {pd} * {pe}"
+    elif pattern == 12:
+        pa, pb, pc, pd, pe = (
+            rng.randint(2, 12), rng.randint(2, 12), rng.randint(2, 12),
+            rng.randint(4, 40), rng.randint(2, 9),
+        )
+        expr, spaced = f"{pa}*({pb}+{pc})-{pd}/{pe}", f"{pa} * ({pb} + {pc}) - {pd} / {pe}"
+    elif pattern == 13:
+        pa, pb, pc, pd = rng.randint(20, 99), rng.randint(2, 19), rng.randint(2, 9), rng.randint(2, 15)
+        expr, spaced = f"(({pa}-{pb})/{pc})*{pd}", f"(({pa} - {pb}) / {pc}) * {pd}"
     else:
         pa, pb, pc, pd = rng.randint(2, 9), rng.randint(1, 9), rng.randint(2, 9), rng.randint(2, 9)
         if rng.random() < 0.25:
@@ -294,7 +320,7 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     shown = expr if rng.random() < 0.50 else spaced
     ask = rng.choice((
         f"what is {shown}?", f"what's {shown}?", f"compute {shown}",
-        f"calculate {shown}", f"solve {shown}", shown,
+        f"calculate {shown}", f"solve {shown}", f"evaluate {shown}", shown,
     ))
     return ask, expr
 
@@ -342,9 +368,9 @@ def _make_scaled_calc(rng: random.Random, op: str) -> tuple[str, str]:
 def _make_special_calc(rng: random.Random) -> tuple[str, str]:
     """Generate verbal two-step, percent, comma/currency, spoken-negative, unary, and word-problem calc."""
     roll = rng.random()
-    if roll < 0.26:
+    if roll < 0.28:
         a, b, c = rng.randint(2, 99), rng.randint(2, 99), rng.randint(2, 12)
-        mode = rng.randrange(3)
+        mode = rng.randrange(8)
         if mode == 0:
             ask = rng.choice((
                 f"add {a} and {b} then multiply by {c}",
@@ -358,25 +384,41 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
                 f"{a} times {b}, then take away {c}",
             ))
             return ask, f"{a}*{b}-{c}"
-        return f"subtract {c} from {a} then divide by {b}", f"({a}-{c})/{b}"
-    if roll < 0.42:
-        p = rng.choice((5, 10, 15, 20, 25, 50, 75))
+        if mode == 2:
+            return f"subtract {c} from {a} then divide by {b}", f"({a}-{c})/{b}"
+        if mode == 3:
+            return f"double {a} and then add {b}", f"{a}*2+{b}"
+        if mode == 4:
+            return f"triple {a} then subtract {b}", f"{a}*3-{b}"
+        if mode == 5:
+            return f"{a} plus {b}, all divided by {c}", f"({a}+{b})/{c}"
+        if mode == 6:
+            return f"start with {a}, subtract {b}, then subtract {c}", f"{a}-{b}-{c}"
+        return f"first multiply {a} by {b}, then divide by {c}", f"{a}*{b}/{c}"
+    if roll < 0.44:
+        p = rng.choice(("2.5", "5", "7.5", "10", "12.5", "15", "20", "25", "50", "75"))
         a = rng.randint(20, 2000)
-        ask = rng.choice((f"what is {p}% of {a}", f"what's {p}% of {a}?", f"{p} percent of {a}"))
+        ask = rng.choice((
+            f"what is {p}% of {a}", f"what's {p}% of {a}?",
+            f"{p} percent of {a}", f"find {p}% of {a}",
+        ))
         return ask, f"{p}*{a}/100"
     if roll < 0.56:
         a, b = rng.randint(1000, 99999), rng.randint(1000, 9999)
+        if rng.random() < 0.30:
+            ca, cb = f"{a:,}.{rng.choice(('25', '50', '75'))}", f"{b:,}.{rng.choice(('25', '50', '75'))}"
+            return f"combine ${ca} with ${cb}", f"{ca.replace(',', '')}+{cb.replace(',', '')}"
         ask = rng.choice((
             f"{a:,} + {b:,}", f"what is ${a} plus ${b}", f"what is ${a:,} plus ${b:,}?",
         ))
         return ask, f"{a}+{b}"
-    if roll < 0.70:
+    if roll < 0.68:
         a, b = rng.randint(10, 999), rng.randint(2, 99)
         if rng.random() < 0.5:
             return f"what is negative {a} plus {b}", f"-{a}+{b}"
         ask = rng.choice((f"{a} minus negative {b}", f"{a} - -{b}"))
         return ask, f"{a}+{b}"
-    if roll < 0.85:
+    if roll < 0.80:
         a = rng.randint(4, 999)
         ask, expr = rng.choice((
             (f"what is {a} squared", f"{a}*{a}"),
@@ -393,6 +435,12 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
         (f"I had {a} dollars and spent {b}, what remains?", f"{a}-{b}"),
         (f"{a} boxes with {b} pens each, how many pens?", f"{a}*{b}"),
         (f"{a} tickets at {b} dollars each, total cost?", f"{a}*{b}"),
+        (f"a train travels {a} miles per hour for {b} hours, how far?", f"{a}*{b}"),
+        (f"dinner came to {a} dollars for {b} friends, how much each?", f"{a}/{b}"),
+        (f"started with {a} pages and read {b}, how many pages left?", f"{a}-{b}"),
+        (f"working {b} hours at {a} dollars an hour earns how much?", f"{a}*{b}"),
+        (f"rent is {a} and utilities are {b}, what is the monthly total?", f"{a}+{b}"),
+        (f"a jacket listed at {a} dollars gets a {b} dollar discount, final price?", f"{a}-{b}"),
     ))
 
 
@@ -476,6 +524,7 @@ def _compound_duration(rng: random.Random) -> tuple[str, str, int]:
         hu = "hour" if h == 1 else "hours"
         dur = rng.choice((
             f"{h} {hu} and {m} minutes", f"{h} {hu} {m} minutes",
+            f"{m} minutes and {h} {hu}",
             f"{h} hr {m} min", f"{h}h{m}m",
         ))
         return dur, f"{h}h{m}m", h * 3600 + m * 60
@@ -483,7 +532,8 @@ def _compound_duration(rng: random.Random) -> tuple[str, str, int]:
         m, s = rng.randint(2, 30), rng.randint(5, 55)
         dur = rng.choice((
             f"{m} minutes {s} seconds", f"{m} minutes and {s} seconds",
-            f"{m} min {s} sec", f"{m}m{s}s",
+            f"{s} seconds and {m} minutes",
+            f"{m} min {s} sec", f"{m} mins {s} secs", f"{m}m{s}s",
         ))
         return dur, f"{m}m{s}s", m * 60 + s
     h = 1 if rng.random() < 0.60 else rng.randint(2, 12)
@@ -539,6 +589,9 @@ def _make_timer_turn(rng: random.Random) -> str:
             short = {"s": "sec", "m": "min", "h": "hr"}[code]
             unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
             dur = f"{n} {unit}"
+        elif abbr < 0.62:
+            dur = f"{n}-{base}"
+            template = rng.choice(("i need a {dur} timer", "set a {dur} timer", "pop a {dur} timer on", "need a {dur} countdown"))
         else:
             singular_p = (
                 LONG_HOUR_SINGULAR_P if code == "h" and n > 24 else DEFAULT_HOUR_SINGULAR_P
@@ -625,7 +678,10 @@ def _make_hard_negative_turn(rng: random.Random) -> str:
     if roll < 0.86:
         ask = rng.choice(banter.INCOMPLETE_MATH_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.INCOMPLETE_MATH_REPLIES)}"
-    if roll < 0.91:
+    if roll < 0.92:
+        ask = rng.choice(banter.OOD_MATH_TEMPLATES).format(n=rng.randint(2, 200), m=rng.randint(2, 12))
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.OOD_MATH_REPLIES)}"
+    if roll < 0.96:
         ask = rng.choice(banter.WALLET_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALLET_REPLIES)}"
     ask = rng.choice(banter.ANSI_ESCAPE_ASKS)

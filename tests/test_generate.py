@@ -176,6 +176,26 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
     assert incomplete_math and all("<|t|>" not in t for t in incomplete_math), (
         "incomplete math prompts must not call tools"
     )
+    ood_math = [
+        t for t in turns
+        if re.search(
+            r"(?:to the power of|square root of|solve x \+|prime number|factorial of|log10\(|in binary)",
+            t.split("<|a|>")[0], re.I,
+        )
+    ]
+    assert ood_math and all("<|t|>" not in t for t in ood_math), "OOD math traps must not call tools"
+    assert re.search(r"<\|u\|>[^<]*\b\d+-(?:second|minute|hour)\b[^<]*<\|a\|><\|t\|>timer ", joined, re.I), (
+        "expected hyphenated timer prompts"
+    )
+    assert re.search(r"<\|t\|>calc \(\(\d+[+-]\d+\)[*/]\d+\)", joined), (
+        "expected nested parenthesized calc expressions"
+    )
+    assert re.search(r"<\|u\|>[^<]*\b\d+\.\d+%[^<]*<\|a\|><\|t\|>calc \d+\.\d+\*\d+/100", joined), (
+        "expected decimal percentage calc prompts"
+    )
+    assert re.search(r"<\|u\|>[^<]*whats the tim\b[^<]*<\|a\|><\|t\|>time<\|r\|>", joined, re.I), (
+        "expected 'whats the tim' clock phrasing"
+    )
 
     # Every generated tool call must pass the engine-side number-grounding guard
     from quip.tools import parse_call, tool_args_grounded
