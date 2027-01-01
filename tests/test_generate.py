@@ -179,11 +179,20 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
     ood_math = [
         t for t in turns
         if re.search(
-            r"(?:to the power of|square root of|solve x \+|prime number|factorial of|log10\(|in binary)",
+            r"(?:to the power of|square root of|solve x \+|prime number|factorial of|log10\(|in binary"
+            r"|\bmod\b|\bmodulo\b|\^\d|\*\*\d|\bgcd of\b|\blcm of\b)",
             t.split("<|a|>")[0], re.I,
         )
     ]
     assert ood_math and all("<|t|>" not in t for t in ood_math), "OOD math traps must not call tools"
+    assert re.search(r"<\|t\|>calc \d+/\d+/\d+<\|r\|>", joined), "expected chained division a/b/c"
+    assert re.search(r"<\|u\|>[^<]*\b(?:mod|modulo)\b[^<]*<\|a\|>(?!<\|t\|>)", joined, re.I), (
+        "expected modulo OOD abstention"
+    )
+    assert re.search(
+        r"<\|u\|>[^<]*(?:the call lasted|that drive took|the lecture ran|my nap lasted)[^<]*<\|a\|>(?!<\|t\|>)",
+        joined, re.I,
+    ), "expected narrative-duration abstention"
     assert re.search(r"<\|u\|>[^<]*\b\d+-(?:second|minute|hour)\b[^<]*<\|a\|><\|t\|>timer ", joined, re.I), (
         "expected hyphenated timer prompts"
     )

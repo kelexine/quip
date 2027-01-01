@@ -206,8 +206,8 @@ OPERAND_MAX_DIGITS = 10
 ROUND_OPERAND_P = 0.20  # trailing-zero operands (90000) are where tiny models drop digits
 NEGATIVE_OPERAND_P = 0.15
 DECIMAL_OPERAND_P = 0.14  # decimal literal inputs (3.5, 10.25, 0.5) matching rational calc
-CALC_PREFIX_WRAP_P = 0.12  # conversational prefixes like "yes, multiply 60000 by 60000"
-CALC_OP_TYPO_P = 0.08
+CALC_PREFIX_WRAP_P = 0.14  # conversational prefixes like "yes, multiply 60000 by 60000"
+CALC_OP_TYPO_P = 0.10
 TIMER_MAX_SECS = 120
 TIMER_MAX_MINS = 120
 TIMER_MAX_HOURS = 120
@@ -217,17 +217,18 @@ DEFAULT_HOUR_SINGULAR_P = 0.15
 UNIT_TYPO_P = 0.14
 HARD_NEG_CHAT_P = 0.14
 
-CALC_PREFIX_WRAPPERS = ("yes, ", "ok, ", "okay, ", "hey, ", "sure, ", "actually, ", "please ")
+CALC_PREFIX_WRAPPERS = ("yes, ", "ok, ", "okay, ", "hey, ", "sure, ", "actually, ", "please ", "alright, ", "quick one, ")
 CALC_OP_TYPOS: dict[str, tuple[str, ...]] = {
-    "+": ("plsu", "puls", "pluss"),
-    "-": ("mnius", "minsu", "minuss"),
-    "*": ("tiems", "tims", "muliplied by", "mutiplied by"),
-    "/": ("devided by", "devided bt", "divded by", "divided bt"),
+    "+": ("plsu", "puls", "pluss", "plis", "addd"),
+    "-": ("mnius", "minsu", "minuss", "minues"),
+    "*": ("tiems", "tims", "tmes", "muliplied by", "mutiplied by"),
+    "/": ("devided by", "devided bt", "divded by", "divided bt", "divied by"),
 }
 CALC_PREFIX_TYPOS: dict[str, tuple[str, ...]] = {
-    "-": ("subtrat {b} from {a}",),
-    "*": ("mutiply {a} by {b}",),
-    "/": ("devide {a} by {b}",),
+    "+": ("addd {a} and {b}",),
+    "-": ("subtrat {b} from {a}", "subtrac {b} from {a}"),
+    "*": ("mutiply {a} by {b}", "mulitply {a} by {b}"),
+    "/": ("devide {a} by {b}", "divdie {a} by {b}"),
 }
 TIMER_UNIT_TYPOS: dict[str, tuple[str, ...]] = {
     "s": ("secnds", "seonds", "secconds"),
@@ -260,12 +261,12 @@ def _pick_decimal_operand(rng: random.Random) -> str:
 
 
 def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
-    """Generate a 3- to 5-operand precedence/parenthesized expression (compact or spaced)."""
+    """Generate a 3- to 5-operand precedence/parenthesized or chained expression."""
     a, b, c = _pick_operand(rng, 2), _pick_operand(rng, 2), _pick_operand(rng, 2)
     op1, op2 = rng.choice(("+", "-")), rng.choice(("*", "/"))
     b = rng.randint(2, 9) if (op2 == "/" and b == 0) else b
     c = rng.randint(2, 9) if (op2 == "/" and c == 0) else c
-    pattern = rng.randint(0, 14)
+    pattern = rng.randint(0, 21)
     if pattern == 0:
         expr, spaced = f"{a}{op1}{b}{op2}{c}", f"{a} {op1} {b} {op2} {c}"
     elif pattern == 1:
@@ -311,6 +312,27 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     elif pattern == 13:
         pa, pb, pc, pd = rng.randint(20, 99), rng.randint(2, 19), rng.randint(2, 9), rng.randint(2, 15)
         expr, spaced = f"(({pa}-{pb})/{pc})*{pd}", f"(({pa} - {pb}) / {pc}) * {pd}"
+    elif pattern == 14:
+        pa, pb, pc = rng.randint(20, 400), rng.randint(2, 12), rng.randint(2, 9)
+        expr, spaced = f"{pa}/{pb}/{pc}", f"{pa} / {pb} / {pc}"
+    elif pattern == 15:
+        pa, pb, pc = rng.randint(40, 200), rng.randint(5, 30), rng.randint(2, 25)
+        expr, spaced = f"{pa}-{pb}-{pc}", f"{pa} - {pb} - {pc}"
+    elif pattern == 16:
+        pa, pb, pc = rng.randint(2, 99), rng.randint(2, 99), rng.randint(2, 99)
+        expr, spaced = f"{pa}+{pb}+{pc}", f"{pa} + {pb} + {pc}"
+    elif pattern == 17:
+        pa, pb, pc = rng.randint(2, 20), rng.randint(2, 20), rng.randint(2, 12)
+        expr, spaced = f"{pa}*{pb}*{pc}", f"{pa} * {pb} * {pc}"
+    elif pattern == 18:
+        pa, pb, pc, pd = rng.randint(2, 15), rng.randint(3, 40), rng.randint(3, 40), rng.randint(5, 80)
+        expr, spaced = f"{pa}*({pb}+{pc})-{pd}", f"{pa} * ({pb} + {pc}) - {pd}"
+    elif pattern == 19:
+        pa, pb, pc, pd = rng.randint(2, 15), rng.randint(20, 60), rng.randint(2, 19), rng.randint(5, 50)
+        expr, spaced = f"{pa}*({pb}-{pc})+{pd}", f"{pa} * ({pb} - {pc}) + {pd}"
+    elif pattern == 20:
+        pa, pb, pc, pd = rng.randint(20, 300), rng.randint(5, 80), rng.randint(2, 12), rng.randint(5, 60)
+        expr, spaced = f"{pa}+{pb}*{pc}-{pd}", f"{pa} + {pb} * {pc} - {pd}"
     else:
         pa, pb, pc, pd = rng.randint(2, 9), rng.randint(1, 9), rng.randint(2, 9), rng.randint(2, 9)
         if rng.random() < 0.25:
@@ -368,9 +390,9 @@ def _make_scaled_calc(rng: random.Random, op: str) -> tuple[str, str]:
 def _make_special_calc(rng: random.Random) -> tuple[str, str]:
     """Generate verbal two-step, percent, comma/currency, spoken-negative, unary, and word-problem calc."""
     roll = rng.random()
-    if roll < 0.28:
+    if roll < 0.30:
         a, b, c = rng.randint(2, 99), rng.randint(2, 99), rng.randint(2, 12)
-        mode = rng.randrange(8)
+        mode = rng.randrange(11)
         if mode == 0:
             ask = rng.choice((
                 f"add {a} and {b} then multiply by {c}",
@@ -394,7 +416,13 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
             return f"{a} plus {b}, all divided by {c}", f"({a}+{b})/{c}"
         if mode == 6:
             return f"start with {a}, subtract {b}, then subtract {c}", f"{a}-{b}-{c}"
-        return f"first multiply {a} by {b}, then divide by {c}", f"{a}*{b}/{c}"
+        if mode == 7:
+            return f"first multiply {a} by {b}, then divide by {c}", f"{a}*{b}/{c}"
+        if mode == 8:
+            return f"take {a}, add {b}, then divide by {c}", f"({a}+{b})/{c}"
+        if mode == 9:
+            return f"multiply {a} and {b}, then add {c}", f"{a}*{b}+{c}"
+        return f"half of {a}, then add {b}", f"{a}/2+{b}"
     if roll < 0.44:
         p = rng.choice(("2.5", "5", "7.5", "10", "12.5", "15", "20", "25", "50", "75"))
         a = rng.randint(20, 2000)
@@ -414,10 +442,17 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
         return ask, f"{a}+{b}"
     if roll < 0.68:
         a, b = rng.randint(10, 999), rng.randint(2, 99)
-        if rng.random() < 0.5:
+        neg_mode = rng.randrange(5)
+        if neg_mode == 0:
             return f"what is negative {a} plus {b}", f"-{a}+{b}"
-        ask = rng.choice((f"{a} minus negative {b}", f"{a} - -{b}"))
-        return ask, f"{a}+{b}"
+        if neg_mode == 1:
+            ask = rng.choice((f"{a} minus negative {b}", f"{a} - -{b}"))
+            return ask, f"{a}+{b}"
+        if neg_mode == 2:
+            return f"negative {a} times {b}", f"-{a}*{b}"
+        if neg_mode == 3:
+            return f"negative {a} minus {b}", f"-{a}-{b}"
+        return f"what is {a} plus negative {b}", f"{a}+-{b}"
     if roll < 0.80:
         a = rng.randint(4, 999)
         ask, expr = rng.choice((
@@ -469,12 +504,17 @@ def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[st
 
 def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
     op = rng.choice(list(OP_WORDS))
-    if prev_val is not None and rng.random() < 0.65:
-        if len(prev_val) <= 12 and rng.random() < 0.18:
+    if prev_val is not None and rng.random() < 0.72:
+        if len(prev_val) <= 12 and rng.random() < 0.24:
             ask, expr = rng.choice((
                 ("double that", f"{prev_val}*2"),
+                ("double it", f"{prev_val}*2"),
+                ("twice that", f"{prev_val}*2"),
                 ("triple that", f"{prev_val}*3"),
                 ("half of that", f"{prev_val}/2"),
+                ("split it in half", f"{prev_val}/2"),
+                ("a quarter of that", f"{prev_val}/4"),
+                ("square that", f"{prev_val}*{prev_val}"),
             ))
         else:
             b_s = _pick_decimal_operand(rng) if rng.random() < 0.15 else str(
@@ -486,16 +526,21 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
             expr = f"{prev_val}{op}{b_s}"
     else:
         style = rng.random()
-        if style < 0.12:
+        if style < 0.015:
+            # Non-div-by-zero int64 overflow gives real training signal for calc_error replies.
+            big_a = rng.randint(2_000_000_000, 9_999_999_999)
+            big_b = rng.randint(2_000_000_000, 9_999_999_999)
+            ask, expr = f"what is {big_a} * {big_b}?", f"{big_a}*{big_b}"
+        elif style < 0.16:
             ask, expr = _make_multi_op_calc(rng)
-        elif style < 0.21:
+        elif style < 0.24:
             ask, expr = _make_word_calc(rng, op)
-        elif style < 0.30:
+        elif style < 0.32:
             ask, expr = _make_scaled_calc(rng, op)
-        elif style < 0.52:
+        elif style < 0.54:
             ask, expr = _make_special_calc(rng)
         else:
-            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.70)
+            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.72)
 
     call = Call("calc", expr)
     pool = persona.REPLIES["calc"]
@@ -739,7 +784,7 @@ def make_conversation(rng: random.Random, n_turns: int | None = None,
     prev_calc: str | None = None
     for i in range(turns):
         k = first_kind if i == 0 else None
-        if i > 0 and prev_calc is not None and rng.random() < 0.35:
+        if i > 0 and prev_calc is not None and rng.random() < 0.45:
             k = "calc"
         elif i > 0 and rng.random() < FOLLOWUP_P:
             k = "followup"

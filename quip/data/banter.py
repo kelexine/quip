@@ -719,7 +719,8 @@ EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "put {dur} on the clock", "remind me in {dur} to check the oven",
     "i need a {dur} timer", "buzz me after {dur}", "nudge me once {dur} pass",
     "give me a heads up in {dur}", "hold a stopwatch for {dur}", "ring the bell after {dur}",
-    "pop a {dur} timer on",
+    "pop a {dur} timer on", "ping my phone in {dur}", "sound an alert after {dur}",
+    "track {dur} for me", "keep tabs on {dur}", "let {dur} run on the timer",
 )
 
 # Hard negatives: numbers, durations, time idioms, and wall-clock alarms that must NOT call tools.
@@ -798,6 +799,9 @@ BARE_TIMER_ASKS: tuple[str, ...] = (
     "timer", "set a timer", "start a timer", "alarm", "set an alarm",
     "countdown", "set a countdown", "new timer", "timer please",
     "timer for minutes", "set a timer for minutes",
+    "timer minutes", "timer seconds", "timer hours",
+    "timer quip", "timer quip minutes", "timer quip munites",
+    "countdown minutes", "set a timer seconds", "alarm minutes",
 )
 
 BARE_TIMER_REPLIES: tuple[str, ...] = (
@@ -844,13 +848,19 @@ NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
     "my flight leaves in {n} hours", "forget the {n} minute countdown",
     "do not buzz me in {n} minutes", "why are there 60 seconds in a minute?",
     "how many hours are in a week?", "what time does the store open?",
+    "the call lasted {n} hours", "that drive took {n} minutes",
+    "the lecture ran for {n} hours", "my nap lasted {n} minutes",
+    "the podcast is {n} minutes long", "our standup took {n} minutes",
+    "the outage lasted {n} hours", "that compile took {n} seconds",
 )
 
 OOD_MATH_TEMPLATES: tuple[str, ...] = (
     "what is {n} to the power of {m}?", "what is the square root of {n}?",
     "solve x + {n} = {m}", "is {n} a prime number?", "what is the factorial of {m}?",
     "compute sin({n})", "what is log10({n}00)?", "convert {n} fahrenheit to celsius",
-    "what is {n} in binary?",
+    "what is {n} in binary?", "what is {n} mod {m}?", "compute {n} modulo {m}",
+    "remainder of {n} divided by {m}", "what is {n}^{m}?", "calculate {n}**{m}",
+    "gcd of {n} and {m}", "lcm of {n} and {m}",
 )
 
 OOD_MATH_REPLIES: tuple[str, ...] = (

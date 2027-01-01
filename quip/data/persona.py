@@ -53,6 +53,12 @@ CALC_INFIX = (
     "calc({a}{op}{b})",
     "calc({a} {op} {b})",
     "do {a} {op} {b}",
+    "what does {a} {w} {b} equal?",
+    "what does {a} {op} {b} come out to?",
+    "give me {a} {w} {b}",
+    "find {a} {w} {b}",
+    "help me compute {a} {w} {b}",
+    "run {a} {op} {b}",
 )
 
 # Prefix-verb math phrasings per operator (respecting exact operand order for "subtract B from A"!)
@@ -75,6 +81,9 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "bump {a} up by {b}",
         "how much do {a} and {b} come to together?",
         "stack {a} on top of {b}",
+        "put {a} and {b} together",
+        "tally {a} and {b}",
+        "what is {a} together with {b}?",
     ),
     "-": (
         "subtract {b} from {a}",
@@ -90,6 +99,9 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "what is the difference between {a} and {b}?",
         "minus {b} from {a}",
         "{a} reduced by {b}",
+        "remove {b} from {a}",
+        "pull {b} out of {a}",
+        "how much remains if {b} is removed from {a}?",
     ),
     "*": (
         "multiply {a} by {b}",
@@ -104,6 +116,8 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "what's the product of {a} and {b}?",
         "can you work out {a} groups of {b}",
         "{a} groups of {b}",
+        "{a} lots of {b}",
+        "what do {a} sets of {b} make?",
     ),
     "/": (
         "divide {a} by {b}",
@@ -112,6 +126,10 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "split {a} evenly across {b}",
         "split {a} into {b} equal parts",
         "{a} shared among {b} people",
+        "share {a} evenly among {b}",
+        "distribute {a} across {b} buckets",
+        "divide {a} among {b} people",
+        "how much per person if {a} is split {b} ways?",
         "how many times does {b} fit into {a}?",
         "ratio of {a} over {b}",
         "quotient of {a} and {b}",
@@ -121,10 +139,25 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
 
 # Multi-turn follow-up math templates referencing previous numeric result {prev} -> {a}={prev}
 CALC_FOLLOWUP: dict[str, tuple[str, ...]] = {
-    "+": ("now add {b}", "add {b} to that", "plus {b}", "and add {b}", "and plus {b}?", "bump that up by {b}"),
-    "-": ("now subtract {b}", "subtract {b} from that", "minus {b}", "take away {b}", "shave {b} off that"),
-    "*": ("multiply that by {b}", "now times {b}", "times {b}", "scale the result by {b}"),
-    "/": ("divide that by {b}", "now divide by {b}", "split that by {b}", "split the result across {b}"),
+    "+": (
+        "now add {b}", "add {b} to that", "plus {b}", "and add {b}", "and plus {b}?",
+        "bump that up by {b}", "ok add {b} to the answer", "then add {b} more",
+        "pile {b} onto the result", "increase it by {b}",
+    ),
+    "-": (
+        "now subtract {b}", "subtract {b} from that", "minus {b}", "take away {b}",
+        "shave {b} off that", "ok subtract {b} from it", "deduct {b} from that number",
+        "drop {b} from the result", "now remove {b}", "trim {b} off the answer",
+    ),
+    "*": (
+        "multiply that by {b}", "now times {b}", "times {b}", "scale the result by {b}",
+        "ok multiply it by {b}", "then multiply that number by {b}", "next times {b}",
+    ),
+    "/": (
+        "divide that by {b}", "now divide by {b}", "split that by {b}",
+        "split the result across {b}", "ok divide it by {b}", "share that answer among {b}",
+        "then over {b}",
+    ),
 }
 
 REQUESTS = {
