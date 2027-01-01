@@ -57,13 +57,17 @@ def main() -> None:
     ap.add_argument("--soda", type=int, default=800_000, help="0 disables")
     ap.add_argument("--curated", type=Path, nargs="*", default=[])
     ap.add_argument("--curated-repeat", type=int, default=1, help="oversample curated files")
+    ap.add_argument("--extra", type=Path, nargs="*", default=[], help="optional extra JSONL files (e.g. pretrain-only math)")
+    ap.add_argument("--extra-repeat", type=int, default=1, help="oversample --extra files on train split only")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
-    if min(args.synthetic, args.soda) < 0 or args.curated_repeat < 1:
-        ap.error("counts/weights must be non-negative and --curated-repeat at least 1")
+    if min(args.synthetic, args.soda) < 0 or args.curated_repeat < 1 or args.extra_repeat < 1:
+        ap.error("counts/weights must be non-negative and repeat counts at least 1")
 
     streams: list[tuple[str, Iterable[str]]] = []
     for path in args.curated:  # first, so they win deduplication
+        streams.append((path.name, sources.from_jsonl(path)))
+    for path in args.extra:
         streams.append((path.name, sources.from_jsonl(path)))
 
     if args.synthetic:
@@ -77,6 +81,11 @@ def main() -> None:
     )
     if extra_curated:
         stats["curated_extra_train"] = extra_curated
+    extra_train = _append_train_repeats(
+        args.out, [d for p in args.extra for d in sources.from_jsonl(p)], args.extra_repeat
+    )
+    if extra_train:
+        stats["extra_train_repeats"] = extra_train
     print(stats)
 
 

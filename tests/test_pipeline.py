@@ -300,3 +300,16 @@ def test_batched_from_rows_and_strided_sample_docs(tmp_path):
     assert len(sampled) == 10
     assert sampled[0] == "line-0" and sampled[-1] == "line-90"
     assert list(tokenizer.sample_docs(p, 0)) == [f"line-{i}" for i in range(100)]
+
+
+def test_bundled_pretrain_math_dataset():
+    from pathlib import Path
+
+    math_path = Path(__file__).resolve().parents[1] / "curated/pretrain_math.jsonl"
+    assert math_path.exists()
+    raw = math_path.read_text(encoding="ascii")
+    docs = list(from_jsonl(math_path))
+    assert len(docs) == 1000
+    assert len(docs) == len(set(docs)), "duplicate entries in curated/pretrain_math.jsonl"
+    assert all("<|t|>" not in d for d in docs), "pretrain_math.jsonl must stay tool-less (pretrain-only)"
+    assert raw.isascii()

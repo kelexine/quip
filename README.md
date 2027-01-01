@@ -56,7 +56,8 @@ make check && make test && make
 
 ```bash
 # 1. Pretrain corpus + tokenizer (set HF_TOKEN optionally for faster SODA downloads)
-python -m quip.data.build --out data --curated curated/quip_curated.jsonl --curated-repeat 2
+python -m quip.data.build --out data --curated curated/quip_curated.jsonl --curated-repeat 2 \
+    --extra curated/pretrain_math.jsonl --extra-repeat 5
 python -m quip.tokenizer --data data
 python -m quip.train --data data --out runs/pretrain --compile
 
@@ -99,7 +100,7 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
 - **Kernels:** Unpacks FP16 adapters/norms to FP32 at load, stores GQA KV caches head-major in contiguous FP32, and executes W4A8 MXFP4 matvecs and DeltaNet recurrences with AVX2+FMA (4-row fused kernel in Rust), AArch64 NEON, or portable scalar fallback.
 - **Repository layout:**
   - `quip/` — PyTorch training, data generation, evaluation, and `.qbin` exporter (`quip/model/vendor/` from USTM-1).
-  - `curated/` — Curated JSONL dialogue and tool-calling examples (8,977 rows), expanded reproducibly via `python -m quip.data.curated_expand` (`quip-expand-curated`).
+  - `curated/` — Curated JSONL dialogue and tool-calling examples (`quip_curated.jsonl`, 8,977 rows, expanded via `python -m quip.data.curated_expand`) plus pretrain-only basic math reasoning (`pretrain_math.jsonl`, 1,000 rows).
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
   - `blood_engine/` — Standalone native Blood inference engine and CLI.
