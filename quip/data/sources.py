@@ -25,13 +25,26 @@ def _resolve_hf_token(token: str | None = None) -> str | None:
 def soda_rows(token: str | None = None) -> Iterable[Mapping[str, object]]:
     from datasets import load_dataset  # heavy import, only needed for real builds
 
+    kwargs: dict[str, object] = {
+        "split": "train",
+        "streaming": True,
+        "columns": ["dialogue"],
+    }
     hf_token = _resolve_hf_token(token)
     if hf_token is not None:
-        return load_dataset("allenai/soda", split="train", streaming=True, token=hf_token)
-    return load_dataset("allenai/soda", split="train", streaming=True)
+        kwargs["token"] = hf_token
+    return load_dataset("allenai/soda", **kwargs)
 
 
-def from_rows(rows: Iterable[Mapping[str, object]]) -> Iterator[str]:
+def from_rows(rows: Iterable[Mapping[str, object]], batch_size: int = 4096) -> Iterator[str]:
+    batch_iter = getattr(rows, "iter", None)
+    if callable(batch_iter):
+        for batch in batch_iter(batch_size=batch_size):
+            for dialogue in batch.get("dialogue", ()):
+                doc = format_dialogue(dialogue)
+                if doc:
+                    yield doc
+        return
     for row in rows:
         doc = format_dialogue(row.get("dialogue"))
         if doc:

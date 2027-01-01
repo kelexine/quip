@@ -17,7 +17,7 @@ def merge(out: Path, streams: Iterable[tuple[str, Iterable[str]]]) -> dict[str, 
     out.mkdir(parents=True, exist_ok=True)
     seen: set[bytes] = set()
     stats: dict[str, int] = {}
-    files = {s: (out / f"{s}.txt.tmp").open("w", encoding="ascii", newline="\n")
+    files = {s: (out / f"{s}.txt.tmp").open("w", encoding="ascii", newline="\n", buffering=1 << 20)
              for s in ("train", "val")}
     try:
         for name, docs in streams:

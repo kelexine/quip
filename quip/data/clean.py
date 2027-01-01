@@ -9,14 +9,15 @@ from quip.tools import Call, format_call, parse_call
 
 _PUNCT = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
                         "\u2013": "-", "\u2014": "-", "\u2026": "..."})
+_CTRL = str.maketrans({i: " " for i in (*range(32), 127)})
 _BAD = re.compile(r"https?://|www\.|<\||<[^>]*>|```|\{|\}|\[person|@\w+", re.IGNORECASE)
-_SPACE = re.compile(r"\s+")
 
 
 def normalize(text: str) -> str:
-    text = unicodedata.normalize("NFKD", text.translate(_PUNCT))
-    text = text.encode("ascii", "ignore").decode()
-    return _SPACE.sub(" ", "".join(c if c.isprintable() else " " for c in text)).strip()
+    if not text.isascii():
+        text = unicodedata.normalize("NFKD", text.translate(_PUNCT))
+        text = text.encode("ascii", "ignore").decode("ascii")
+    return " ".join(text.translate(_CTRL).split())
 
 
 def _clean_text(raw: object) -> str | None:

@@ -11,7 +11,12 @@ from quip.tools import SPECIALS
 
 
 def test_cleaning():
+    from quip.data.clean import normalize
+
     assert format_dialogue(["Hi \u2019you\u2019", "Yo", "dangling"]) == "<|u|>Hi 'you'<|a|>Yo<|e|>"
+    assert normalize("hello\tworld\n\x00\x7f  foo") == "hello world foo"
+    assert normalize("\u2018hi\u2019 \u2014 caf\u00e9 \u2026") == "'hi' - cafe ..."
+    assert normalize("   \x01\x1f  ") == ""
     for bad in (None, [], ["one"], ["see http://x.y", "no"], ["<|t|>calc 1+1", "x"], [1, 2]):
         assert format_dialogue(bad) is None
 
@@ -84,9 +89,12 @@ def test_soda_rows_hf_token_and_anonymous_fallback(monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
 
-    # No token supplied -> anonymous fallback (no token kwarg passed)
+    # No token supplied -> anonymous fallback (no token kwarg passed) with dialogue column projection
     soda_rows()
-    assert calls[-1] == (("allenai/soda",), {"split": "train", "streaming": True})
+    assert calls[-1] == (
+        ("allenai/soda",),
+        {"split": "train", "streaming": True, "columns": ["dialogue"]},
+    )
 
     # Blank HF_TOKEN -> still falls back to anonymous
     monkeypatch.setenv("HF_TOKEN", "   ")
@@ -242,3 +250,22 @@ def test_encode_file_batches_match_per_line_encoding(tmp_path):
     ])
     assert count == len(reference)
     assert np.array_equal(np.fromfile(tmp_path / "a.bin", dtype="<u2"), reference)
+
+
+def test_batched_from_rows_and_strided_sample_docs(tmp_path):
+    class _BatchedDS:
+        def iter(self, batch_size: int = 2):
+            assert batch_size > 0
+            yield {"dialogue": [["Hi there", "Hey!"], ["bad http://x", "skip"], ["Yo", "Sup"]]}
+
+    assert list(from_rows(_BatchedDS())) == [
+        "<|u|>Hi there<|a|>Hey!<|e|>",
+        "<|u|>Yo<|a|>Sup<|e|>",
+    ]
+
+    p = tmp_path / "lines.txt"
+    p.write_text("".join(f"line-{i}\n" for i in range(100)), encoding="ascii")
+    sampled = list(tokenizer.sample_docs(p, 10))
+    assert len(sampled) == 10
+    assert sampled[0] == "line-0" and sampled[-1] == "line-90"
+    assert list(tokenizer.sample_docs(p, 0)) == [f"line-{i}" for i in range(100)]
