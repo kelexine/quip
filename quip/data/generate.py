@@ -362,6 +362,7 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
         f"calculate {shown}", f"solve {shown}", f"evaluate {shown}",
         f"math: {shown}", f"eval: {shown}", shown,
     ))
+    expr = expr.replace("+-", "-").replace("--", "+")
     return _wrap_calc(rng, ask), expr
 
 
@@ -472,7 +473,7 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
             return f"negative {a} times {b}", f"-{a}*{b}"
         if neg_mode == 3:
             return f"negative {a} minus {b}", f"-{a}-{b}"
-        return f"what is {a} plus negative {b}", f"{a}+-{b}"
+        return f"what is {a} plus negative {b}", f"{a}-{b}"
     if roll < 0.80:
         a = rng.randint(4, 999)
         ask, expr = rng.choice((
@@ -523,7 +524,9 @@ def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[st
     else:
         word = rng.choice(CALC_OP_TYPOS[op]) if rng.random() < CALC_OP_TYPO_P else rng.choice(OP_WORDS[op])
         ask = rng.choice(persona.CALC_INFIX).format(a=a_s, b=b_s, op=op, w=word)
-    return _wrap_calc(rng, ask), f"{a_s}{op}{b_s}"
+    expr = f"{a_s}{op}{b_s}".replace("+-", "-").replace("--", "+")
+    expr = expr.replace("+-", "-").replace("--", "+")
+    return _wrap_calc(rng, ask), expr
 
 
 def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
@@ -670,8 +673,10 @@ def _make_timer_turn(rng: random.Random) -> str:
     ask = template.format(dur=dur)
     prompt = _noisy(rng, _wrap(rng, ask)) if used_unit_typo else _ask(rng, ask)
     call = Call("timer", arg)
-    return (f"<|u|>{prompt}<|a|>{format_call(call)}"
-            f"<|r|>{secs}<|a|>{_reply(rng, _result_pool(rng, persona.timer_special(secs), 'timer'), r=secs)}")
+    reply_text = _reply(rng, _result_pool(rng, persona.timer_special(secs), "timer"), r=secs)
+    if secs == 1:
+        reply_text = reply_text.replace("1 seconds", "1 second")
+    return f"<|u|>{prompt}<|a|>{format_call(call)}<|r|>{secs}<|a|>{reply_text}"
 
 
 def _make_compound_turn(rng: random.Random) -> str:
@@ -771,7 +776,10 @@ def make_turn(rng: random.Random, kind: str | None = None,
         asks, answers = banter.FOLLOWUP
         return f"<|u|>{_ask(rng, rng.choice(asks))}<|a|>{_reply(rng, answers)}", None
     if kind == "ood":
-        ask = rng.choice(banter.OOD_FRAMES).format(topic=rng.choice(banter.OOD_TOPICS))
+        if rng.random() < 0.15:
+            ask = rng.choice(banter.OOD_FIXED_ASKS)
+        else:
+            ask = rng.choice(banter.OOD_FRAMES).format(topic=rng.choice(banter.OOD_TOPICS))
         return f"<|u|>{_ask(rng, ask)}<|a|>{_reply(rng, banter.OOD_REPLIES)}", None
     if kind == "compound":
         return _make_compound_turn(rng), None

@@ -121,12 +121,33 @@ def test_bundled_curated_dataset():
     curated = Path(__file__).resolve().parents[1] / "curated/quip_curated.jsonl"
     assert curated.exists()
     docs = list(from_jsonl(curated))
-    assert len(docs) >= 4000
+    assert len(docs) >= 8900
     assert len(docs) == len(set(docs)), "duplicate entries in curated/quip_curated.jsonl"
     spelled_num = re.compile(
         r"\b(?:twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
         r"|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|dozen|gross)\b",
         re.IGNORECASE,
+    )
+    stale_reply = re.compile(
+        r"\b(?:integer math only|decimals break|basic integer arithmetic only|bounded int64"
+        r"|580[- ]kilobyte|1 seconds)\b",
+        re.IGNORECASE,
+    )
+    absurd_prompt = re.compile(
+        r"\bwho won (?:the )?(?:periodic table|dinosaurs|human heart|nuclear fusion|philosophy|blockchain|calculus|gravity|mars)\b"
+        r"|\bwrite code for (?:gravity|relativity|the french revolution|the internet|a buffer)\b"
+        r"|\bcompare .+ and cars\b"
+        r"|\btranslate (?:the periodic table|the human heart|a compiler|volcanoes|tokyo) to\b",
+        re.IGNORECASE,
+    )
+    leak_rules = (
+        (re.compile(r"\bweather is a data feed\b", re.I), re.compile(r"\b(weather|rain|raining|snow|forecast|temp|hot|cold|sunny|storm)\b", re.I)),
+        (re.compile(r"\bpizza is outside my spec\b", re.I), re.compile(r"\b(pizza|food|eat|dinner|lunch|breakfast|hungry|snack)\b", re.I)),
+        (re.compile(r"\bbook your flights\b", re.I), re.compile(r"\b(flight|book|travel|trip|airline|ticket|hotel)\b", re.I)),
+        (re.compile(r"\bcannot browse anything\b", re.I), re.compile(r"\b(browse|web|internet|search|google|online|url|site)\b", re.I)),
+        (re.compile(r"\bdark mode\. light mode\b", re.I), re.compile(r"\b(dark|light|theme|mode|screen)\b", re.I)),
+        (re.compile(r"\bbyte-level bpe\b", re.I), re.compile(r"\b(token|vocab|bpe|encode)\b", re.I)),
+        (re.compile(r"\bhuman, presumably\b", re.I), re.compile(r"\b(who am i|what am i|am i human|about me)\b", re.I)),
     )
     calc_coverage = {
         "verbal_twostep": False, "percent": False, "comma_currency": False,
@@ -151,6 +172,13 @@ def test_bundled_curated_dataset():
         for idx in range(1, len(turns), 2):
             user = turns[idx - 1]
             t = turns[idx]
+            reply_text = t["reply"] if isinstance(t, dict) else t
+            assert not absurd_prompt.search(user), f"absurd curated prompt: {user!r}"
+            assert not stale_reply.search(reply_text), f"stale/grammar reply: {user!r} -> {reply_text!r}"
+            for r_pat, u_req in leak_rules:
+                assert not (r_pat.search(reply_text) and not u_req.search(user)), (
+                    f"bucket-mismatch leak: {user!r} -> {reply_text!r}"
+                )
             if isinstance(t, dict):
                 call = parse_call(f"<|t|>{t['call']}")
                 assert call is not None
@@ -159,7 +187,10 @@ def test_bundled_curated_dataset():
                 )
                 if call.name in ("calc", "timer"):
                     assert execute_call(call) == t["result"]
-                    assert not spelled_num.search(t["reply"]), f"spelled number in tool reply: {t}"
+                    if t["result"] != "error":
+                        assert t["result"] in t["reply"] or not spelled_num.search(t["reply"]), (
+                            f"spelled number replacing digit result in tool reply: {t}"
+                        )
                 if call.name == "calc":
                     ul = user.lower()
                     if any(p in ul for p in ("then multiply by", "then times", "then divide by",

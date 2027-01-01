@@ -204,6 +204,15 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
         r"<\|u\|>[^<]*(?:hold off on|avoid setting|no need for)[^<]*<\|a\|>(?!<\|t\|>)",
         joined, re.I,
     ), "expected expanded timer-negation abstention"
+    assert not re.search(r"\b(?:580[- ]kilobyte|1 seconds)\b", joined, re.I), (
+        "stale 580-kilobyte or '1 seconds' grammar leaked into synthetic data"
+    )
+    assert not re.search(
+        r"\b(?:who won (?:the )?(?:periodic table|dinosaurs|philosophy|calculus)"
+        r"|write code for (?:gravity|relativity)"
+        r"|compare .+ and cars)\b",
+        joined, re.I,
+    ), "absurd OOD slot combo leaked into synthetic data"
     assert re.search(r"<\|u\|>[^<]*\b\d+-(?:second|minute|hour)\b[^<]*<\|a\|><\|t\|>timer ", joined, re.I), (
         "expected hyphenated timer prompts"
     )
