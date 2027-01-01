@@ -798,9 +798,11 @@ def _make_name_arc(rng: random.Random) -> str:
     t1 = (f"<|u|>{_noisy(rng, rng.choice(banter.NAME_INTROS).format(name=name), allow_punct=True)}"
           f"<|a|>{rng.choice(banter.NAME_ACKS).format(name=name)}")
     parts = [t1]
-    if rng.random() < 0.55:
-        mid, _ = make_turn(rng, kind=rng.choice(("calc", "time", "timer", "chat")))
-        parts.append(mid)
+    if rng.random() < 0.70:
+        n_mid = 2 if rng.random() < 0.35 else 1
+        for _ in range(n_mid):
+            mid, _ = make_turn(rng, kind=rng.choice(("calc", "time", "timer", "chat")))
+            parts.append(mid)
     t_end = (f"<|u|>{_ask(rng, rng.choice(banter.NAME_ASKS))}"
              f"<|a|>{rng.choice(banter.NAME_RECALLS).format(name=name)}")
     parts.append(t_end)
@@ -840,10 +842,10 @@ def conversations(count: int, seed: int) -> Iterator[str]:
     seen: set[str] = set()
     stale = 0
     prompt_counts: Counter[str] = Counter()
-    n_turns_cycle = (1, 2, 3)
+    n_turns_cycle = (1, 2, 3, 4, 5)
     yielded = 0
     while yielded < count:
-        target_turns = n_turns_cycle[yielded % 3]
+        target_turns = n_turns_cycle[yielded % len(n_turns_cycle)]
         first_kind = "name" if (target_turns >= 2 and rng.random() < 0.03) else rng.choices(KINDS, WEIGHTS)[0]
         doc = make_conversation(rng, n_turns=target_turns, first_kind=first_kind)
         keys = Counter(prompt_keys(doc))
