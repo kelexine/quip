@@ -193,6 +193,17 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
         r"<\|u\|>[^<]*(?:the call lasted|that drive took|the lecture ran|my nap lasted)[^<]*<\|a\|>(?!<\|t\|>)",
         joined, re.I,
     ), "expected narrative-duration abstention"
+    assert re.search(r"<\|u\|>\d[+\-*/]\d<\|a\|><\|t\|>calc \d[+\-*/]\d<\|r\|>", joined), (
+        "expected bare 1-digit calc expressions"
+    )
+    assert re.search(
+        r"<\|u\|>[^<]*(?:real quick|if you can|right now)[^<]*<\|a\|><\|t\|>calc ",
+        joined, re.I,
+    ), "expected suffix-wrapped calc prompts"
+    assert re.search(
+        r"<\|u\|>[^<]*(?:hold off on|avoid setting|no need for)[^<]*<\|a\|>(?!<\|t\|>)",
+        joined, re.I,
+    ), "expected expanded timer-negation abstention"
     assert re.search(r"<\|u\|>[^<]*\b\d+-(?:second|minute|hour)\b[^<]*<\|a\|><\|t\|>timer ", joined, re.I), (
         "expected hyphenated timer prompts"
     )

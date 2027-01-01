@@ -692,6 +692,9 @@ SUFFIXES: tuple[str, ...] = (
     "please", "lol", "man", "bro", "though", "already", "quip", "pls", "then", "real quick",
     "thanks", "ok", "buddy",
 )
+CALC_SUFFIXES: tuple[str, ...] = (
+    "please", "real quick", "thanks", "right now", "if you can", "buddy", "quip",
+)
 
 # Extra tool phrasings appended to persona.REQUESTS (`{dur}` only in timer templates).
 EXTRA_TIME_REQUESTS: tuple[str, ...] = (
@@ -852,6 +855,9 @@ NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
     "the lecture ran for {n} hours", "my nap lasted {n} minutes",
     "the podcast is {n} minutes long", "our standup took {n} minutes",
     "the outage lasted {n} hours", "that compile took {n} seconds",
+    "hold off on a {n} minute timer", "no need for a {n} minute countdown",
+    "avoid setting a {n} minute alarm", "pass on the {n} minute timer",
+    "drop the {n} minute countdown", "nix the {n} second timer",
 )
 
 OOD_MATH_TEMPLATES: tuple[str, ...] = (
@@ -876,6 +882,8 @@ NEGATED_COMPOUND_TIMER_TEMPLATES: tuple[str, ...] = (
     "no timer for {dur}", "i waited {dur} for the bus",
     "the movie was {dur} long", "it took me {dur} to solve that",
     "i have been waiting {dur} already", "please don't start a timer for {dur}",
+    "hold off on a timer for {dur}", "no need to time {dur}",
+    "avoid setting a countdown for {dur}", "pass on timing {dur}",
 )
 
 NEGATED_TIMER_REPLIES: tuple[str, ...] = (

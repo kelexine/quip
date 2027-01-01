@@ -260,6 +260,23 @@ def _pick_decimal_operand(rng: random.Random) -> str:
     return text
 
 
+def _wrap_calc(rng: random.Random, ask: str) -> str:
+    """Optionally add conversational prefix and/or trailing suffix to calc prompts."""
+    if rng.random() >= 0.26:
+        return ask
+    tail = ""
+    while ask and ask[-1] in "?!.":
+        tail = ask[-1] + tail
+        ask = ask[:-1]
+    pre = rng.random() < 0.55
+    suf = rng.random() < 0.65 or not pre
+    if pre:
+        ask = rng.choice(CALC_PREFIX_WRAPPERS) + ask
+    if suf:
+        ask = f"{ask} {rng.choice(banter.CALC_SUFFIXES)}"
+    return ask + tail
+
+
 def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     """Generate a 3- to 5-operand precedence/parenthesized or chained expression."""
     a, b, c = _pick_operand(rng, 2), _pick_operand(rng, 2), _pick_operand(rng, 2)
@@ -342,9 +359,10 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     shown = expr if rng.random() < 0.50 else spaced
     ask = rng.choice((
         f"what is {shown}?", f"what's {shown}?", f"compute {shown}",
-        f"calculate {shown}", f"solve {shown}", f"evaluate {shown}", shown,
+        f"calculate {shown}", f"solve {shown}", f"evaluate {shown}",
+        f"math: {shown}", f"eval: {shown}", shown,
     ))
-    return ask, expr
+    return _wrap_calc(rng, ask), expr
 
 
 def _make_word_calc(rng: random.Random, op: str) -> tuple[str, str]:
@@ -392,37 +410,39 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
     roll = rng.random()
     if roll < 0.30:
         a, b, c = rng.randint(2, 99), rng.randint(2, 99), rng.randint(2, 12)
+        conn = rng.choice(("then", "next", "after that", "and then"))
         mode = rng.randrange(11)
         if mode == 0:
             ask = rng.choice((
-                f"add {a} and {b} then multiply by {c}",
-                f"add {a} to {b}, then times {c}",
-                f"what is {a} plus {b} then times {c}",
+                f"add {a} and {b} {conn} multiply by {c}",
+                f"add {a} to {b}, {conn} times {c}",
+                f"what is {a} plus {b} {conn} times {c}",
             ))
-            return ask, f"({a}+{b})*{c}"
+            return _wrap_calc(rng, ask), f"({a}+{b})*{c}"
         if mode == 1:
             ask = rng.choice((
                 f"multiply {a} by {b} and subtract {c}",
-                f"{a} times {b}, then take away {c}",
+                f"{a} times {b}, {conn} take away {c}",
+                f"{a} times {b}, followed by minus {c}",
             ))
-            return ask, f"{a}*{b}-{c}"
+            return _wrap_calc(rng, ask), f"{a}*{b}-{c}"
         if mode == 2:
-            return f"subtract {c} from {a} then divide by {b}", f"({a}-{c})/{b}"
+            return _wrap_calc(rng, f"subtract {c} from {a} {conn} divide by {b}"), f"({a}-{c})/{b}"
         if mode == 3:
-            return f"double {a} and then add {b}", f"{a}*2+{b}"
+            return _wrap_calc(rng, f"double {a} and {conn} add {b}"), f"{a}*2+{b}"
         if mode == 4:
-            return f"triple {a} then subtract {b}", f"{a}*3-{b}"
+            return _wrap_calc(rng, f"triple {a} {conn} subtract {b}"), f"{a}*3-{b}"
         if mode == 5:
-            return f"{a} plus {b}, all divided by {c}", f"({a}+{b})/{c}"
+            return _wrap_calc(rng, f"{a} plus {b}, all divided by {c}"), f"({a}+{b})/{c}"
         if mode == 6:
-            return f"start with {a}, subtract {b}, then subtract {c}", f"{a}-{b}-{c}"
+            return _wrap_calc(rng, f"start with {a}, subtract {b}, {conn} subtract {c}"), f"{a}-{b}-{c}"
         if mode == 7:
-            return f"first multiply {a} by {b}, then divide by {c}", f"{a}*{b}/{c}"
+            return _wrap_calc(rng, f"first multiply {a} by {b}, {conn} divide by {c}"), f"{a}*{b}/{c}"
         if mode == 8:
-            return f"take {a}, add {b}, then divide by {c}", f"({a}+{b})/{c}"
+            return _wrap_calc(rng, f"take {a}, add {b}, {conn} divide by {c}"), f"({a}+{b})/{c}"
         if mode == 9:
-            return f"multiply {a} and {b}, then add {c}", f"{a}*{b}+{c}"
-        return f"half of {a}, then add {b}", f"{a}/2+{b}"
+            return _wrap_calc(rng, f"multiply {a} and {b}, {conn} add {c}"), f"{a}*{b}+{c}"
+        return _wrap_calc(rng, f"half of {a}, {conn} add {b}"), f"{a}/2+{b}"
     if roll < 0.44:
         p = rng.choice(("2.5", "5", "7.5", "10", "12.5", "15", "20", "25", "50", "75"))
         a = rng.randint(20, 2000)
@@ -481,6 +501,12 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
 
 def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[str, str]:
     """Generate a single binary calc prompt (integer or decimal operands, optional op typo)."""
+    # Explicit share of bare 1-2 digit expressions so short forms ('2+9', '1-4') stay sharp
+    if not use_prefix and rng.random() < 0.08:
+        a_v = rng.randint(1, 99) if rng.random() < 0.45 else rng.randint(1, 9)
+        b_v = rng.randint(1, 99) if rng.random() < 0.45 else rng.randint(1, 9)
+        ask = f"{a_v}{op}{b_v}" if rng.random() < 0.6 else f"{a_v} {op} {b_v}"
+        return ask, f"{a_v}{op}{b_v}"
     if rng.random() < DECIMAL_OPERAND_P:
         a_s = _pick_decimal_operand(rng)
         b_s = _pick_decimal_operand(rng) if rng.random() < 0.5 else str(_pick_operand(rng, 3))
@@ -497,9 +523,7 @@ def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[st
     else:
         word = rng.choice(CALC_OP_TYPOS[op]) if rng.random() < CALC_OP_TYPO_P else rng.choice(OP_WORDS[op])
         ask = rng.choice(persona.CALC_INFIX).format(a=a_s, b=b_s, op=op, w=word)
-    if rng.random() < CALC_PREFIX_WRAP_P:
-        ask = rng.choice(CALC_PREFIX_WRAPPERS) + ask
-    return ask, f"{a_s}{op}{b_s}"
+    return _wrap_calc(rng, ask), f"{a_s}{op}{b_s}"
 
 
 def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
