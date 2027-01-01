@@ -109,6 +109,7 @@ Measured single-threaded on **Intel Core i5-8365U @ 1.60 GHz** (Linux, `x86_64` 
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Rust AVX2+FMA** (`rust_engine`) | **`4,642 tk/s`** | **`4,379 tk/s` (`0.23 ms/tok`)** | **`4,818` / `5,057` / `5,103`** | **`2.80 ms`** | `658.0 KiB` | `4,684 KiB` | **`4.343 B`** | **`9.469 B`** | **`0.39%`** |
 | **C11 AVX2** (`c_engine`) | `4,233 tk/s` | `4,082 tk/s` (`0.24 ms/tok`) | `4,486` / `4,713` / `4,746` | `3.07 ms` | `658.0 KiB` | `3,928 KiB` | `4.735 B` | `11.198 B` | `0.43%` |
+| **Blood SIMD** (`blood_engine`) | `1,827 tk/s` | `1,776 tk/s` (`0.56 ms/tok`) | `1,820` / — / — | `7.12 ms` | `658.0 KiB` | `4,056 KiB` | — | — | — |
 
 - Both engines emit identical BPE token IDs and numerically equivalent FP32 logits (within `~2e-6`); they produce byte-for-byte identical outputs on the 24-prompt eval suite and identical tool calls/results across the 2,008-prompt adversarial stress suite (free-form banter wording can differ on FP near-ties).
 - Both engines also include AArch64 NEON kernels for Android / ARM64 devices and a portable scalar fallback.
@@ -203,6 +204,13 @@ cd rust_engine && cargo build --release
 
 ```bash
 cd c_engine && make
+./quip -m ../quip-1m.qbin -t 0 -p "what is 47 times 83?"
+```
+
+### Run with the native Blood engine
+
+```bash
+cd blood_engine && make
 ./quip -m ../quip-1m.qbin -t 0 -p "what is 47 times 83?"
 ```
 

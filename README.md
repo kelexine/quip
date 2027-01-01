@@ -1,7 +1,7 @@
 <!-- Author: kelexine <https://github.com/kelexine> -->
 # Quip-1M
 
-A ~1M-parameter (`1,008,116` params, `~570 KiB` packed MXFP4+FP16+BPE) sarcastic tool-calling language model with standalone Rust and C11 inference engines.
+A ~1M-parameter (`1,008,116` params, `~571 KiB` packed MXFP4+FP16+BPE) sarcastic tool-calling language model with standalone Rust, C11, and Blood inference engines.
 
 ## What is this?
 
@@ -13,6 +13,7 @@ Quip-1M is an edge-sized conversational model (`calc`, `time`, and `timer` tools
 - **Built-in tool calling & safety:** Pure 64-bit exact-rational calculator (operator precedence, parentheses, unary negation, decimal literals, overflow checks, 4-decimal rounding, 32-bit ARM safe), local wall-clock `time`, `s`/`m`/`h` and compound `timer` hooks, and an engine-side number-and-unit grounding guard that rejects ungrounded/truncated tool arguments before execution.
 - **Native Rust engine (`rust_engine/`):** Standalone pure-Rust crate (`rlib`, `cdylib`, `staticlib`, and `quip` CLI) with AVX2+FMA, AArch64 NEON, scalar fallback, and a panic-safe C-ABI ([`rust_engine/include/quip_ffi.h`](rust_engine/include/quip_ffi.h)).
 - **Native C11 engine (`c_engine/`):** Zero-dependency C11 static library (`libquip.a`, [`c_engine/quip_chat.h`](c_engine/quip_chat.h)) and CLI runner with AVX2, NEON, and 32-bit ARM support.
+- **Native Blood engine (`blood_engine/`):** Standalone native Blood implementation ([`blood_engine/package.blood`](blood_engine/package.blood)) with portable SIMD W4A8 MXFP4 kernels and matching CLI flags.
 - **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora (1–10 digit, scale-word, & decimal calc operands, compact multi-op parens, hard negatives, repeat-capped prompts, typos, abbreviations) and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (4,000 validated 1–3 turn exchanges) and [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0).
 - **v0.5.0 evaluation:** `24/24 (100%)` on the 22 single-turn + 2 multi-turn eval suite; `100.0%` tool routing across all 816 `scripts/engine_sweep.py` stress prompts (`99.9%` exact `calc` args up to 8 digits, `100.0%` exact `timer` args including abbreviations and typos); `98.0%` ok / `40` safe / `1` WRONG across the 2,008-prompt adversarial stress suite.
 
@@ -40,6 +41,13 @@ cargo build --release
 ```bash
 cd c_engine
 make test
+```
+
+### Native Blood engine
+
+```bash
+cd blood_engine
+make check && make test && make
 ```
 
 ## Usage
@@ -92,8 +100,9 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
   - `curated/` — Curated JSONL dialogue and tool-calling examples (4,000 rows), expanded reproducibly via `scripts/expand_curated.py`.
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
+  - `blood_engine/` — Standalone native Blood inference engine and CLI.
   - `notebooks/` — Google Colab and Kaggle training notebooks (with live log streaming and automatic multi-GPU DDP).
-  - `scripts/` — Native engine evaluation harnesses (`engine_sweep.py` for operand-length, abbreviation, and typo stress testing) and `train_bench.py` for training-step throughput.
+  - `scripts/` — Evaluation and profiling harnesses (`engine_sweep.py`, `stress_test.py`, `train_bench.py`, and `expand_curated.py`).
   - `tests/` — Python unit, pipeline, and parity tests.
 
 ## Contributing
