@@ -14,9 +14,15 @@ ENGINE_PATHS: dict[str, Path] = {
     "blood": Path(os.environ.get("QUIP_BLOOD_BIN", str(REPO_ROOT / "blood_engine/quip"))),
 }
 ENGINE_NAMES: tuple[str, ...] = ("rust", "c", "blood")
-DEFAULT_MODEL: Path = Path(
-    os.environ.get("QUIP_MODEL", str(REPO_ROOT / "artifacts/v0.5.0/quip-1m.qbin"))
-)
+def _default_model() -> Path:
+    env = os.environ.get("QUIP_MODEL")
+    if env:
+        return Path(env)
+    candidates = sorted((REPO_ROOT / "artifacts").glob("v*/quip-1m.qbin"))
+    return candidates[-1] if candidates else REPO_ROOT / "artifacts/v0.6.0/quip-1m.qbin"
+
+
+DEFAULT_MODEL: Path = _default_model()
 
 
 def resolve_engine(spec: str) -> Path:

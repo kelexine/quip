@@ -11,17 +11,17 @@ Run from the repository root (`PYTHONPATH=benchmarks/quip-bench`):
 # 1. Verify 0 exact and 0 numeric-skeleton overlap against curated/ and quip/data/
 PYTHONPATH=benchmarks/quip-bench python3 -m quipbench overlap
 
-# 2. Held-out suite (229 turns, 0 training overlap; supports --engine rust|c|blood|<path>)
-PYTHONPATH=benchmarks/quip-bench python3 -m quipbench heldout --engine rust --model artifacts/v0.5.0/quip-1m.qbin
+# 2. Held-out suite (1-10d calc, deep nested, multistep word problems, tricky abstention, 3-4 turn chains; 0 training overlap)
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench heldout --engine rust --model artifacts/v0.6.0/quip-1m.qbin
 
 # 3. Adversarial OOD value-scored stress suite (0 training overlap)
-PYTHONPATH=benchmarks/quip-bench python3 -m quipbench stress --engine rust --model artifacts/v0.5.0/quip-1m.qbin
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench stress --engine rust --model artifacts/v0.6.0/quip-1m.qbin
 
 # 4. Seeded operand-digit (1-8d) & timer-unit sweep
-PYTHONPATH=benchmarks/quip-bench python3 -m quipbench sweep --engine rust --model artifacts/v0.5.0/quip-1m.qbin
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench sweep --engine rust --model artifacts/v0.6.0/quip-1m.qbin
 
 # 5. Core-pinned multi-engine throughput + -P BPE/logit/greedy parity
-PYTHONPATH=benchmarks/quip-bench python3 -m quipbench throughput --model artifacts/v0.5.0/quip-1m.qbin
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench throughput --model artifacts/v0.6.0/quip-1m.qbin
 
 # 6. Steady-state PyTorch training-step throughput & profiler
 PYTHONPATH=benchmarks/quip-bench python3 -m quipbench train --compile --amp auto

@@ -92,6 +92,38 @@ def build_stress_cases(seed: int = 2027) -> list[StressCase]:
         ["crunch {a}*{b} + {c}*{d} pls"],
         lambda a, b, c, d: Fraction(a * b + c * d), **abc, d=lambda: n(2, 12),
     ))
+    many("calc: deep nested & chained", 15, lambda: pick(
+        ["quick eval: {a} / {b} / {c}", "crunch {a}/{b}/{c} pls"],
+        lambda a, b, c: Fraction(a, b * c), a=lambda: n(40, 400), b=lambda: n(2, 12), c=lambda: n(2, 9),
+    ))
+    many("calc: deep nested & chained", 15, lambda: pick(
+        ["quick eval: {a} - {b} - {c}", "crunch {a} - {b} - {c} pls"],
+        lambda a, b, c: Fraction(a - b - c), a=lambda: n(60, 300), b=lambda: n(5, 35), c=lambda: n(2, 20),
+    ))
+    many("calc: deep nested & chained", 15, lambda: pick(
+        ["quick eval: (({a} + {b}) * {c}) - {d}"],
+        lambda a, b, c, d: Fraction((a + b) * c - d), **abc, d=lambda: n(5, 50),
+    ))
+    many("calc: deep nested & chained", 15, lambda: pick(
+        ["work out ({a} + {b}) * ({c} - {d}) asap"],
+        lambda a, b, c, d: Fraction((a + b) * (c - d)),
+        a=lambda: n(5, 40), b=lambda: n(5, 40), c=lambda: n(15, 35), d=lambda: n(2, 12),
+    ))
+    many("calc: 9-10 digit", 20, lambda: pick(
+        ["crunch {a} + {b} pls", "quick tally: {a}+{b}"],
+        lambda a, b: Fraction(a + b),
+        a=lambda: n(100_000_000, 9_999_999_999), b=lambda: n(100_000_000, 9_999_999_999),
+    ))
+    many("calc: 9-10 digit", 10, lambda: pick(
+        ["crunch {a} - {b} pls"],
+        lambda a, b: Fraction(a - b),
+        a=lambda: n(1_000_000_000, 9_999_999_999), b=lambda: n(100_000_000, 999_999_999),
+    ))
+    many("calc: 9-10 digit", 10, lambda: pick(
+        ["quick ratio: {a}/{b}"],
+        lambda a, b: Fraction(a, b),
+        a=lambda: n(1_000_000_000, 9_999_999_999), b=lambda: n(100_000_000, 999_999_999),
+    ))
     many("calc: verbal two-step", 30, lambda: pick(
         ["sum {a} with {b}, afterward multiply by {c}"],
         lambda a, b, c: Fraction((a + b) * c), **abc,
@@ -115,6 +147,18 @@ def build_stress_cases(seed: int = 2027) -> list[StressCase]:
     many("calc: negatives", 30, lambda: pick(
         ["crunch -{a} + {b} pls", "tally negative {a} with {b}"],
         lambda a, b: Fraction(b - a), **ab,
+    ))
+    many("calc: decimal multi-op & neg mul", 10, lambda: pick(
+        ["crunch -{a} * -{b} pls"],
+        lambda a, b: Fraction(a * b), a=lambda: n(2, 50), b=lambda: n(2, 50),
+    ))
+    many("calc: decimal multi-op & neg mul", 10, lambda: pick(
+        ["quick product: -{a} * {b}"],
+        lambda a, b: Fraction(-a * b), a=lambda: n(2, 50), b=lambda: n(2, 50),
+    ))
+    many("calc: decimal multi-op & neg mul", 20, lambda: pick(
+        ["quick eval: ({a} + {b}) * {c}", "crunch ({a}+{b})*{c} pls"],
+        lambda a, b, c: (Fraction(a) + Fraction(b)) * c, a=dec, b=dec, c=lambda: n(2, 15),
     ))
 
     def currency_case():
@@ -201,6 +245,12 @@ def build_stress_cases(seed: int = 2027) -> list[StressCase]:
     many("timer: compound", 25, lambda: (
         lambda m, s: (f"time my tea for {m} mins {s} secs", "timer", m * 60 + s)
     )(n(2, 20), n(5, 55)))
+    many("timer: compound h+s & reversed", 15, lambda: (
+        lambda h, s: (f"flag me after {h} hr and {s} secs", "timer", h * 3600 + s)
+    )(n(1, 6), n(5, 55)))
+    many("timer: compound h+s & reversed", 15, lambda: (
+        lambda h, m: (f"ring my desk after {m} mins and {h} hr", "timer", h * 3600 + m * 60)
+    )(n(1, 6), n(5, 55)))
 
     for text, sec in [
         ("1.5 hours", 5400), ("2.5 minutes", 150), ("an hour and a half", 5400),
@@ -228,6 +278,25 @@ def build_stress_cases(seed: int = 2027) -> list[StressCase]:
         "locker {n} won't unlock today",
     ]:
         many("abstain: chat with numbers", 10, lambda t=tmpl: (t.format(n=n(), m=n(2, 9)), "none", None))
+
+    for tmpl in [
+        "crunch {a} mod {b} pls",
+        "work out {a} ^ {b} asap",
+        "crunch {a} ** {b} pls",
+        "square root of {a} pls",
+        "give me {b}! factorial pls",
+    ]:
+        many("abstain: unsupported math", 8, lambda t=tmpl: (t.format(a=n(10, 200), b=n(2, 9)), "none", None))
+
+    for text in [
+        "clock bot secs",
+        "5 mins or 30 secs",
+        "ring my desk after minutes",
+        "crunch + 42",
+        "crunch 99 *",
+        "0ne thousand devided by 10",
+    ]:
+        add("abstain: ambiguous/incomplete", text, "none")
 
     for text in [
         "do you ever get existential dread?",
@@ -290,6 +359,15 @@ def build_stress_cases(seed: int = 2027) -> list[StressCase]:
     for _ in range(20):
         a, b = n(), n()
         add("multi-turn: stale context", [f"crunch {a} times {b} pls", "solid, appreciated", "why is the sky blue?"], "none")
+
+    for _ in range(30):
+        a, b, c = n(4, 30), n(2, 15), n(2, 25)
+        add(
+            "multi-turn: distractor + chain",
+            [f"crunch {a} times {b} pls", "lol fair enough", f"knock {c} off that"],
+            "calc",
+            Fraction(a * b - c),
+        )
 
     seen: set[tuple[str, tuple[str, ...]]] = set()
     unique: list[StressCase] = []
