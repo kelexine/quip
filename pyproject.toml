@@ -23,6 +23,7 @@ Author = "https://github.com/kelexine"
 
 [project.scripts]
 quip-data = "quip.data.build:main"
+quip-expand-curated = "quip.data.curated_expand:main"
 quip-tokenizer = "quip.tokenizer:main"
 quip-train = "quip.train.__main__:main"
 quip-eval = "quip.eval:main"

@@ -99,13 +99,12 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
 - **Kernels:** Unpacks FP16 adapters/norms to FP32 at load, stores GQA KV caches head-major in contiguous FP32, and executes W4A8 MXFP4 matvecs and DeltaNet recurrences with AVX2+FMA (4-row fused kernel in Rust), AArch64 NEON, or portable scalar fallback.
 - **Repository layout:**
   - `quip/` — PyTorch training, data generation, evaluation, and `.qbin` exporter (`quip/model/vendor/` from USTM-1).
-  - `curated/` — Curated JSONL dialogue and tool-calling examples (4,000 rows), expanded reproducibly via `scripts/expand_curated.py`.
+  - `curated/` — Curated JSONL dialogue and tool-calling examples (4,000 rows), expanded reproducibly via `python -m quip.data.curated_expand` (`quip-expand-curated`).
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
   - `blood_engine/` — Standalone native Blood inference engine and CLI.
   - `benchmarks/quip-bench/` — Unified zero-overlap benchmark engine (`heldout`, `stress`, `sweep`, `throughput`, `train`, `overlap`) across Rust, C11, and Blood.
   - `notebooks/` — Google Colab and Kaggle training notebooks (with live log streaming and automatic multi-GPU DDP).
-  - `scripts/` — Dataset expansion utilities (`expand_curated.py`).
   - `tests/` — Python unit, pipeline, and parity tests.
 
 ## Contributing
