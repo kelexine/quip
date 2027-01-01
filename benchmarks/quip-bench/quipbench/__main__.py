@@ -92,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m quipbench", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_ho = sub.add_parser("heldout", help="run zero-overlap held-out benchmark (229 turns)")
+    p_ho = sub.add_parser("heldout", help="run zero-overlap held-out benchmark (278 turns)")
     p_ho.add_argument("--engine", default="rust", help="rust, c, blood, or binary path")
     p_ho.add_argument("--model", "-m", type=Path, default=DEFAULT_MODEL)
     p_ho.add_argument("--out", type=Path, help="optional directory to save turns JSONL")
