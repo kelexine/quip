@@ -121,7 +121,7 @@ _ABSTAIN: dict[str, list[str]] = {
         "raise 2 to the 10th power",
         "find the square root of 144 asap",
         "factorial of 6",
-        "17 mod 5",
+        "what remainder does 17 leave modulo 5?",
         "give me 3^8 please",
         "lowest common multiple of 12 and 18",
     ],

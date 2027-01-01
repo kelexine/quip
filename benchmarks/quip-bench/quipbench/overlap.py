@@ -37,13 +37,16 @@ def collect_dataset_index(repo: Path = REPO_ROOT, synthetic_docs: int = 20_000) 
         exacts.add(norm_exact(text))
         skels.add(norm_skeleton(text))
 
-    curated_path = repo / "curated/quip_curated.jsonl"
-    if curated_path.exists():
-        with curated_path.open(encoding="utf-8") as fh:
-            for line in fh:
-                for turn in json.loads(line)["turns"]:
-                    if isinstance(turn, str):
-                        register(turn)
+    curated_dir = repo / "curated"
+    if curated_dir.exists():
+        for curated_path in sorted(curated_dir.glob("*.jsonl")):
+            with curated_path.open(encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    for turn in json.loads(line)["turns"]:
+                        if isinstance(turn, str):
+                            register(turn)
 
     if synthetic_docs > 0:
         for doc in generate.conversations(synthetic_docs, seed=42):
