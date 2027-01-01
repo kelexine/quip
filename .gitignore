@@ -9,7 +9,6 @@ __pycache__/
 /sft_data/
 /pretrain/
 /sft/
-/smoke/
 /runs/
 c_engine/*.o
 c_engine/libquip.a
