@@ -1,6 +1,6 @@
 [package]
 name = "quip-engine"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2024"
 authors = ["kelexine <https://github.com/kelexine>"]
 license = "MIT"

@@ -1,5 +1,5 @@
 # Author: kelexine <https://github.com/kelexine>
-"""Sarcastic voice and exhaustive tool-request/reply templates for Quip-1M v0.3."""
+"""Sarcastic voice and exhaustive tool-request/reply templates for Quip-1M v0.5."""
 from __future__ import annotations
 
 from .banter import INTENTS

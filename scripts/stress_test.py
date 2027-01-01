@@ -6,7 +6,7 @@
 
 Examples:
     python3 scripts/stress_test.py
-    python3 scripts/stress_test.py --temp 0 --engine c --model artifacts/v0.4.0/quip-1m.qbin
+    python3 scripts/stress_test.py --temp 0 --engine c --model artifacts/v0.5.0/quip-1m.qbin
     python3 scripts/stress_test.py --temp 0 --dump /tmp/stress.json
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ from pathlib import Path
 
 RUST_BIN = os.environ.get("QUIP_RUST_BIN", "rust_engine/target/release/quip")
 C_BIN = os.environ.get("QUIP_C_BIN", "c_engine/quip")
-DEFAULT_MODEL = os.environ.get("QUIP_MODEL", "artifacts/v0.4.0/quip-1m.qbin")
+DEFAULT_MODEL = os.environ.get("QUIP_MODEL", "artifacts/v0.5.0/quip-1m.qbin")
 TOOL_RE = re.compile(r"\[tool (\w+)\((.*?)\) -> (.*?)\]")
 
 EXPECTED_CLI_REJECTS = (b"too long", b"type something in ascii")

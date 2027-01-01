@@ -10,11 +10,11 @@ Quip-1M is an edge-sized conversational model (`calc`, `time`, and `timer` tools
 ## Features
 
 - **Compact W4A8 footprint:** `1,008,116` parameters packed as MXFP4 (E2M1 + E8M0 block-32) weights, FP16 adapters/norms, and an embedded byte-level BPE tokenizer (`~571 KiB` total, `658 KiB` runtime state).
-- **Built-in tool calling & safety:** Pure 64-bit exact-rational calculator (operator precedence, parentheses, unary negation, decimal literals, overflow checks, 4-decimal rounding, 32-bit ARM safe), local wall-clock `time`, `s`/`m`/`h` `timer` hooks, and an engine-side number-grounding guard that rejects ungrounded/truncated tool arguments before execution.
+- **Built-in tool calling & safety:** Pure 64-bit exact-rational calculator (operator precedence, parentheses, unary negation, decimal literals, overflow checks, 4-decimal rounding, 32-bit ARM safe), local wall-clock `time`, `s`/`m`/`h` and compound `timer` hooks, and an engine-side number-and-unit grounding guard that rejects ungrounded/truncated tool arguments before execution.
 - **Native Rust engine (`rust_engine/`):** Standalone pure-Rust crate (`rlib`, `cdylib`, `staticlib`, and `quip` CLI) with AVX2+FMA, AArch64 NEON, scalar fallback, and a panic-safe C-ABI ([`rust_engine/include/quip_ffi.h`](rust_engine/include/quip_ffi.h)).
 - **Native C11 engine (`c_engine/`):** Zero-dependency C11 static library (`libquip.a`, [`c_engine/quip_chat.h`](c_engine/quip_chat.h)) and CLI runner with AVX2, NEON, and 32-bit ARM support.
-- **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora (1–10 digit, scale-word, & decimal calc operands, compact multi-op parens, hard negatives, repeat-capped prompts, typos, abbreviations) and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (3,000 validated 1–3 turn exchanges) and [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0).
-- **v0.3.0 evaluation:** `24/24 (100%)` on the 22 single-turn + 2 multi-turn eval suite; `100%` tool routing across all 816 `scripts/engine_sweep.py` stress prompts (`100%` exact on 1–6 digit `calc`, `87.5%` overall up to 8 digits; `76.0%` exact on `timer` including abbreviations and typos).
+- **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora (1–10 digit, scale-word, & decimal calc operands, compact multi-op parens, hard negatives, repeat-capped prompts, typos, abbreviations) and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (4,000 validated 1–3 turn exchanges) and [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0).
+- **v0.5.0 evaluation:** `24/24 (100%)` on the 22 single-turn + 2 multi-turn eval suite; `100.0%` tool routing across all 816 `scripts/engine_sweep.py` stress prompts (`99.9%` exact `calc` args up to 8 digits, `100.0%` exact `timer` args including abbreviations and typos); `98.0%` ok / `40` safe / `1` WRONG across the 2,008-prompt adversarial stress suite.
 
 ## Installation
 
@@ -89,7 +89,7 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
 - **Kernels:** Unpacks FP16 adapters/norms to FP32 at load, stores GQA KV caches head-major in contiguous FP32, and executes W4A8 MXFP4 matvecs and DeltaNet recurrences with AVX2+FMA (4-row fused kernel in Rust), AArch64 NEON, or portable scalar fallback.
 - **Repository layout:**
   - `quip/` — PyTorch training, data generation, evaluation, and `.qbin` exporter (`quip/model/vendor/` from USTM-1).
-  - `curated/` — Curated JSONL dialogue and tool-calling examples (3,000 rows), expanded reproducibly via `scripts/expand_curated.py`.
+  - `curated/` — Curated JSONL dialogue and tool-calling examples (4,000 rows), expanded reproducibly via `scripts/expand_curated.py`.
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
   - `notebooks/` — Google Colab and Kaggle training notebooks (with live log streaming and automatic multi-GPU DDP).

@@ -28,7 +28,7 @@ fn real_qbin_path() -> PathBuf {
     if let Ok(p) = std::env::var("QUIP_TEST_QBIN") {
         return PathBuf::from(p);
     }
-    repo_root().join("artifacts/v0.2.0/quip-1m.qbin")
+    repo_root().join("artifacts/v0.5.0/quip-1m.qbin")
 }
 
 fn c_binary_path() -> PathBuf {

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quip-1m"
-version = "0.3.0"
+version = "0.5.0"
 description = "A ~1M-parameter sarcastic tool-calling model: data, training, eval, and native Rust/C11 MXFP4 engines"
 readme = "README.md"
 license = "MIT AND Apache-2.0"

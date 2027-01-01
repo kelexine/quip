@@ -275,7 +275,7 @@ def show_failures(results: list[Result], limit: int) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--engine", type=Path, default=ROOT / "rust_engine/target/release/quip")
-    parser.add_argument("--model", type=Path, default=ROOT / "artifacts/v0.2.0/quip-1m.qbin")
+    parser.add_argument("--model", type=Path, default=ROOT / "artifacts/v0.5.0/quip-1m.qbin")
     parser.add_argument("--suite", choices=["calc", "timer", "all"], default="all")
     parser.add_argument("--per-cell", type=int, default=12, help="prompts per sweep cell")
     parser.add_argument("--max-digits", type=int, default=8)

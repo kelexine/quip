@@ -2,7 +2,7 @@
 # Author: kelexine <https://github.com/kelexine>
 # Date: 2026-12-29
 # Purpose: Deterministically expand curated/quip_curated.jsonl with validated tool/chat rows.
-# Usage: scripts/expand_curated.py --target 3000 --seed 20261229
+# Usage: scripts/expand_curated.py --target 4000 --seed 20261229
 from __future__ import annotations
 
 import sys

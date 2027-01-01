@@ -1,5 +1,5 @@
 # Author: kelexine <https://github.com/kelexine>
-"""Deterministic expansion of curated/quip_curated.jsonl for v0.4 tool and chat coverage.
+"""Deterministic expansion of curated/quip_curated.jsonl for expanded tool and chat coverage.
 
 Run from the repository root:
     python -m quip.data.curated_expand --target 4000

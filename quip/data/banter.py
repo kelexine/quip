@@ -1,5 +1,5 @@
 # Author: kelexine <https://github.com/kelexine>
-"""Compositional banter, OOD deflection, and multi-turn conversational templates for Quip-1M v0.3."""
+"""Compositional banter, OOD deflection, and multi-turn conversational templates for Quip-1M v0.5."""
 from __future__ import annotations
 
 # 18 broad conversational intents covering greetings, banter, pushback, emotions, reactions,

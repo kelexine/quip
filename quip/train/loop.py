@@ -308,7 +308,7 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         state = checkpoint.load(source, vars(cfg))
         if not isinstance(state.get("opt"), list):
             raise ValueError(
-                f"{source} uses an incompatible v0.1 optimizer format; start a fresh v0.2 run"
+                f"{source} uses an incompatible optimizer format; start a fresh run"
             )
         raw_model.load_state_dict(state["model"])
         opt.load_state_dict(state["opt"])
