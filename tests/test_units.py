@@ -185,3 +185,73 @@ def test_eval_disables_rep_penalty_in_tool_mode():
         temp=0.0, top_p=1.0, rep_penalty=1.12, device=device,
     )
     assert chat_out == [8, tok_zero, tok_alt, tok_zero]
+
+
+def test_muon_async_found_inf_and_act_int8_ste():
+    torch = pytest.importorskip("torch")
+
+    from quip.model import HybridMuonAdamW, build_model
+    from quip.model.vendor.optim import Muon
+    from quip.model.vendor.quant import act_int8_ste
+
+    # act_int8_ste stays finite and accurate across fp32, fp16, and bf16 (including near-zero rows)
+    torch.manual_seed(0)
+    base = torch.randn(4, 16, 64)
+    base[0, 0].zero_()
+    base[0, 1].fill_(1e-5)
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        q = act_int8_ste(base.to(dtype))
+        assert q.dtype == dtype and torch.isfinite(q).all()
+
+    # Muon async AMP scaling skips params + momentum atomically on found_inf > 0 even with NaN/Inf grads
+    w = torch.nn.Parameter(torch.randn(32, 32))
+    opt = Muon([w], lr=0.02)
+    assert getattr(opt, "_step_supports_amp_scaling", False)
+    w_before = w.detach().clone()
+    w.grad = torch.full_like(w, float("nan"))
+    opt.found_inf = torch.tensor(1.0)
+    opt.grad_scale = None
+    opt.step()
+    assert torch.equal(w.detach(), w_before)
+    assert torch.equal(opt.state[w]["buf"], torch.zeros_like(w))
+
+    # Clean step updates w and momentum normally under found_inf == 0
+    w.grad = torch.randn_like(w)
+    opt.found_inf = torch.tensor(0.0)
+    opt.step()
+    assert torch.isfinite(w).all() and not torch.equal(w.detach(), w_before)
+
+    # Full model + _step_fp16 with block-16 KDA WY inverse: clean step clamps scale,
+    # and inf in one optimizer (AdamW) atomically skips BOTH AdamW and Muon.
+    from quip.train.loop import FP16_MAX_SCALE, _step_fp16
+
+    cfg = QuipConfig(vocab_size=64, d_emb=32, d_model=64, n_unique_layers=3, n_loops=2, d_ff=128)
+    m = build_model(cfg)
+    h_opt = HybridMuonAdamW(m, use_muon=True)
+    scaler = torch.amp.GradScaler("cpu", init_scale=FP16_MAX_SCALE * 2, enabled=True)
+    x = torch.randint(0, 64, (2, 64))
+    y = torch.randint(0, 64, (2, 64))
+    before = {k: v.detach().clone() for k, v in m.named_parameters()}
+    h_opt.zero_grad()
+    logits, loss = m(x, y)
+    assert torch.isfinite(logits).all() and torch.isfinite(loss)
+    stepped = _step_fp16(m, h_opt, scaler, loss, max_scale=FP16_MAX_SCALE)
+    assert bool(stepped.item()) and scaler.get_scale() <= FP16_MAX_SCALE
+    assert any(not torch.equal(v, before[k]) for k, v in m.named_parameters())
+
+    before_bad = {k: v.detach().clone() for k, v in m.named_parameters()}
+    scale_before = scaler.get_scale()
+    h_opt.zero_grad()
+    _, loss_bad = m(x, y)
+
+    def _poison(g: torch.Tensor) -> torch.Tensor:
+        out = g.clone()
+        out[0, 0] = float("inf")
+        return out
+
+    hook = m.emb.weight.register_hook(_poison)
+    stepped_bad = _step_fp16(m, h_opt, scaler, loss_bad, max_scale=FP16_MAX_SCALE)
+    hook.remove()
+    assert not bool(stepped_bad.item()) and scaler.get_scale() < scale_before
+    for k, v in m.named_parameters():
+        assert torch.equal(v, before_bad[k]), f"{k} mutated despite overflow"

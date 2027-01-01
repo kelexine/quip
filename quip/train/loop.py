@@ -36,27 +36,50 @@ def _clamp_scaler_state(scaler_state: dict, max_scale: float = FP16_MAX_SCALE) -
     return scaler_state
 
 
+def _unscale_and_step_fp16(
+    raw_model: torch.nn.Module,
+    opt: HybridMuonAdamW,
+    scaler: torch.amp.GradScaler,
+    max_scale: float = FP16_MAX_SCALE,
+) -> torch.Tensor:
+    """Async FP16 unscale/clip/step/update: combines optimizer + grad-norm inf flags on-device
+    so every optimizer skips atomically on overflow with zero per-step CPU-GPU sync."""
+    for o in opt.optimizers:
+        scaler.unscale_(o)
+    total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+    per_opt = scaler._per_optimizer_states
+    combined = (~torch.isfinite(total_norm)).to(torch.float32)
+    for o in opt.optimizers:
+        for fi in per_opt[id(o)]["found_inf_per_device"].values():
+            combined = combined + fi.to(combined.device)
+    for o in opt.optimizers:
+        for dev, fi in per_opt[id(o)]["found_inf_per_device"].items():
+            fi.copy_(combined.to(dev))
+    for o in opt.optimizers:
+        scaler.step(o)
+    scaler.update()
+    scale_t = scaler._get_scale_async()
+    if scale_t is not None:
+        scale_t.clamp_(max=max_scale)
+    return combined.eq(0)
+
+
 def _step_fp16(
     raw_model: torch.nn.Module,
     opt: HybridMuonAdamW,
     scaler: torch.amp.GradScaler,
     loss: torch.Tensor,
     max_scale: float = FP16_MAX_SCALE,
-) -> bool:
-    """Scale, backward, unscale, clip, and step all optimizers only if the global grad norm is
-    finite — preventing clip_grad_norm_ from poisoning a clean optimizer when another overflows."""
+) -> torch.Tensor:
+    """Async FP16 backward + step returning a 0-D bool tensor (True if stepped)."""
     scaler.scale(loss).backward()
-    for o in opt.optimizers:
-        scaler.unscale_(o)
-    total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-    stepped = bool(torch.isfinite(total_norm).item())
-    if stepped:
-        for o in opt.optimizers:
-            scaler.step(o)
-    scaler.update()
-    if scaler.is_enabled() and scaler.get_scale() > max_scale:
-        scaler.update(max_scale)
-    return stepped
+    if not scaler.is_enabled():
+        total_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+        stepped = torch.isfinite(total_norm)
+        if bool(stepped.item()):
+            opt.step()
+        return stepped
+    return _unscale_and_step_fp16(raw_model, opt, scaler, max_scale)
 
 
 class _Prefetcher:
@@ -359,6 +382,8 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     started = mark = time.monotonic()
     since, val_loss, last_saved_step = 0, math.nan, -1
     skipped, consec_skipped, total_skipped = 0, 0, 0
+    fp16_skip_acc = torch.zeros((), dtype=torch.int32, device=device)
+    fp16_consec_acc = torch.zeros((), dtype=torch.int32, device=device)
     prev_quantized: bool | None = None
     exc_occurred = False
     try:
@@ -390,7 +415,11 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             loss = _loss(model, prefetch.get(step), device)
             total_norm: torch.Tensor | None = None
             if use_fp16:
-                stepped = _step_fp16(raw_model, opt, scaler, loss)
+                stepped_t = _step_fp16(raw_model, opt, scaler, loss)
+                is_skip = (~stepped_t).to(torch.int32)
+                fp16_skip_acc += is_skip
+                fp16_consec_acc = torch.where(stepped_t, torch.zeros_like(fp16_consec_acc), fp16_consec_acc + 1)
+                stepped = True  # checked without sync until log_every
             elif use_bf16:
                 # bf16 shares fp32's exponent range (no GradScaler); avoid a per-step .item()
                 # host-device sync and validate finiteness at log_every/eval_every instead.
@@ -423,8 +452,16 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                 now = time.monotonic()
                 loss_val = loss.item()
                 cur_scale = scaler.get_scale() if use_fp16 else 1.0
-                if use_fp16 and cur_scale == 0.0:
-                    raise RuntimeError(f"fp16 GradScaler collapsed to 0.0 at step {step}")
+                if use_fp16:
+                    skipped = int(fp16_skip_acc.item())
+                    consec_skipped = int(fp16_consec_acc.item())
+                    total_skipped += skipped
+                    fp16_skip_acc.zero_()
+                    if cur_scale == 0.0 or consec_skipped >= 50:
+                        raise RuntimeError(
+                            f"fp16 GradScaler failed at step {step} "
+                            f"(consec_skipped={consec_skipped}, scale={cur_scale})"
+                        )
                 if not math.isfinite(loss_val):
                     raise RuntimeError(f"loss became non-finite ({loss_val}) at step {step}")
                 if use_bf16 and total_norm is not None and not math.isfinite(total_norm.item()):
@@ -456,6 +493,8 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                 if ddp:
                     dist.barrier()
                 mark, since = time.monotonic(), 0
+        if use_fp16:
+            total_skipped += int(fp16_skip_acc.item())
         if is_main and last_saved_step != step:
             ckpt.save("last.pt", snapshot())
         if ddp:

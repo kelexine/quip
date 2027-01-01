@@ -88,15 +88,7 @@ def run_train_bench(
             scaler.scale(loss).backward()
             sync()
             t2 = time.perf_counter()
-            for o in opt.optimizers:
-                scaler.unscale_(o)
-            total_norm = torch.nn.utils.clip_grad_norm_(raw.parameters(), 1.0)
-            if bool(torch.isfinite(total_norm).item()):
-                for o in opt.optimizers:
-                    scaler.step(o)
-            scaler.update()
-            if scaler.get_scale() > train_loop.FP16_MAX_SCALE:
-                scaler.update(train_loop.FP16_MAX_SCALE)
+            train_loop._unscale_and_step_fp16(raw, opt, scaler, train_loop.FP16_MAX_SCALE)
         else:
             loss.backward()
             sync()

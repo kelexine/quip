@@ -1,5 +1,5 @@
 # Vendored from Mingaycat/USTM-1 (Apache-2.0).
-# Fixed: fp32 Newton-Schulz on CPU/pre-Ampere GPUs, param-device fused AdamW, cached Muon buckets, optional compiled NS5.
+# Fixed: fp32 Newton-Schulz on CPU/pre-Ampere GPUs, param-device fused AdamW, cached Muon buckets, optional compiled NS5, async GradScaler AMP scaling.
 """Moonshot-scaled Muon + AdamW hybrid optimizer (Kimi K2/K3 style)."""
 from __future__ import annotations
 
@@ -52,6 +52,8 @@ def zeropower_via_newtonschulz5_batched(
 class Muon(Optimizer):
     """Muon optimizer with Moonshot RMS-matching scale 0.2 * sqrt(max(A, B))."""
 
+    _step_supports_amp_scaling = True
+
     def __init__(self, params, lr: float = 0.02, momentum: float = 0.95,
                  weight_decay: float = 0.01, ns_steps: int = 5, compile_ns: bool = False):
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay, ns_steps=ns_steps)
@@ -103,6 +105,8 @@ class Muon(Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        grad_scale = getattr(self, "grad_scale", None)
+        found_inf = getattr(self, "found_inf", None)
         for group in self.param_groups:
             lr = group["lr"]
             beta = group["momentum"]
@@ -116,16 +120,33 @@ class Muon(Optimizer):
                     if "buf" not in st:
                         st["buf"] = torch.zeros_like(p.grad)
                     bufs.append(st["buf"])
-                torch._foreach_mul_(bufs, beta)
-                torch._foreach_add_(bufs, grads)
-                g_nes = torch._foreach_add(grads, bufs, alpha=beta)
-                u_stack = self._ns_fn(
-                    torch.stack(g_nes, dim=0), steps=ns_steps, use_bf16=self._use_bf16(device)
-                )
-                updates = list(u_stack.unbind(0))
-                if wd != 0.0:
-                    torch._foreach_mul_(params, 1.0 - lr * wd)
-                torch._foreach_add_(params, updates, alpha=-lr * scale)
+                if found_inf is not None:
+                    valid = found_inf.eq(0).to(device=device)
+                    g_stack = torch.stack(grads, dim=0)
+                    if grad_scale is not None:
+                        g_stack = g_stack / grad_scale.to(device=device, dtype=g_stack.dtype)
+                    g_safe = torch.where(valid, g_stack, torch.zeros_like(g_stack))
+                    buf_stack = torch.stack(bufs, dim=0)
+                    next_buf = buf_stack * beta + g_safe
+                    g_nes = g_safe + next_buf * beta
+                    u_stack = self._ns_fn(
+                        g_nes, steps=ns_steps, use_bf16=self._use_bf16(device)
+                    )
+                    torch._foreach_copy_(bufs, list(torch.where(valid, next_buf, buf_stack).unbind(0)))
+                    p_stack = torch.stack(params, dim=0)
+                    next_p = (p_stack * (1.0 - lr * wd) if wd != 0.0 else p_stack) - (lr * scale) * u_stack
+                    torch._foreach_copy_(params, list(torch.where(valid, next_p, p_stack).unbind(0)))
+                else:
+                    torch._foreach_mul_(bufs, beta)
+                    torch._foreach_add_(bufs, grads)
+                    g_nes = torch._foreach_add(grads, bufs, alpha=beta)
+                    u_stack = self._ns_fn(
+                        torch.stack(g_nes, dim=0), steps=ns_steps, use_bf16=self._use_bf16(device)
+                    )
+                    updates = list(u_stack.unbind(0))
+                    if wd != 0.0:
+                        torch._foreach_mul_(params, 1.0 - lr * wd)
+                    torch._foreach_add_(params, updates, alpha=-lr * scale)
         return loss
 
 

@@ -54,8 +54,9 @@ def act_int8_ste(x: torch.Tensor) -> torch.Tensor:
     orig_dtype = x.dtype
     xf = x.float()
     amax = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
-    scale = amax / 127.0
-    q = (torch.round(xf / scale).clamp(-127.0, 127.0) * scale).to(orig_dtype)
+    inv_scale = 127.0 / amax
+    scale = amax * (1.0 / 127.0)
+    q = (torch.round(xf * inv_scale).clamp(-127.0, 127.0) * scale).to(orig_dtype)
     return x + (q - x).detach()
 
 

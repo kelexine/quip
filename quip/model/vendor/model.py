@@ -1,4 +1,4 @@
-# Vendored from Mingaycat/USTM-1 (Apache-2.0). Changed: quant import path, %3 GQA cadence, fp32 mHC/residual stream, per-forward QAT weight caching, fused QK/QKV/GU projections, parallel KDA chunk recurrence, stack-free AttnRes.
+# Vendored from Mingaycat/USTM-1 (Apache-2.0). Changed: quant import path, %3 GQA cadence, fp32 mHC/residual stream, per-forward QAT weight caching, fused QK/QKV/GU projections, parallel KDA chunk recurrence with block-16 WY inverse & fp16 intra-chunk matmuls, autocast-dtype post-norm activations, stack-free AttnRes.
 """
 CalcSeek-K3-150k: Modular 150k-parameter conversational LLM architecture
 combining DeepSeek-V4 & Kimi K3 innovations scaled for calculator deployment:
@@ -227,6 +227,7 @@ class KimiDeltaAttention(nn.Module):
         self.register_buffer("tril_mask", idx_c[:, None] >= idx_c[None, :], persistent=False)
         self.register_buffer("strict_tril", idx_c[:, None] > idx_c[None, :], persistent=False)
         self.register_buffer("chunk_eye", torch.eye(self.chunk_size, dtype=torch.float32), persistent=False)
+        self.register_buffer("half_eye", torch.eye(max(1, self.chunk_size // 2), dtype=torch.float32), persistent=False)
         self.register_buffer("head_eye", torch.eye(self.d_head, dtype=torch.float32), persistent=False)
 
     def quant_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -270,11 +271,19 @@ class KimiDeltaAttention(nn.Module):
         abg = self.w_abg(h).view(B, T, self.n_q, 3)
 
         # Exact Chunked Parallel Gated DeltaNet (WY representation, chunk_size=16 or 32)
-        # MUST disable autocast here so fp16 autocast does not downcast matmul/@ in the WY inverse to fp16!
+        # Keep log-decay, WY inverse, and inter-chunk state recurrence in fp32 (or bf16 if requested),
+        # while allowing bounded intra-chunk matmuls to use fp16 Tensor Cores on Turing/Volta GPUs.
         C_chk = self.chunk_size
         assert T % C_chk == 0, f"seq_len {T} must be divisible by kda_chunk_size {C_chk}"
         n_chunks = T // C_chk
+        use_fp16_mm = (
+            not self.kda_bf16_state
+            and h.is_cuda
+            and torch.is_autocast_enabled(h.device.type)
+            and torch.get_autocast_dtype(h.device.type) == torch.float16
+        )
         dt = torch.bfloat16 if self.kda_bf16_state else torch.float32
+        mm_dt = torch.float16 if use_fp16_mm else dt
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
             q_n = F.normalize(q_norm(q.float()), dim=-1, eps=1e-6)
             k_n = F.normalize(k_norm(k.float()), dim=-1, eps=1e-6)
@@ -295,44 +304,59 @@ class KimiDeltaAttention(nn.Module):
             g_diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)
             exp_g = torch.exp(g_diff)
             zeros_g = torch.zeros_like(exp_g)
-            L_causal = torch.where(self.tril_mask, exp_g, zeros_g).to(dt)
+            L_causal = torch.where(self.tril_mask, exp_g, zeros_g).to(mm_dt)
             L_strict = torch.where(self.strict_tril, exp_g, zeros_g).to(dt)
 
-            q_c = q_n.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
-            k_c = k_n.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
-            v_c = v_f.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
+            q_c = q_n.to(mm_dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
+            k_c = k_n.to(mm_dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
+            v_c = v_f.to(mm_dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
             b_c = beta.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk)
 
-            # Exact inverse of (I + M) for strictly lower-triangular M:
-            # C=16 -> M^16=0 (4 steps); C=32 -> M^32=0 (5 steps)
-            kk = torch.matmul(k_c, k_c.transpose(-1, -2))  # (B, H, n_chunks, C, C)
+            # Exact inverse of (I + M) for strictly lower-triangular M.
+            # For C=32, block 2x2 (16x16) inversion is mathematically exact and cuts FLOPs 4.57x.
+            kk = torch.matmul(k_c, k_c.transpose(-1, -2)).to(dt)  # (B, H, n_chunks, C, C)
             M = (b_c.unsqueeze(-1) * L_strict) * kk
-            eye = self.chunk_eye if dt == torch.float32 else self.chunk_eye.to(dt)
-            M2 = M @ M
-            M4 = M2 @ M2
-            M8 = M4 @ M4
             if C_chk == 32:
-                M16 = M8 @ M8
-                A = (eye - M) @ (eye + M2) @ (eye + M4) @ (eye + M8) @ (eye + M16)
+                eye16 = self.half_eye if dt == torch.float32 else self.half_eye.to(dt)
+                M11 = M[..., :16, :16]
+                M22 = M[..., 16:, 16:]
+                M21 = M[..., 16:, :16]
+                m_diag = torch.stack((M11, M22), dim=-3)
+                m2 = m_diag @ m_diag
+                m4 = m2 @ m2
+                m8 = m4 @ m4
+                a_diag = (eye16 - m_diag) @ (eye16 + m2) @ (eye16 + m4) @ (eye16 + m8)
+                A11, A22 = a_diag.unbind(dim=-3)
+                A21 = -(A22 @ M21) @ A11
+                zeros16 = torch.zeros_like(A11)
+                A = torch.cat(
+                    (torch.cat((A11, zeros16), dim=-1), torch.cat((A21, A22), dim=-1)),
+                    dim=-2,
+                )
             elif C_chk == 16:
+                eye = self.chunk_eye if dt == torch.float32 else self.chunk_eye.to(dt)
+                M2 = M @ M
+                M4 = M2 @ M2
+                M8 = M4 @ M4
                 A = (eye - M) @ (eye + M2) @ (eye + M4) @ (eye + M8)
             else:
                 raise ValueError(f"Unsupported kda_chunk_size: {C_chk}")
 
-            gamma = torch.exp(g).to(dt)                                  # (B, H, n_chunks, C) in (0, 1]
+            gamma = torch.exp(g).to(mm_dt)                               # (B, H, n_chunks, C) in (0, 1]
+            b_mm = b_c.to(mm_dt)
             # Fuse W and U matmuls (shared A) and precompute per-chunk state transitions in parallel.
-            wu_rhs = torch.cat((k_c * (b_c * gamma).unsqueeze(-1), v_c * b_c.unsqueeze(-1)), dim=-1)
-            WU = torch.matmul(A, wu_rhs)                                 # (B, H, n_chunks, C, 2*D)
+            wu_rhs = torch.cat((k_c * (b_mm * gamma).unsqueeze(-1), v_c * b_mm.unsqueeze(-1)), dim=-1)
+            WU = torch.matmul(A.to(mm_dt), wu_rhs)                       # (B, H, n_chunks, C, 2*D)
             W, U = WU.chunk(2, dim=-1)                                   # (B, H, n_chunks, C, D)
             qk_intra = torch.matmul(q_c, k_c.transpose(-1, -2)) * L_causal  # (B, H, n_chunks, C, C)
             g_end = g[..., -1:]                                          # (B, H, n_chunks, 1)
-            decay_to_end = torch.exp((g_end - g).clamp(max=0.0)).to(dt)  # (B, H, n_chunks, C)
+            decay_to_end = torch.exp((g_end - g).clamp(max=0.0)).to(mm_dt)  # (B, H, n_chunks, C)
             k_end_scaled = k_c * decay_to_end.unsqueeze(-1)
             chunk_decay = torch.exp(g_end).to(dt).unsqueeze(-1)          # (B, H, n_chunks, 1, 1)
             q_gamma = q_c * gamma.unsqueeze(-1)
 
-            # S_{c+1} = (chunk_decay_c * I - K_end_c^T @ W_c) @ S_c + K_end_c^T @ U_c
-            kw, ku = torch.matmul(k_end_scaled.transpose(-1, -2), WU).chunk(2, dim=-1)
+            # S_{c+1} = (chunk_decay_c * I - K_end_c^T @ W_c) @ S_c + K_end_c^T @ U_c (always in dt)
+            kw, ku = torch.matmul(k_end_scaled.transpose(-1, -2), WU).to(dt).chunk(2, dim=-1)
             head_eye = self.head_eye if dt == torch.float32 else self.head_eye.to(dt)
             P = chunk_decay * head_eye - kw                              # (B, H, n_chunks, D, D)
             states = [torch.zeros(B, self.n_q, self.d_head, self.d_head, device=h.device, dtype=dt)]
@@ -342,12 +366,12 @@ class KimiDeltaAttention(nn.Module):
                 for ci in range(1, n_chunks - 1):
                     S = torch.matmul(P[:, :, ci], S) + ku[:, :, ci]
                     states.append(S)
-            S_all = torch.stack(states, dim=2)                           # (B, H, n_chunks, D, D)
+            S_all = torch.stack(states, dim=2).to(mm_dt)                 # (B, H, n_chunks, D, D)
             v_new = U - torch.matmul(W, S_all)                           # (B, H, n_chunks, C, D)
             o_all = torch.matmul(q_gamma, S_all) + torch.matmul(qk_intra, v_new)
             y = o_all.reshape(B, self.n_q, T, self.d_head).transpose(1, 2)  # (B, T, H, D)
             if self.use_gate:
-                y = y * gate.unsqueeze(-1)
+                y = y * gate.to(mm_dt).unsqueeze(-1)
             y = y.to(h.dtype).reshape(B, T, C)
         return self.wo.forward_with_weight(y, w_o), v_raw
 
@@ -553,7 +577,13 @@ class CalcSeekModel(nn.Module):
 
         # mHC maintains 2 parallel residual streams (s0, s1) initialized from x.
         # Keep residual streams and scalar mHC/AttnRes mixing in fp32 so fp16 autocast
-        # cannot overflow s0 + s1 or 0-D scalar mhc_p/mhc_out backward reductions.
+        # cannot overflow s0 + s1 or 0-D scalar mhc_p/mhc_out backward reductions, while
+        # post-RMSNorm inputs to attn/ffn/head use the active autocast dtype to halve DRAM traffic.
+        act_dtype = (
+            torch.get_autocast_dtype(x.device.type)
+            if torch.is_autocast_enabled(x.device.type)
+            else x.dtype
+        )
         x_f = x.float()
         s0 = x_f
         s1 = x_f
@@ -602,7 +632,7 @@ class CalcSeekModel(nn.Module):
 
                 # Sub-block 1: Attention
                 attn_out, v_raw = body.attn(
-                    adp.norm1(h_in), adp.q_norm, adp.k_norm, self.rope_cos, self.rope_sin,
+                    adp.norm1(h_in).to(act_dtype), adp.q_norm, adp.k_norm, self.rope_cos, self.rope_sin,
                     v_first=(v_first if self.cfg.use_v_res else None),
                     v_lambda=adp.v_lambda,
                     q_weights=attn_w,
@@ -612,7 +642,7 @@ class CalcSeekModel(nn.Module):
                 attn_f = attn_out.float()
                 h_mid = h_in + attn_f
                 # Sub-block 2: FFN
-                ffn_out = body.ffn(adp.norm2(h_mid), q_weights=ffn_w)
+                ffn_out = body.ffn(adp.norm2(h_mid).to(act_dtype), q_weights=ffn_w)
                 delta = attn_f + ffn_out.float()
 
                 if adp.use_mhc:
@@ -630,7 +660,7 @@ class CalcSeekModel(nn.Module):
         out = 0.5 * (s0 + s1) if self.cfg.use_mhc else s0
         if e_late is not None and self.cfg.engram_inject in ("output", "dual"):
             out = self.engram.inject_late(out, e_late)
-        logits = self._lm_head(self.final_norm(out), w_emb, w_emb_proj)
+        logits = self._lm_head(self.final_norm(out).to(act_dtype), w_emb, w_emb_proj)
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
