@@ -17,7 +17,7 @@ class QuipConfig:
     n_q_heads: int = 4
     n_kv_heads: int = 2
     d_ff: int = 256
-    max_seq_len: int = 256
+    max_seq_len: int = 512
 
     def __post_init__(self) -> None:
         if min(vars(self).values()) < 1:

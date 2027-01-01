@@ -130,8 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--json", type=Path)
 
     p_tr = sub.add_parser("train", help="steady-state PyTorch training-step throughput & profiler")
-    p_tr.add_argument("--batch", type=int, default=128)
-    p_tr.add_argument("--seq", type=int, default=256)
+    p_tr.add_argument("--batch", type=int, default=64)
+    p_tr.add_argument("--seq", type=int, default=512)
     p_tr.add_argument("--steps", type=int, default=30)
     p_tr.add_argument("--warmup", type=int, default=5)
     p_tr.add_argument("--amp", choices=("auto", "bf16", "fp16", "fp32"), default="auto")

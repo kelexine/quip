@@ -211,8 +211,8 @@ class TrainArgs:
     data: Path
     out: Path
     steps: int = 20_000
-    batch_size: int = 128
-    seq_len: int = 256
+    batch_size: int = 64
+    seq_len: int = 512
     lr: float = 3e-3
     muon_lr: float = 2e-2
     weight_decay: float = 0.01
@@ -236,8 +236,9 @@ class TrainArgs:
         if min(self.steps, self.batch_size, self.eval_every, self.eval_batches,
                self.log_every) < 1:
             raise ValueError("steps, batch and intervals must be positive")
-        if self.seq_len % 32 or not 32 <= self.seq_len <= QuipConfig().max_seq_len:
-            raise ValueError("seq_len must be a multiple of 32, at most 256")
+        max_seq = QuipConfig().max_seq_len
+        if self.seq_len % 32 or not 32 <= self.seq_len <= max_seq:
+            raise ValueError(f"seq_len must be a multiple of 32, at most {max_seq}")
         if self.compile_mode not in COMPILE_MODES:
             raise ValueError(f"compile_mode must be one of {COMPILE_MODES}")
 

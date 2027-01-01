@@ -120,7 +120,7 @@ def _generate_until(model: torch.nn.Module, ids: list[int], stops: set[int], max
 
 
 def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt: str,
-             max_seq: int = 256, max_new: int = 48, temp: float = 0.0, top_p: float = 0.85,
+             max_seq: int = 512, max_new: int = 48, temp: float = 0.0, top_p: float = 0.85,
              rep_penalty: float = 1.12, device: torch.device = torch.device("cpu"),
              now: dt.datetime | None = None,
              on_timer: Callable[[int], bool | None] | None = None,

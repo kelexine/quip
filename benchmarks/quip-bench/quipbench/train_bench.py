@@ -12,8 +12,8 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def run_train_bench(
-    batch: int = 128,
-    seq: int = 256,
+    batch: int = 64,
+    seq: int = 512,
     steps: int = 30,
     warmup: int = 5,
     amp: str = "auto",
