@@ -130,7 +130,7 @@ Evaluated directly on `quip-1m.qbin` (`v0.5.0`) using the native W4A8 MXFP4 engi
 | Multi-turn arithmetic follow-up (`what is 12 * 12?` -> `now add 6`) | **2 / 2** | `calc(12*12) -> 144`, `calc(144+6) -> 150` |
 | **Full 24-prompt eval suite** | **24 / 24 (100.0%)** | Up from `14 / 22 (63.6%)` in `v0.2.0`; Rust == C11 byte-for-byte |
 
-#### Seeded Stress Sweep (`scripts/engine_sweep.py`, 816 prompts, greedy, seed 7)
+#### Seeded Stress Sweep (`benchmarks/quip-bench` `sweep`, 816 prompts, greedy, seed 7)
 
 | Suite | Tool Routing | Exact Args | Breakdown |
 |---|---:|---:|---|
@@ -140,14 +140,16 @@ Evaluated directly on `quip-1m.qbin` (`v0.5.0`) using the native W4A8 MXFP4 engi
 - The single calc miss (`571483-846622`) emitted `calc(571483-846632)`, which the engine grounding guard rejected instead of returning a wrong value.
 - C11 produced identical tool calls, arguments, and results on all 816 sweep prompts.
 
-#### Adversarial & Held-Out Checks (greedy)
+#### Zero-Overlap Held-Out & Adversarial Checks (`benchmarks/quip-bench`, greedy)
 
-| Check | `v0.5.0` | `v0.4.0` | `v0.3.0` |
-|---|---:|---:|---:|
-| Adversarial stress suite (`scripts/stress_test.py`, 2,008 prompts) | `98.0%` ok (1,967), `40` safe, **`1` WRONG** | `59.2%` ok (1,189), `403` safe, `416` WRONG | — |
-| Held-out behaviour probe (57 prompts kept out of training) | `25` ok, `18` safe, `14` WRONG | `21` ok, `27` safe, `9` WRONG | `14` ok, `23` safe, `20` WRONG |
+Verified at strictly `0` exact and `0` numeric-skeleton overlap against `curated/quip_curated.jsonl` and `200,000` synthetic training conversations (`python3 -m quipbench overlap --synthetic-docs 200000`):
 
-`v0.5.0` resolves the `v0.4.0` dataset gaps in verbal two-step calc, scale words, compound/natural timers, percent, precedence, and abstention; the remaining held-out misses concentrate in compound word problems, percentage/scale phrasing, and multi-turn follow-ups (see Limitations).
+| Suite | `v0.5.0` (Rust / C11 / Blood) | Notes |
+|---|---:|---|
+| Zero-overlap `heldout` (`229` turns) | **`97%`** route, **`81%`** strict, **`82%`** e2e (`17` safe, `23` WRONG) | Rust, C11, and Blood score identically across all 19 categories |
+| Zero-overlap adversarial `stress` (`1,198` cases / `1,338` turns) | **`57.8%`** ok (`692`), `283` safe, `223` WRONG (`18.6%`) | Exposes true OOD phrasing, verbal two-step, typo, and multi-turn gaps without training template leakage |
+
+`v0.5.0` resolves earlier dataset gaps in precedence (`100/100`), scale words (`40/40`), divide-by-zero (`14/14`), and OOD/adversarial abstention (`25/25`); the zero-overlap suites highlight remaining misses in unseen phrasing, verbal two-step word problems, operator typos, and multi-turn follow-ups (see Limitations).
 
 #### Sample Greedy Outputs (v0.5.0)
 

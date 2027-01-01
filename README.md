@@ -15,7 +15,7 @@ Quip-1M is an edge-sized conversational model (`calc`, `time`, and `timer` tools
 - **Native C11 engine (`c_engine/`):** Zero-dependency C11 static library (`libquip.a`, [`c_engine/quip_chat.h`](c_engine/quip_chat.h)) and CLI runner with AVX2, NEON, and 32-bit ARM support.
 - **Native Blood engine (`blood_engine/`):** Standalone native Blood implementation ([`blood_engine/package.blood`](blood_engine/package.blood)) with portable SIMD W4A8 MXFP4 kernels and matching CLI flags.
 - **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora (1–10 digit, scale-word, & decimal calc operands, compact multi-op parens, hard negatives, repeat-capped prompts, typos, abbreviations) and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (4,000 validated 1–3 turn exchanges) and [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0).
-- **v0.5.0 evaluation:** `24/24 (100%)` on the 22 single-turn + 2 multi-turn eval suite; `100.0%` tool routing across all 816 `scripts/engine_sweep.py` stress prompts (`99.9%` exact `calc` args up to 8 digits, `100.0%` exact `timer` args including abbreviations and typos); `98.0%` ok / `40` safe / `1` WRONG across the 2,008-prompt adversarial stress suite.
+- **v0.5.0 evaluation:** `24/24 (100%)` on the 22 single-turn + 2 multi-turn eval suite; `100.0%` tool routing across all 816 `quipbench sweep` prompts (`99.9%` exact `calc` args up to 8 digits, `100.0%` exact `timer` args including abbreviations and typos); zero-overlap `benchmarks/quip-bench` baselines: `97%` route / `82%` e2e (`17` safe, `23` WRONG) across 229 `heldout` turns (identical on Rust, C11, and Blood) and `57.8%` ok / `283` safe / `223` WRONG across 1,198 adversarial `stress` cases.
 
 ## Installation
 
@@ -67,10 +67,12 @@ python -m quip.tokenizer --data sft_data --use data/tokenizer.json
 python -m quip.train --data sft_data --out runs/sft --sft --compile \
     --init runs/pretrain/best.pt --steps 5000 --lr 5e-4 --muon-lr 2e-3 --warmup 150 --qat-start 0
 
-# 3. Evaluate, export self-contained .qbin, and run native tool-argument stress sweep
+# 3. Evaluate, export self-contained .qbin, and run unified benchmarks (heldout/stress/sweep/throughput/overlap)
 python -m quip.eval --ckpt runs/sft/best.pt --tokenizer data/tokenizer.json
 python -m quip.export_c --ckpt runs/sft/best.pt --tokenizer data/tokenizer.json --out quip-1m.qbin
-python scripts/engine_sweep.py --model quip-1m.qbin
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench overlap
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench heldout --engine rust --model quip-1m.qbin
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench sweep --engine rust --model quip-1m.qbin
 ```
 
 For cloud GPU runs, use [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) (Google Colab, L4 recommended, optional Google Drive checkpoint persistence) or [`notebooks/kaggle_train.ipynb`](notebooks/kaggle_train.ipynb) (Kaggle). Re-running `quip.train` resumes automatically from `last.pt`; set `PRETRAIN_DIR` to fine-tune directly from an existing `pretrain/best.pt` + `tokenizer.json`.
@@ -101,8 +103,9 @@ Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI fl
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
   - `blood_engine/` — Standalone native Blood inference engine and CLI.
+  - `benchmarks/quip-bench/` — Unified zero-overlap benchmark engine (`heldout`, `stress`, `sweep`, `throughput`, `train`, `overlap`) across Rust, C11, and Blood.
   - `notebooks/` — Google Colab and Kaggle training notebooks (with live log streaming and automatic multi-GPU DDP).
-  - `scripts/` — Evaluation and profiling harnesses (`engine_sweep.py`, `stress_test.py`, `train_bench.py`, and `expand_curated.py`).
+  - `scripts/` — Dataset expansion utilities (`expand_curated.py`).
   - `tests/` — Python unit, pipeline, and parity tests.
 
 ## Contributing
