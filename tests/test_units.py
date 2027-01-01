@@ -255,3 +255,22 @@ def test_muon_async_found_inf_and_act_int8_ste():
     assert not bool(stepped_bad.item()) and scaler.get_scale() < scale_before
     for k, v in m.named_parameters():
         assert torch.equal(v, before_bad[k]), f"{k} mutated despite overflow"
+
+    # Analytical _UnitLowerTriInv matches solve_triangular in forward and backward
+    from quip.model.vendor.model import _UnitLowerTriInv
+
+    idx = torch.arange(32)
+    strict = idx[:, None] > idx[None, :]
+    m_raw = (0.3 * torch.randn(2, 4, 2, 32, 32)) * strict
+    m_ref = m_raw.clone().requires_grad_(True)
+    m_blk = m_raw.clone().requires_grad_(True)
+    eye32, eye16 = torch.eye(32), torch.eye(16)
+    a_ref = torch.linalg.solve_triangular(
+        eye32 + m_ref * strict, eye32.expand_as(m_ref), upper=False, unitriangular=True
+    )
+    a_blk = _UnitLowerTriInv.apply(m_blk * strict, eye16)
+    g_out = torch.randn_like(a_ref)
+    (a_ref * g_out).sum().backward()
+    (a_blk * g_out).sum().backward()
+    assert (a_ref - a_blk).abs().max().item() < 1e-5
+    assert (m_ref.grad - m_blk.grad).abs().max().item() < 1e-4

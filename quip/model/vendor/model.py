@@ -189,6 +189,47 @@ class GatedGQA(nn.Module):
         return self.wo.forward_with_weight(y, w_o), v_raw
 
 
+class _UnitLowerTriInv(torch.autograd.Function):
+    """Exact (I + M)^{-1} for strictly lower-triangular M (C=16 or C=32).
+
+    Uses block-2x2 16x16 inversion in forward (4.57x fewer FLOPs at C=32) and the exact
+    analytical derivative dM = -(A^T @ dA) @ A^T in backward (2 matmuls instead of 16,
+    saving only A instead of all intermediate powers).
+    """
+
+    @staticmethod
+    def forward(ctx, M: torch.Tensor, eye_blk: torch.Tensor) -> torch.Tensor:
+        C = M.shape[-1]
+        if C == 32:
+            m_diag = torch.stack((M[..., :16, :16], M[..., 16:, 16:]), dim=-3)
+            m2 = m_diag @ m_diag
+            m4 = m2 @ m2
+            m8 = m4 @ m4
+            a_diag = (eye_blk - m_diag) @ (eye_blk + m2) @ (eye_blk + m4) @ (eye_blk + m8)
+            A11, A22 = a_diag.unbind(dim=-3)
+            A21 = -(A22 @ M[..., 16:, :16]) @ A11
+            zeros16 = torch.zeros_like(A11)
+            A = torch.cat(
+                (torch.cat((A11, zeros16), dim=-1), torch.cat((A21, A22), dim=-1)),
+                dim=-2,
+            )
+        elif C == 16:
+            m2 = M @ M
+            m4 = m2 @ m2
+            m8 = m4 @ m4
+            A = (eye_blk - M) @ (eye_blk + m2) @ (eye_blk + m4) @ (eye_blk + m8)
+        else:
+            raise ValueError(f"Unsupported kda_chunk_size: {C}")
+        ctx.save_for_backward(A)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_A: torch.Tensor) -> tuple[torch.Tensor, None]:
+        (A,) = ctx.saved_tensors
+        AT = A.transpose(-1, -2)
+        return -(AT @ grad_A) @ AT, None
+
+
 class KimiDeltaAttention(nn.Module):
     """
     Kimi K3-inspired Gated DeltaNet / KDA linear recurrent attention.
@@ -312,35 +353,13 @@ class KimiDeltaAttention(nn.Module):
             v_c = v_f.to(mm_dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk, self.d_head)
             b_c = beta.to(dt).transpose(1, 2).reshape(B, self.n_q, n_chunks, C_chk)
 
-            # Exact inverse of (I + M) for strictly lower-triangular M.
-            # For C=32, block 2x2 (16x16) inversion is mathematically exact and cuts FLOPs 4.57x.
+            # Exact inverse of (I + M) for strictly lower-triangular M via analytical autograd:
+            # block-16x16 forward (4.57x fewer FLOPs) + 2-matmul backward saving only A.
             kk = torch.matmul(k_c, k_c.transpose(-1, -2)).to(dt)  # (B, H, n_chunks, C, C)
             M = (b_c.unsqueeze(-1) * L_strict) * kk
-            if C_chk == 32:
-                eye16 = self.half_eye if dt == torch.float32 else self.half_eye.to(dt)
-                M11 = M[..., :16, :16]
-                M22 = M[..., 16:, 16:]
-                M21 = M[..., 16:, :16]
-                m_diag = torch.stack((M11, M22), dim=-3)
-                m2 = m_diag @ m_diag
-                m4 = m2 @ m2
-                m8 = m4 @ m4
-                a_diag = (eye16 - m_diag) @ (eye16 + m2) @ (eye16 + m4) @ (eye16 + m8)
-                A11, A22 = a_diag.unbind(dim=-3)
-                A21 = -(A22 @ M21) @ A11
-                zeros16 = torch.zeros_like(A11)
-                A = torch.cat(
-                    (torch.cat((A11, zeros16), dim=-1), torch.cat((A21, A22), dim=-1)),
-                    dim=-2,
-                )
-            elif C_chk == 16:
-                eye = self.chunk_eye if dt == torch.float32 else self.chunk_eye.to(dt)
-                M2 = M @ M
-                M4 = M2 @ M2
-                M8 = M4 @ M4
-                A = (eye - M) @ (eye + M2) @ (eye + M4) @ (eye + M8)
-            else:
-                raise ValueError(f"Unsupported kda_chunk_size: {C_chk}")
+            eye_blk_buf = self.half_eye if C_chk == 32 else self.chunk_eye
+            eye_blk = eye_blk_buf if dt == torch.float32 else eye_blk_buf.to(dt)
+            A = _UnitLowerTriInv.apply(M, eye_blk)
 
             gamma = torch.exp(g).to(mm_dt)                               # (B, H, n_chunks, C) in (0, 1]
             b_mm = b_c.to(mm_dt)
