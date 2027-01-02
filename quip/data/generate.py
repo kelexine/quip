@@ -772,7 +772,7 @@ def _make_cancel_timer_turn(
         else:
             if rng.random() < 0.85:
                 dur, arg, target_secs = rng.choice(active_timers)
-                used_typo = False
+                used_typo = any(w in dur for ws in TIMER_UNIT_TYPOS.values() for w in ws)
             else:
                 dur, arg, target_secs, used_typo, _ = _pick_timer_spec(rng)
             ask = rng.choice(CANCEL_TIMER_DUR_TEMPLATES).format(dur=dur)
