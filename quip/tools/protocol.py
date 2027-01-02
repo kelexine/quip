@@ -115,8 +115,8 @@ def parse_call(text: str) -> Call | None:
 
 
 def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None) -> bool:
-    """Verify numeric literals (with multiset counts) and timer units are grounded in `user_msg`,
-    `prev_result`, or known English word-number/duration phrases (matching Rust, C11, and Blood)."""
+    """Offline dataset-validation helper verifying numeric literals (multiset counts) and timer units
+    in curated/synthetic rows are grounded in `user_msg`, `prev_result`, or word-number phrases."""
     if "<|" in user_msg:
         return False
     if call.name == "time":

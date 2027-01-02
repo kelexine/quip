@@ -39,7 +39,7 @@ def parse_timer_seconds(arg: str) -> int | None:
 
 
 def tool_error_for(name: str | None) -> str:
-    """Return canonical typed error string (`error:<kind>`) for a failed or ungrounded tool."""
+    """Return canonical typed error string (`error:<kind>`) for a failed or unknown tool."""
     if name in ("calc", "timer", "cancel_timer"):
         return f"error:{name}"
     return "error:tool"
