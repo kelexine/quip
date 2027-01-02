@@ -17,7 +17,7 @@ from quip.model import build_model
 from quip.tools import SPECIALS
 
 MAGIC = 0x50495551  # "QUIP" LE
-VERSION = 1
+VERSION = 2
 
 _E2M1_VALS = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
 _E2M1_MIDS = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
@@ -140,6 +140,16 @@ def export_qbin(ckpt: Path, tokenizer_path: Path, out: Path) -> dict[str, int]:
 
     add_fp16(model.final_norm.weight)
 
+    add_fp16(model.loop_gate.weight)
+    add_fp16(model.loop_gate.bias)
+    add_fp16(model.loop_gamma)
+    add_fp16(model.loop_entry_scale)
+    add_fp16(model.loop_entry_shift)
+    add_fp16(model.loop_entry_hin)
+    add_fp16(model.loop_exit_gate)
+    add_fp16(model.loop_final_scale)
+    add_fp16(model.loop_final_shift)
+
     n_mxfp4_blocks = len(exp_buf)
     n_fp16_params = len(fp16_buf) // 2
     assert n_mxfp4_blocks * 32 + n_fp16_params == cfg.num_parameters()
@@ -172,6 +182,7 @@ def export_qbin(ckpt: Path, tokenizer_path: Path, out: Path) -> dict[str, int]:
     tmp.replace(out)
     total_bytes = out.stat().st_size
     return {
+        "version": VERSION,
         "bytes": total_bytes,
         "params": cfg.num_parameters(),
         "mxfp4_blocks": n_mxfp4_blocks,
