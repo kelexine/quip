@@ -18,6 +18,32 @@ struct Rat {
     den: i64,
 }
 
+@derive(Copy, Eq)
+pub enum CalcErr {
+    DivZero,
+    Overflow,
+    Invalid,
+}
+
+pub enum CalcOutcome {
+    Ok { text: str },
+    Err { err: CalcErr },
+}
+
+pub fn calc_err_str(err: CalcErr) -> str {
+    match err {
+        CalcErr.DivZero => "error:div0",
+        CalcErr.Overflow => "error:overflow",
+        CalcErr.Invalid => "error:calc",
+    }
+}
+
+@derive(Copy)
+enum RatRes {
+    Ok { val: Rat },
+    Err { err: CalcErr },
+}
+
 priv fn abs_u64(x: i64) -> u64 {
     if x < 0i64 {
         (-(x + 1i64)).to_u64() + 1u64
@@ -68,61 +94,61 @@ priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
     a
 }
 
-priv fn rat_norm(num_in: i64, den_in: i64) -> Option<Rat> {
+priv fn rat_norm(num_in: i64, den_in: i64) -> RatRes {
     let num = num_in
     let den = den_in
     if den == 0i64 {
-        return Option.None
+        return RatRes.Err { err: CalcErr.DivZero }
     }
     if den < 0i64 {
-        let .Some(nn) = checked_neg_i64(num) else { return Option.None }
-        let .Some(nd) = checked_neg_i64(den) else { return Option.None }
+        let .Some(nn) = checked_neg_i64(num) else { return RatRes.Err { err: CalcErr.Overflow } }
+        let .Some(nd) = checked_neg_i64(den) else { return RatRes.Err { err: CalcErr.Overflow } }
         num = nn
         den = nd
     }
     if num == 0i64 {
-        return Option.Some(Rat { num: 0i64, den: 1i64 })
+        return RatRes.Ok { val: Rat { num: 0i64, den: 1i64 } }
     }
     let g = gcd_u64(abs_u64(num), den.to_u64())
     if g > 9_223_372_036_854_775_807u64 {
-        return Option.None
+        return RatRes.Err { err: CalcErr.Overflow }
     }
     let g_i64 = g.to_i64()
     num = num / g_i64
     den = den / g_i64
     if den > MAX_DEN {
-        return Option.None
+        return RatRes.Err { err: CalcErr.Overflow }
     }
-    Option.Some(Rat { num: num, den: den })
+    RatRes.Ok { val: Rat { num: num, den: den } }
 }
 
-priv fn rat_add(a: Rat, b: Rat, sub: bool) -> Option<Rat> {
+priv fn rat_add(a: Rat, b: Rat, sub: bool) -> RatRes {
     let g = gcd_u64(a.den.to_u64(), b.den.to_u64()).to_i64()
     let ad_g = a.den / g
     let bd_g = b.den / g
-    let .Some(lhs) = checked_mul_i64(a.num, bd_g) else { return Option.None }
-    let .Some(rhs) = checked_mul_i64(b.num, ad_g) else { return Option.None }
+    let .Some(lhs) = checked_mul_i64(a.num, bd_g) else { return RatRes.Err { err: CalcErr.Overflow } }
+    let .Some(rhs) = checked_mul_i64(b.num, ad_g) else { return RatRes.Err { err: CalcErr.Overflow } }
     let num_opt = if sub { checked_sub_i64(lhs, rhs) } else { checked_add_i64(lhs, rhs) }
-    let .Some(num) = num_opt else { return Option.None }
-    let .Some(den) = checked_mul_i64(a.den, bd_g) else { return Option.None }
+    let .Some(num) = num_opt else { return RatRes.Err { err: CalcErr.Overflow } }
+    let .Some(den) = checked_mul_i64(a.den, bd_g) else { return RatRes.Err { err: CalcErr.Overflow } }
     rat_norm(num, den)
 }
 
-priv fn rat_mul(a: Rat, b: Rat) -> Option<Rat> {
+priv fn rat_mul(a: Rat, b: Rat) -> RatRes {
     let g1 = gcd_u64(abs_u64(a.num), b.den.to_u64()).to_i64()
     let g2 = gcd_u64(abs_u64(b.num), a.den.to_u64()).to_i64()
-    let .Some(num) = checked_mul_i64(a.num / g1, b.num / g2) else { return Option.None }
-    let .Some(den) = checked_mul_i64(a.den / g2, b.den / g1) else { return Option.None }
+    let .Some(num) = checked_mul_i64(a.num / g1, b.num / g2) else { return RatRes.Err { err: CalcErr.Overflow } }
+    let .Some(den) = checked_mul_i64(a.den / g2, b.den / g1) else { return RatRes.Err { err: CalcErr.Overflow } }
     rat_norm(num, den)
 }
 
-priv fn rat_div(a: Rat, b: Rat) -> Option<Rat> {
+priv fn rat_div(a: Rat, b: Rat) -> RatRes {
     if b.num == 0i64 {
-        return Option.None
+        return RatRes.Err { err: CalcErr.DivZero }
     }
     if b.num < 0i64 {
-        let .Some(nn) = checked_neg_i64(b.den) else { return Option.None }
-        let .Some(nd) = checked_neg_i64(b.num) else { return Option.None }
+        let .Some(nn) = checked_neg_i64(b.den) else { return RatRes.Err { err: CalcErr.Overflow } }
+        let .Some(nd) = checked_neg_i64(b.num) else { return RatRes.Err { err: CalcErr.Overflow } }
         rat_mul(a, Rat { num: nn, den: nd })
     } else {
         rat_mul(a, Rat { num: b.den, den: b.num })
@@ -202,7 +228,7 @@ priv fn peek_byte(bytes: [u8], st: CalcState) -> Option<u8> {
     }
 }
 
-priv fn parse_number(bytes: [u8], mut st: CalcState) -> Option<Rat> {
+priv fn parse_number(bytes: [u8], mut st: CalcState) -> RatRes {
     let int_digits = 0u64
     let val = 0i64
     while peek_byte(bytes, st) is .Some(b) {
@@ -211,13 +237,13 @@ priv fn parse_number(bytes: [u8], mut st: CalcState) -> Option<Rat> {
         }
         int_digits = int_digits + 1u64
         if int_digits > MAX_INT_DIGITS {
-            return Option.None
+            return RatRes.Err { err: CalcErr.Invalid }
         }
         val = val * 10i64 + (b - 48u8).to_i64()
         st.pos = st.pos + 1u64
     }
     if int_digits == 0u64 {
-        return Option.None
+        return RatRes.Err { err: CalcErr.Invalid }
     }
     if peek_byte(bytes, st) is .Some(dot) {
         if dot == 46u8 {
@@ -231,59 +257,68 @@ priv fn parse_number(bytes: [u8], mut st: CalcState) -> Option<Rat> {
                 }
                 fdigits = fdigits + 1u64
                 if fdigits > MAX_FRAC_DIGITS || int_digits + fdigits > MAX_INT_DIGITS {
-                    return Option.None
+                    return RatRes.Err { err: CalcErr.Invalid }
                 }
                 fval = fval * 10i64 + (b - 48u8).to_i64()
                 den = den * 10i64
                 st.pos = st.pos + 1u64
             }
             if fdigits == 0u64 {
-                return Option.None
+                return RatRes.Err { err: CalcErr.Invalid }
             }
-            let .Some(scaled) = checked_mul_i64(val, den) else { return Option.None }
-            let .Some(num) = checked_add_i64(scaled, fval) else { return Option.None }
+            let .Some(scaled) = checked_mul_i64(val, den) else { return RatRes.Err { err: CalcErr.Overflow } }
+            let .Some(num) = checked_add_i64(scaled, fval) else { return RatRes.Err { err: CalcErr.Overflow } }
             return rat_norm(num, den)
         }
     }
-    Option.Some(Rat { num: val, den: 1i64 })
+    RatRes.Ok { val: Rat { num: val, den: 1i64 } }
 }
 
-priv fn parse_primary(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
+priv fn parse_primary(bytes: [u8], mut st: CalcState, depth: u64) -> RatRes {
     if peek_byte(bytes, st) is .Some(ch) {
         if ch == 40u8 {
             if depth >= CALC_MAX_DEPTH {
-                return Option.None
+                return RatRes.Err { err: CalcErr.Invalid }
             }
             st.pos = st.pos + 1u64
-            let .Some(v) = parse_add(bytes, mut st, depth + 1u64) else { return Option.None }
-            let .Some(close) = peek_byte(bytes, st) else { return Option.None }
+            let v = match parse_add(bytes, mut st, depth + 1u64) {
+                RatRes.Ok { val } => val,
+                RatRes.Err { err } => return RatRes.Err { err: err },
+            }
+            let .Some(close) = peek_byte(bytes, st) else { return RatRes.Err { err: CalcErr.Invalid } }
             if close != 41u8 {
-                return Option.None
+                return RatRes.Err { err: CalcErr.Invalid }
             }
             st.pos = st.pos + 1u64
-            return Option.Some(v)
+            return RatRes.Ok { val: v }
         }
     }
     parse_number(bytes, mut st)
 }
 
-priv fn parse_unary(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
+priv fn parse_unary(bytes: [u8], mut st: CalcState, depth: u64) -> RatRes {
     if depth > CALC_MAX_DEPTH {
-        return Option.None
+        return RatRes.Err { err: CalcErr.Invalid }
     }
     if peek_byte(bytes, st) is .Some(ch) {
         if ch == 45u8 {
             st.pos = st.pos + 1u64
-            let .Some(v) = parse_primary(bytes, mut st, depth + 1u64) else { return Option.None }
-            let .Some(nn) = checked_neg_i64(v.num) else { return Option.None }
-            return Option.Some(Rat { num: nn, den: v.den })
+            let v = match parse_primary(bytes, mut st, depth + 1u64) {
+                RatRes.Ok { val } => val,
+                RatRes.Err { err } => return RatRes.Err { err: err },
+            }
+            let .Some(nn) = checked_neg_i64(v.num) else { return RatRes.Err { err: CalcErr.Overflow } }
+            return RatRes.Ok { val: Rat { num: nn, den: v.den } }
         }
     }
     parse_primary(bytes, mut st, depth)
 }
 
-priv fn parse_mul(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
-    let .Some(acc) = parse_unary(bytes, mut st, depth) else { return Option.None }
+priv fn parse_mul(bytes: [u8], mut st: CalcState, depth: u64) -> RatRes {
+    let acc = match parse_unary(bytes, mut st, depth) {
+        RatRes.Ok { val } => val,
+        RatRes.Err { err } => return RatRes.Err { err: err },
+    }
     while peek_byte(bytes, st) is .Some(op) {
         if op != 42u8 && op != 47u8 {
             break
@@ -291,18 +326,26 @@ priv fn parse_mul(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
         st.pos = st.pos + 1u64
         st.ops = st.ops + 1u64
         if st.ops > CALC_MAX_OPS {
-            return Option.None
+            return RatRes.Err { err: CalcErr.Invalid }
         }
-        let .Some(rhs) = parse_unary(bytes, mut st, depth) else { return Option.None }
+        let rhs = match parse_unary(bytes, mut st, depth) {
+            RatRes.Ok { val } => val,
+            RatRes.Err { err } => return RatRes.Err { err: err },
+        }
         let next = if op == 42u8 { rat_mul(acc, rhs) } else { rat_div(acc, rhs) }
-        let .Some(nv) = next else { return Option.None }
-        acc = nv
+        acc = match next {
+            RatRes.Ok { val } => val,
+            RatRes.Err { err } => return RatRes.Err { err: err },
+        }
     }
-    Option.Some(acc)
+    RatRes.Ok { val: acc }
 }
 
-priv fn parse_add(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
-    let .Some(acc) = parse_mul(bytes, mut st, depth) else { return Option.None }
+priv fn parse_add(bytes: [u8], mut st: CalcState, depth: u64) -> RatRes {
+    let acc = match parse_mul(bytes, mut st, depth) {
+        RatRes.Ok { val } => val,
+        RatRes.Err { err } => return RatRes.Err { err: err },
+    }
     while peek_byte(bytes, st) is .Some(op) {
         if op != 43u8 && op != 45u8 {
             break
@@ -310,33 +353,40 @@ priv fn parse_add(bytes: [u8], mut st: CalcState, depth: u64) -> Option<Rat> {
         st.pos = st.pos + 1u64
         st.ops = st.ops + 1u64
         if st.ops > CALC_MAX_OPS {
-            return Option.None
+            return RatRes.Err { err: CalcErr.Invalid }
         }
-        let .Some(rhs) = parse_mul(bytes, mut st, depth) else { return Option.None }
-        let .Some(nv) = rat_add(acc, rhs, op == 45u8) else { return Option.None }
-        acc = nv
+        let rhs = match parse_mul(bytes, mut st, depth) {
+            RatRes.Ok { val } => val,
+            RatRes.Err { err } => return RatRes.Err { err: err },
+        }
+        acc = match rat_add(acc, rhs, op == 45u8) {
+            RatRes.Ok { val } => val,
+            RatRes.Err { err } => return RatRes.Err { err: err },
+        }
     }
-    Option.Some(acc)
+    RatRes.Ok { val: acc }
 }
 
-priv fn eval_rat(expr: str) -> Option<Rat> {
+priv fn eval_rat(expr: str) -> RatRes {
     let bytes: [u8] = expr
     if bytes.len() == 0u64 || bytes.len() > CALC_MAX_EXPR_LEN {
-        return Option.None
+        return RatRes.Err { err: CalcErr.Invalid }
     }
     let st = CalcState { pos: 0u64, ops: 0u64 }
-    let .Some(val) = parse_add(bytes, mut st, 0u64) else { return Option.None }
-    if st.pos != bytes.len() || st.ops == 0u64 {
-        return Option.None
+    let val = match parse_add(bytes, mut st, 0u64) {
+        RatRes.Ok { val } => val,
+        RatRes.Err { err } => return RatRes.Err { err: err },
     }
-    Option.Some(val)
+    if st.pos != bytes.len() || st.ops == 0u64 {
+        return RatRes.Err { err: CalcErr.Invalid }
+    }
+    RatRes.Ok { val: val }
 }
 
-/// Evaluate a bounded expression and format as exact integer or 4-decimal rounded string.
-pub fn calc_fmt(expr: str) -> Option<str> {
-    if eval_rat(expr) is .Some(r) {
-        Option.Some(format_rat(r))
-    } else {
-        Option.None
+/// Evaluate a bounded expression returning formatted string or typed `CalcErr`.
+pub fn calc_fmt_typed(expr: str) -> CalcOutcome {
+    match eval_rat(expr) {
+        RatRes.Ok { val } => CalcOutcome.Ok { text: format_rat(val) },
+        RatRes.Err { err } => CalcOutcome.Err { err: err },
     }
 }

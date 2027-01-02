@@ -268,8 +268,6 @@ pub fn chat_turn(
         tool_kind = fu.kind
         tool_arg = move fu.arg
         tool_res = move fu.res
-    } else {
-        std.text.clear(mut chat.last_tool_result)
     }
 
     session_stats_add(mut chat.session, stats)
@@ -311,16 +309,18 @@ priv fn run_tool_followup(
 
     let kind = QuipToolKind.None
     let arg_out = ""
-    let res_out = "error"
+    let res_out = "error:tool"
     if parse_call(call_buf) is .Some(call) {
         kind = call.kind
         arg_out = call.arg.clone()
         if tool_args_grounded(call, user_msg, prev_opt) {
             let res = exec_call(call, fixed_now, on_timer_op)
-            if call.kind == QuipToolKind.Calc && res != "error" {
+            if call.kind == QuipToolKind.Calc && !std.text.starts_with(res, "error") {
                 chat.last_tool_result = res.clone()
             }
             res_out = move res
+        } else {
+            res_out = tool_error_for(call.kind)
         }
     }
     let tt1 = now_ns()

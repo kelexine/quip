@@ -764,7 +764,16 @@ priv fn fmt_time_12h(hour: u8, min: u8) -> str {
     "$hs:$mm $period"
 }
 
-/// Execute a parsed tool call and return its string result (`"error"` on failure).
+pub fn tool_error_for(k: QuipToolKind) -> str {
+    match k {
+        QuipToolKind.Calc => "error:calc",
+        QuipToolKind.Timer => "error:timer",
+        QuipToolKind.CancelTimer => "error:cancel_timer",
+        QuipToolKind.Time | QuipToolKind.None => "error:tool",
+    }
+}
+
+/// Execute a parsed tool call and return its string result (`"error:<kind>"` on failure).
 /// `on_timer_op` receives `TimerOp.Schedule { secs }` (return >= 0 ok, < 0 error)
 /// or `TimerOp.Cancel { secs }` (`0` = all, `> 0` = matching duration; return count >= 0, < 0 error).
 pub fn exec_call(
@@ -774,16 +783,19 @@ pub fn exec_call(
 ) -> str needs { std.sys.Clock } {
     match call.kind {
         QuipToolKind.Calc => {
-            if calc_fmt(call.arg) is .Some(s) { s } else { "error" }
+            match calc_fmt_typed(call.arg) {
+                CalcOutcome.Ok { text } => move text,
+                CalcOutcome.Err { err } => calc_err_str(err),
+            }
         },
         QuipToolKind.Time => {
             let ct = if fixed_now is .Some(f) { f } else { local_hh_mm() }
             fmt_time_12h(ct.hour, ct.min)
         },
         QuipToolKind.Timer => {
-            let .Some(secs) = parse_timer_seconds(call.arg) else { return "error" }
+            let .Some(secs) = parse_timer_seconds(call.arg) else { return "error:timer" }
             if on_timer_op(TimerOp.Schedule { secs: secs }) < 0i64 {
-                return "error"
+                return "error:timer"
             }
             let out = std.text.with_capacity(16u64)
             std.text.push_i64(mut out, secs)
@@ -793,17 +805,17 @@ pub fn exec_call(
             let target = if call.arg == "" || call.arg == "all" {
                 0i64
             } else {
-                let .Some(secs) = parse_timer_seconds(call.arg) else { return "error" }
+                let .Some(secs) = parse_timer_seconds(call.arg) else { return "error:cancel_timer" }
                 secs
             }
             let removed = on_timer_op(TimerOp.Cancel { secs: target })
             if removed < 0i64 {
-                return "error"
+                return "error:cancel_timer"
             }
             let out = std.text.with_capacity(16u64)
             std.text.push_i64(mut out, removed)
             out
         },
-        QuipToolKind.None => "error",
+        QuipToolKind.None => "error:tool",
     }
 }

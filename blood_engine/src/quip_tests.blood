@@ -5,15 +5,17 @@
 namespace quip
 
 priv fn assert_calc_some(expr: str, expected: str) {
-    let .Some(got) = calc_fmt(expr) else {
-        assert false
-        return
+    match calc_fmt_typed(expr) {
+        CalcOutcome.Ok { text } => assert text == expected,
+        CalcOutcome.Err { .. } => assert false,
     }
-    assert got == expected
 }
 
 priv fn assert_calc_none(expr: str) {
-    assert calc_fmt(expr) is .None
+    match calc_fmt_typed(expr) {
+        CalcOutcome.Ok { .. } => assert false,
+        CalcOutcome.Err { .. } => {},
+    }
 }
 
 priv fn must_parse_call(text: str) -> QuipCall {
@@ -83,7 +85,9 @@ test "protocol parse exec and timer seconds" {
         assert exec_call(c2, Option.None, test_noop_op) == "0.1111"
 
         let c3 = must_parse_call("<|t|>calc 10/0")
-        assert exec_call(c3, Option.None, test_noop_op) == "error"
+        assert exec_call(c3, Option.None, test_noop_op) == "error:div0"
+        assert exec_call(must_parse_call("<|t|>calc 9999999999*9999999999"), Option.None, test_noop_op) == "error:overflow"
+        assert exec_call(must_parse_call("<|t|>calc 42"), Option.None, test_noop_op) == "error:calc"
 
         let c4 = must_parse_call("<|t|>time")
         assert exec_call(c4, Option.Some(ClockTime { hour: 0u8, min: 0u8 }), test_noop_op) == "12:00 AM"
@@ -118,7 +122,7 @@ test "protocol parse exec and timer seconds" {
         }) == "434"
 
         let c8 = must_parse_call("<|t|>timer 2h")
-        assert exec_call(c8, Option.None, |_op| { -1i64 }) == "error"
+        assert exec_call(c8, Option.None, |_op| { -1i64 }) == "error:timer"
 
         let ca = must_parse_call("<|t|>cancel_timer all")
         assert ca.kind == QuipToolKind.CancelTimer
@@ -129,7 +133,7 @@ test "protocol parse exec and timer seconds" {
                 _ => -1i64,
             }
         }) == "2"
-        assert exec_call(ca, Option.None, |_op| { -1i64 }) == "error"
+        assert exec_call(ca, Option.None, |_op| { -1i64 }) == "error:cancel_timer"
 
         let cd = must_parse_call("<|t|>cancel_timer 5m")
         assert exec_call(cd, Option.None, |op| {
@@ -138,7 +142,7 @@ test "protocol parse exec and timer seconds" {
                 _ => -1i64,
             }
         }) == "1"
-        assert exec_call(must_parse_call("<|t|>cancel_timer 0m"), Option.None, test_noop_op) == "error"
+        assert exec_call(must_parse_call("<|t|>cancel_timer 0m"), Option.None, test_noop_op) == "error:cancel_timer"
 
         assert parse_timer_seconds("15m1h") is .None
         assert parse_timer_seconds("1h2m3s") is .None
