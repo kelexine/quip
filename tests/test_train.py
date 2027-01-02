@@ -145,6 +145,22 @@ def test_compiled_fp16_kda_and_mhc_stay_finite():
     )
     assert adam_changed and muon_changed
 
+    # Regression: AttnRes torch.matmul(h_k, q_res) on high-norm fp32 residual history (>65504)
+    # must stay in fp32 under fp16 autocast instead of downcasting to fp16 inf -> softmax NaN.
+    with torch.no_grad():
+        for p in raw.passes:
+            p.attn_res_q.fill_(0.001)
+    set_qat_enabled(raw, False)
+    hook = raw.layers[0].ffn.register_forward_hook(lambda _m, _i, o: o + 45_000.0)
+    try:
+        opt.zero_grad()
+        loss_hi = _AmpModule(raw, "cpu", torch.float16)(x, y)
+        assert torch.isfinite(loss_hi), f"high-norm residual overflowed AttnRes under fp16 autocast: {loss_hi}"
+        loss_hi.backward()
+        assert all(torch.isfinite(p.grad).all() for p in raw.parameters() if p.grad is not None)
+    finally:
+        hook.remove()
+
 
 def test_train_fails_fast_on_persistent_nonfinite_grads(tmp_path, monkeypatch):
     """If grads stay non-finite for 50 consecutive steps, train() must raise instead of

@@ -464,7 +464,10 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                             f"(consec_skipped={consec_skipped}, scale={cur_scale})"
                         )
                 if not math.isfinite(loss_val):
-                    raise RuntimeError(f"loss became non-finite ({loss_val}) at step {step}")
+                    raise RuntimeError(
+                        f"loss became non-finite ({loss_val}) at step {step} "
+                        f"(amp={amp_label}, scale={cur_scale:g}, consec_skipped={consec_skipped})"
+                    )
                 if use_bf16 and total_norm is not None and not math.isfinite(total_norm.item()):
                     raise RuntimeError(f"grad norm became non-finite at step {step}")
                 if is_main:

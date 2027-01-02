@@ -630,15 +630,16 @@ class CalcSeekModel(nn.Module):
                     h_stream = s0
 
                 if adp.use_attn_res:
-                    # Stack-free Kimi K3 AttnRes: only stack scalar scores (K, B, T), avoiding
-                    # O(L^2) full-tensor copies of history into (K, B, T, C) buffers.
-                    q_res = adp.attn_res_q.float() * inv_sqrt_d
-                    scores = torch.stack([torch.matmul(h_k, q_res) for h_k in history], dim=0)
-                    weights = torch.softmax(scores, dim=0)
-                    attn_res_acc = weights[0].unsqueeze(-1) * history[0]
-                    for k_idx in range(1, len(history)):
-                        attn_res_acc = attn_res_acc + weights[k_idx].unsqueeze(-1) * history[k_idx]
-                    h_in = 0.5 * h_stream + 0.5 * attn_res_acc
+                    # Stack-free Kimi K3 AttnRes: disable autocast so torch.matmul on the
+                    # unnormalized fp32 residual history cannot downcast and overflow fp16.
+                    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                        q_res = adp.attn_res_q.float() * inv_sqrt_d
+                        scores = torch.stack([torch.matmul(h_k, q_res) for h_k in history], dim=0)
+                        weights = torch.softmax(scores, dim=0)
+                        attn_res_acc = weights[0].unsqueeze(-1) * history[0]
+                        for k_idx in range(1, len(history)):
+                            attn_res_acc = attn_res_acc + weights[k_idx].unsqueeze(-1) * history[k_idx]
+                        h_in = 0.5 * h_stream + 0.5 * attn_res_acc
                 else:
                     h_in = h_stream
 
