@@ -168,3 +168,96 @@ def test_malformed_qbin_rejected_safely(tmp_path):
             capture_output=True, text=True,
         )
         assert proc.returncode == 1, f"{name}: expected rc=1, got {proc.returncode}"
+
+
+def test_v2_adaptive_loop_parity(tmp_path):
+    """Exported .qbin v2 (Dory2.0 adaptive looping) must match PyTorch across k=1..4,
+    agree across C11/Rust/Blood engines, support -K last-loop KV cache, and reject k > K."""
+    quip_bin = _ensure_c_binary()
+    root = Path(__file__).resolve().parents[1]
+    extra_bins = [
+        p for p in (root / "rust_engine/target/release/quip", root / "blood_engine/quip")
+        if p.exists()
+    ]
+
+    cfg = QuipConfig(
+        vocab_size=256, d_emb=32, d_model=64, n_unique_layers=6, n_loops=4,
+        n_q_heads=4, n_kv_heads=2, d_ff=96, max_seq_len=128,
+    )
+    docs = list(conversations(400, seed=7))
+    tok = tokenizer.train(docs, cfg.vocab_size)
+    tok_path = tmp_path / "tokenizer.json"
+    tok.save(str(tok_path))
+
+    torch.manual_seed(321)
+    model = build_model(cfg)
+    with torch.no_grad():
+        model.loop_gate.weight.normal_(0.0, 0.08)
+        model.loop_gate.bias.normal_(0.0, 0.15)
+        model.loop_gamma.normal_(0.2, 0.25)
+        model.loop_entry_scale.normal_(0.0, 0.1)
+        model.loop_entry_shift.normal_(0.0, 0.05)
+        model.loop_entry_hin.normal_(0.0, 0.15)
+        model.loop_exit_gate.normal_(0.0, 0.25)
+        model.loop_final_scale.normal_(0.0, 0.08)
+        model.loop_final_shift.normal_(0.0, 0.05)
+    model.eval()
+
+    ckpt_path = tmp_path / "model_v2.pt"
+    checkpoint.save(ckpt_path, {"model": model.state_dict(), "config": vars(cfg)})
+    qbin_path = tmp_path / "model_v2.qbin"
+    info = export_qbin(ckpt_path, tok_path, qbin_path)
+    assert info["version"] == 2 and info["params"] == cfg.num_parameters()
+
+    set_qat_enabled(model, True)
+    prompt = "<|u|>what is 47 times 83?<|a|>"
+    pt_ids = tok.encode(prompt).ids
+
+    def run_bin(binary: Path, *extra: str) -> tuple[list[int], np.ndarray, list[int]]:
+        res = subprocess.run(
+            [str(binary), "-m", str(qbin_path), "-P", prompt, "-n", "8", *extra],
+            check=True, capture_output=True, text=True,
+        )
+        lines = dict(line.split(":", 1) for line in res.stdout.strip().splitlines())
+        return (
+            [int(x) for x in lines["BPE"].split()],
+            np.array([float(x) for x in lines["LOGITS"].split()], dtype=np.float32),
+            [int(x) for x in lines["GREEDY"].split()],
+        )
+
+    logits_by_k: dict[int, np.ndarray] = {}
+    for k in (1, 2, 3, 4):
+        c_ids, c_logits, c_greedy = run_bin(quip_bin, "-L", str(k))
+        assert c_ids == pt_ids
+        pt_logits = _next_logits(model, pt_ids, cfg.max_seq_len, torch.device("cpu"), n_loops=k)
+        mean_err = float(np.mean(np.abs(pt_logits[: len(c_logits)].numpy() - c_logits)))
+        max_err = float(np.max(np.abs(pt_logits[: len(c_logits)].numpy() - c_logits)))
+        assert mean_err < 0.01 and max_err < 0.02, f"k={k}: mean={mean_err} max={max_err}"
+        logits_by_k[k] = c_logits
+
+        for other in extra_bins:
+            o_ids, o_logits, o_greedy = run_bin(other, "-L", str(k))
+            assert o_ids == c_ids and o_greedy == c_greedy, f"{other.name} k={k} greedy mismatch"
+            # Allow 1-ULP FMA tie-breaks on INT8 activation quantization boundaries across 24 passes.
+            assert float(np.max(np.abs(o_logits - c_logits))) < 1e-3
+
+    # Distinct k values must produce distinct logits once conditioning heads are non-zero
+    assert not np.allclose(logits_by_k[1], logits_by_k[4], atol=1e-3)
+
+    # -K at k=1 must be bit-identical to standard KV cache; at k=4 all engines must match each other
+    _, c_k1_kv, g_k1_kv = run_bin(quip_bin, "-L", "1", "-K")
+    assert np.allclose(c_k1_kv, logits_by_k[1], atol=1e-6)
+    _, c_k4_kv, g_k4_kv = run_bin(quip_bin, "-L", "4", "-K")
+    assert len(g_k1_kv) >= 1
+    for other in extra_bins:
+        _, o_k4_kv, og_k4_kv = run_bin(other, "-L", "4", "-K")
+        assert og_k4_kv == g_k4_kv, f"{other.name} -L 4 -K greedy mismatch"
+        assert float(np.max(np.abs(o_k4_kv - c_k4_kv))) < 1e-3
+
+    # Out-of-range -L 5 (> model.n_loops=4) must fail cleanly
+    for binary in [quip_bin, *extra_bins]:
+        bad = subprocess.run(
+            [str(binary), "-m", str(qbin_path), "-L", "5", "-p", "hi"],
+            capture_output=True, text=True,
+        )
+        assert bad.returncode != 0, f"{binary.name} accepted -L 5 for 4-loop model"

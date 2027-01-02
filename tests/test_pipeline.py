@@ -359,7 +359,7 @@ def test_bundled_pretrain_math_dataset():
     assert math_path.exists()
     raw = math_path.read_text(encoding="ascii")
     docs = list(from_jsonl(math_path))
-    assert len(docs) == 2500
+    assert len(docs) == 5000
     assert len(docs) == len(set(docs)), "duplicate entries in curated/pretrain_math.jsonl"
     assert all("<|t|>" not in d for d in docs), "pretrain_math.jsonl must stay tool-less (pretrain-only)"
     assert raw.isascii()
