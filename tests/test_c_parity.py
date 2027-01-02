@@ -261,3 +261,59 @@ def test_v2_adaptive_loop_parity(tmp_path):
             capture_output=True, text=True,
         )
         assert bad.returncode != 0, f"{binary.name} accepted -L 5 for 4-loop model"
+
+
+def _build_oversized_state_qbin(version: int) -> bytes:
+    """Build a valid ~250 KiB .qbin (v1 or v2) whose header asks for a ~1 GiB KV cache."""
+    vocab_size, d_emb, d_model, d_ff = 128, 32, 128, 128
+    n_unique, n_loops, n_q, n_kv, max_seq, kda_mask = 4, 32, 4, 4, 8192, 0
+    d_head, d_kv, n_eff = d_model // n_q, n_kv * (d_model // n_q), n_unique * n_loops
+    n_blks = (vocab_size * d_emb) // 32 + (d_model * d_emb) // 32
+    n_fp16 = 0
+    for _ in range(n_unique):
+        n_blks += (
+            (d_model * d_model) // 32 + 2 * (d_kv * d_model) // 32 + (d_model * d_model) // 32
+            + 2 * (d_ff * d_model) // 32 + (d_model * d_ff) // 32
+        )
+        n_fp16 += n_q * (d_model + 1)
+    n_fp16 += n_eff * (2 * d_model + 2 * d_head + d_model + d_model + 1 + 2 + 2) + d_model
+    if version == 2:
+        n_slots = (n_loops * (n_loops + 1)) // 2
+        n_entry = (n_loops * (n_loops - 1)) // 2
+        n_fp16 += d_model * d_model + 2 * d_model + 3 * n_entry * d_model + n_slots * d_model + 2 * n_loops * d_model
+
+    blob = bytearray(b"?" * vocab_size)
+    voff = list(range(vocab_size))
+    vlen = [1] * vocab_size
+    b2t = [-1] * 128
+    out = bytearray()
+    out += struct.pack(
+        "<17I", 0x50495551, version, vocab_size, d_emb, d_model, d_ff,
+        n_unique, n_loops, n_q, n_kv, max_seq, 7, n_blks, n_fp16, len(blob), 0, kda_mask,
+    )
+    out += bytes(n_blks * 16 + n_blks)
+    out += struct.pack(f"<{n_fp16}H", *([0x3C00] * n_fp16))
+    out += blob
+    out += struct.pack(f"<{vocab_size}I", *voff)
+    out += struct.pack(f"<{vocab_size}H", *vlen)
+    out += struct.pack("<128h", *b2t)
+    return bytes(out)
+
+
+def test_oversized_state_qbin_rejected_across_engines(tmp_path):
+    """Crafted small v1/v2 .qbin files requesting >256 MiB state must exit cleanly (rc=1) across C11/Rust/Blood."""
+    quip_bin = _ensure_c_binary()
+    root = Path(__file__).resolve().parents[1]
+    bins = [
+        quip_bin,
+        *[p for p in (root / "rust_engine/target/release/quip", root / "blood_engine/quip") if p.exists()],
+    ]
+    for version in (1, 2):
+        bad_path = tmp_path / f"oversized_v{version}.qbin"
+        bad_path.write_bytes(_build_oversized_state_qbin(version))
+        for binary in bins:
+            proc = subprocess.run(
+                [str(binary), "-m", str(bad_path), "-p", "hi"],
+                capture_output=True, text=True,
+            )
+            assert proc.returncode == 1, f"{binary} v{version}: expected rc=1, got {proc.returncode}"
