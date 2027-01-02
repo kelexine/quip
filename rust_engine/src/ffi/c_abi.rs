@@ -169,7 +169,7 @@ pub unsafe extern "C" fn quip_ffi_chat_reset(handle: *mut QuipFfiHandle) {
         if !handle.is_null() {
             // SAFETY: caller guarantees valid pointer and exclusive access to `chat`.
             unsafe {
-                (*handle).stop.store(false, Ordering::Relaxed);
+                (*handle).stop.store(false, Ordering::Release);
                 (*(*handle).chat.get()).reset();
             }
         }
@@ -187,7 +187,7 @@ pub unsafe extern "C" fn quip_ffi_chat_cancel(handle: *const QuipFfiHandle) {
         if !handle.is_null() {
             // SAFETY: only accesses the atomic `stop` field via raw projection, never aliasing `chat`.
             unsafe {
-                (*std::ptr::addr_of!((*handle).stop)).store(true, Ordering::Relaxed);
+                (*std::ptr::addr_of!((*handle).stop)).store(true, Ordering::Release);
             }
         }
     });
@@ -254,7 +254,14 @@ pub unsafe extern "C" fn quip_ffi_chat_turn(
                 &*std::ptr::addr_of!((*handle).stop),
             )
         };
-        stop.store(false, Ordering::Relaxed);
+        struct ClearStopOnExit<'a>(&'a AtomicBool);
+        impl Drop for ClearStopOnExit<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        // Preserve any cancel issued right before turn entry, then clear on exit for the next turn.
+        let _clear_stop = ClearStopOnExit(stop);
 
         let (status, stats) = if let Some(c_cb) = unsafe { cb.as_ref() } {
             let user = c_cb.user;

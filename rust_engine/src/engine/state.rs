@@ -2,11 +2,12 @@
 // Date: 2026-12-27
 // Purpose: Preallocated inference state and zero-allocation forward step for Quip-1M / CalcSeek-K3.
 
+use crate::error::{LoadError, try_vec_filled};
 use crate::kernels::{
     E2M1_X2, axpy_f32, dot_f32, exp2_i8_minus_1, fast_sigmoid, fast_silu, fast_softplus,
     fp32_matvec_bias, kda_head_step, l2_normalize, mxfp4_matvec, mxfp4_matvec_t, rmsnorm_fp32,
 };
-use crate::model::{QuipLayerLayout, QuipModel, QuipPassLayout};
+use crate::model::{QUIP_MAX_STATE_BYTES, QuipLayerLayout, QuipModel, QuipPassLayout};
 
 const DEFAULT_RNG_SEED: u32 = 0x1234_5678;
 
@@ -62,31 +63,31 @@ pub struct QuipState {
 
 impl QuipState {
     /// Allocate inference state for `model` with sequence limit `max_seq` and RNG `seed`.
-    #[must_use]
-    pub fn new(model: &QuipModel, max_seq: usize, seed: u32) -> Self {
+    pub fn new(model: &QuipModel, max_seq: usize, seed: u32) -> Result<Self, LoadError> {
         Self::new_with_options(model, max_seq, seed, 0, false)
     }
 
     /// Allocate inference state with explicit loop-count override (`0` = model default) and
     /// optional Dory2.0 last-loop KV cache sharing (`last_loop_kv`).
-    #[must_use]
     pub fn new_with_options(
         model: &QuipModel,
         max_seq: usize,
         seed: u32,
         n_loops_run: usize,
         last_loop_kv: bool,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let h = &model.header;
         let max_seq = if max_seq == 0 || max_seq > h.max_seq_len as usize {
             h.max_seq_len as usize
         } else {
             max_seq
         };
-        let n_loops_run = if n_loops_run == 0 || n_loops_run > h.n_loops as usize {
+        let n_loops_run = if n_loops_run == 0 {
             h.n_loops as usize
-        } else {
+        } else if n_loops_run <= h.n_loops as usize {
             n_loops_run
+        } else {
+            return Err(LoadError::InvalidHeader("n_loops"));
         };
         let gqa_slots = if last_loop_kv {
             h.n_gqa_unique as usize
@@ -99,56 +100,108 @@ impl QuipState {
         let d_head = h.d_head as usize;
         let d_kv = h.d_kv as usize;
         let n_q = h.n_q_heads as usize;
-        let n_kv = h.n_kv_heads as usize;
         let n_eff = h.n_eff_layers as usize;
         let vocab_size = h.vocab_size as usize;
 
         let max_dim = d_ff.max(d_model).max(d_emb);
-        let kda_s_n = (h.n_kda_eff as usize) * n_q * d_head * d_head;
-        let kda_c_n = (h.n_kda_eff as usize) * 3 * d_model;
-        let gqa_n = gqa_slots * n_kv * max_seq * d_head;
+        let max_bytes = QUIP_MAX_STATE_BYTES as u64;
+        let overflow_err = || LoadError::StateTooLarge {
+            bytes: u64::MAX,
+            max: max_bytes,
+        };
 
-        Self {
+        let kda_s_u64 = u64::from(h.n_kda_eff)
+            .checked_mul(u64::from(h.n_q_heads))
+            .and_then(|v| v.checked_mul(u64::from(h.d_head)))
+            .and_then(|v| v.checked_mul(u64::from(h.d_head)))
+            .ok_or_else(overflow_err)?;
+        let kda_c_u64 = u64::from(h.n_kda_eff)
+            .checked_mul(3)
+            .and_then(|v| v.checked_mul(u64::from(h.d_model)))
+            .ok_or_else(overflow_err)?;
+        let gqa_u64 = (gqa_slots as u64)
+            .checked_mul(u64::from(h.n_kv_heads))
+            .and_then(|v| v.checked_mul(max_seq as u64))
+            .and_then(|v| v.checked_mul(u64::from(h.d_head)))
+            .ok_or_else(overflow_err)?;
+        let hist_u64 = (n_eff as u64 + 1)
+            .checked_mul(u64::from(h.d_model))
+            .ok_or_else(overflow_err)?;
+
+        let total_f32 = kda_s_u64
+            .checked_add(kda_c_u64)
+            .and_then(|v| v.checked_add(gqa_u64))
+            .and_then(|v| v.checked_add(gqa_u64))
+            .and_then(|v| v.checked_add(u64::from(h.vocab_size)))
+            .and_then(|v| v.checked_add(hist_u64))
+            .and_then(|v| v.checked_add(14 * u64::from(h.d_model)))
+            .and_then(|v| v.checked_add(2 * u64::from(h.d_kv)))
+            .and_then(|v| v.checked_add(3 * u64::from(h.n_q_heads)))
+            .and_then(|v| v.checked_add(2 * u64::from(h.d_ff)))
+            .and_then(|v| v.checked_add(max_seq as u64))
+            .and_then(|v| v.checked_add(n_eff as u64 + 1))
+            .and_then(|v| v.checked_add(2 * u64::from(h.d_head)))
+            .and_then(|v| v.checked_add(u64::from(h.d_emb)))
+            .and_then(|v| v.checked_add(u64::from(h.vocab_size)))
+            .ok_or_else(overflow_err)?;
+        let total_bytes = total_f32
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .and_then(|v| v.checked_add(max_dim as u64))
+            .and_then(|v| v.checked_add(u64::from(h.vocab_size)))
+            .ok_or_else(overflow_err)?;
+        if total_bytes > max_bytes || usize::try_from(total_bytes).is_err() {
+            return Err(LoadError::StateTooLarge {
+                bytes: total_bytes,
+                max: max_bytes,
+            });
+        }
+
+        let kda_s_n = kda_s_u64 as usize;
+        let kda_c_n = kda_c_u64 as usize;
+        let gqa_n = gqa_u64 as usize;
+        let hist_n = hist_u64 as usize;
+
+        Ok(Self {
             pos: 0,
             max_seq,
             n_loops_run,
             last_loop_kv,
             gqa_slots,
             rng_state: if seed != 0 { seed } else { DEFAULT_RNG_SEED },
-            kda_s: vec![0.0; kda_s_n],
-            kda_conv: vec![0.0; kda_c_n],
-            gqa_k: vec![0.0; gqa_n],
-            gqa_v: vec![0.0; gqa_n],
-            logits: vec![0.0; vocab_size],
-            s0: vec![0.0; d_model],
-            s1: vec![0.0; d_model],
-            history: vec![0.0; (n_eff + 1) * d_model],
-            h_in: vec![0.0; d_model],
-            h_mid: vec![0.0; d_model],
-            h_norm: vec![0.0; d_model],
-            h_conv: vec![0.0; d_model],
-            h_in_emb: vec![0.0; d_model],
-            s0_prev: vec![0.0; d_model],
-            s1_prev: vec![0.0; d_model],
-            s_tilde: vec![0.0; d_model],
-            loop_beta: vec![0.0; d_model],
-            q: vec![0.0; d_model],
-            k: vec![0.0; d_kv],
-            v: vec![0.0; d_kv],
-            abg: vec![0.0; 3 * n_q],
-            attn_out: vec![0.0; d_model],
-            ffn_g: vec![0.0; d_ff],
-            ffn_u: vec![0.0; d_ff],
-            ffn_out: vec![0.0; d_model],
-            attn_scores: vec![0.0; max_seq],
-            ar_scores: vec![0.0; n_eff + 1],
-            kda_pred: vec![0.0; d_head],
-            kda_delta: vec![0.0; d_head],
-            h_emb: vec![0.0; d_emb],
-            sample_logits: vec![0.0; vocab_size],
-            xq: vec![0; max_dim],
-            sample_seen: vec![0; vocab_size],
-        }
+            kda_s: try_vec_filled(kda_s_n, 0.0, "kda_s")?,
+            kda_conv: try_vec_filled(kda_c_n, 0.0, "kda_conv")?,
+            gqa_k: try_vec_filled(gqa_n, 0.0, "gqa_k")?,
+            gqa_v: try_vec_filled(gqa_n, 0.0, "gqa_v")?,
+            logits: try_vec_filled(vocab_size, 0.0, "logits")?,
+            s0: try_vec_filled(d_model, 0.0, "s0")?,
+            s1: try_vec_filled(d_model, 0.0, "s1")?,
+            history: try_vec_filled(hist_n, 0.0, "history")?,
+            h_in: try_vec_filled(d_model, 0.0, "h_in")?,
+            h_mid: try_vec_filled(d_model, 0.0, "h_mid")?,
+            h_norm: try_vec_filled(d_model, 0.0, "h_norm")?,
+            h_conv: try_vec_filled(d_model, 0.0, "h_conv")?,
+            h_in_emb: try_vec_filled(d_model, 0.0, "h_in_emb")?,
+            s0_prev: try_vec_filled(d_model, 0.0, "s0_prev")?,
+            s1_prev: try_vec_filled(d_model, 0.0, "s1_prev")?,
+            s_tilde: try_vec_filled(d_model, 0.0, "s_tilde")?,
+            loop_beta: try_vec_filled(d_model, 0.0, "loop_beta")?,
+            q: try_vec_filled(d_model, 0.0, "q")?,
+            k: try_vec_filled(d_kv, 0.0, "k")?,
+            v: try_vec_filled(d_kv, 0.0, "v")?,
+            abg: try_vec_filled(3 * n_q, 0.0, "abg")?,
+            attn_out: try_vec_filled(d_model, 0.0, "attn_out")?,
+            ffn_g: try_vec_filled(d_ff, 0.0, "ffn_g")?,
+            ffn_u: try_vec_filled(d_ff, 0.0, "ffn_u")?,
+            ffn_out: try_vec_filled(d_model, 0.0, "ffn_out")?,
+            attn_scores: try_vec_filled(max_seq, 0.0, "attn_scores")?,
+            ar_scores: try_vec_filled(n_eff + 1, 0.0, "ar_scores")?,
+            kda_pred: try_vec_filled(d_head, 0.0, "kda_pred")?,
+            kda_delta: try_vec_filled(d_head, 0.0, "kda_delta")?,
+            h_emb: try_vec_filled(d_emb, 0.0, "h_emb")?,
+            sample_logits: try_vec_filled(vocab_size, 0.0, "sample_logits")?,
+            xq: try_vec_filled(max_dim, 0, "xq")?,
+            sample_seen: try_vec_filled(vocab_size, 0, "sample_seen")?,
+        })
     }
 
     /// Clear all recurrent, KV, and logit buffers and set `rng_state`.
@@ -479,12 +532,12 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
                 let es = ((n_loops_run - 1) * (n_loops_run - 2) / 2) + (loop_idx - 1);
                 let ss = dot_f32(&st.s_tilde[..d_model], &st.s_tilde[..d_model]);
                 let inv = 1.0 / (ss / (d_model as f32) + 1e-6).sqrt();
-                let escale = &fp
-                    [adp_loop.entry_scale_off + es * d_model..adp_loop.entry_scale_off + (es + 1) * d_model];
-                let eshift = &fp
-                    [adp_loop.entry_shift_off + es * d_model..adp_loop.entry_shift_off + (es + 1) * d_model];
-                let ehin = &fp
-                    [adp_loop.entry_hin_off + es * d_model..adp_loop.entry_hin_off + (es + 1) * d_model];
+                let escale = &fp[adp_loop.entry_scale_off + es * d_model
+                    ..adp_loop.entry_scale_off + (es + 1) * d_model];
+                let eshift = &fp[adp_loop.entry_shift_off + es * d_model
+                    ..adp_loop.entry_shift_off + (es + 1) * d_model];
+                let ehin = &fp[adp_loop.entry_hin_off + es * d_model
+                    ..adp_loop.entry_hin_off + (es + 1) * d_model];
                 for ((((s0_i, s1_i), &st_i), &emb_i), ((&sc, &sh), &hi)) in st.s0[..d_model]
                     .iter_mut()
                     .zip(&mut st.s1[..d_model])
@@ -656,8 +709,8 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
             let slot = (n_loops_run * (n_loops_run - 1) / 2) + loop_idx;
             let pi = if loop_idx == 0 { 1.0f32 } else { 0.0f32 };
             let gamma = &fp[adp_loop.gamma_off..adp_loop.gamma_off + d_model];
-            let egate =
-                &fp[adp_loop.exit_gate_off + slot * d_model..adp_loop.exit_gate_off + (slot + 1) * d_model];
+            let egate = &fp[adp_loop.exit_gate_off + slot * d_model
+                ..adp_loop.exit_gate_off + (slot + 1) * d_model];
             let last_h_idx = (loop_idx + 1) * n_unique;
             let hlast = &mut st.history[last_h_idx * d_model..(last_h_idx + 1) * d_model];
             for ((((s0_i, s1_i), h_i), (&p0, &p1)), (&bl, (&gm, &eg))) in st.s0[..d_model]
@@ -665,7 +718,11 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
                 .zip(&mut st.s1[..d_model])
                 .zip(hlast.iter_mut())
                 .zip(st.s0_prev[..d_model].iter().zip(&st.s1_prev[..d_model]))
-                .zip(st.loop_beta[..d_model].iter().zip(gamma.iter().zip(egate.iter())))
+                .zip(
+                    st.loop_beta[..d_model]
+                        .iter()
+                        .zip(gamma.iter().zip(egate.iter())),
+                )
             {
                 let beta_i = fast_sigmoid(bl) * fast_softplus(gm);
                 let step_i = (pi + eg) * beta_i;

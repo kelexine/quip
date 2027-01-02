@@ -86,15 +86,14 @@ impl QuipChat {
     /// Open a `.qbin` model file and initialize a chat session.
     pub fn open(path: impl AsRef<Path>, cfg: QuipChatConfig) -> Result<Self, LoadError> {
         let model = QuipModel::load(path)?;
-        if cfg.n_loops > model.header.n_loops {
-            return Err(LoadError::InvalidHeader("n_loops"));
-        }
-        Ok(Self::from_model(model, cfg))
+        Self::from_model(model, cfg)
     }
 
     /// Construct a chat session from an already-loaded `QuipModel`.
-    #[must_use]
-    pub fn from_model(model: QuipModel, mut cfg: QuipChatConfig) -> Self {
+    pub fn from_model(model: QuipModel, mut cfg: QuipChatConfig) -> Result<Self, LoadError> {
+        if cfg.n_loops > model.header.n_loops {
+            return Err(LoadError::InvalidHeader("n_loops"));
+        }
         cfg.max_new = cfg.max_new.clamp(1, QUIP_CHAT_MAX_NEW as i32);
         let state = QuipState::new_with_options(
             &model,
@@ -102,14 +101,14 @@ impl QuipChat {
             cfg.seed,
             cfg.n_loops as usize,
             cfg.last_loop_kv,
-        );
-        Self {
+        )?;
+        Ok(Self {
             model,
             state,
             cfg,
             session: QuipSessionStats::default(),
             last_tool_result: String::new(),
-        }
+        })
     }
 
     /// Clear conversation context while preserving the RNG stream.
@@ -152,14 +151,17 @@ impl QuipChat {
         prompt_ids.extend_from_slice(&encoded);
         prompt_ids.push(QUIP_TOK_ASST);
 
+        let is_stopped = || stop.is_some_and(|s| s.load(Ordering::Acquire));
+        if is_stopped() {
+            return (QuipChatStatus::Ok, stats);
+        }
+
         let mut status = QuipChatStatus::Ok;
         let headroom = max_new + if self.cfg.enable_tools { 24 } else { 0 };
         if self.state.pos + prompt_ids.len() + headroom > self.state.max_seq {
             self.reset();
             status = QuipChatStatus::OkAfterReset;
         }
-
-        let is_stopped = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
 
         let t0 = now_ns();
         for &tid in &prompt_ids {
@@ -241,7 +243,7 @@ impl QuipChat {
         stop: Option<&AtomicBool>,
         stats: &mut QuipTurnStats,
     ) {
-        let is_stopped = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+        let is_stopped = || stop.is_some_and(|s| s.load(Ordering::Acquire));
 
         let tt0 = now_ns();
         let parsed = parse_call(call_buf);

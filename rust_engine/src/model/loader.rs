@@ -3,10 +3,11 @@
 // Purpose: Strict binary parser and bounds validator for Quip-1M `.qbin` files.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
-use crate::error::LoadError;
+use crate::error::{LoadError, try_vec_with_capacity};
 
 use super::format::{
     AdaptiveLoopLayout, QUIP_MAGIC, QUIP_MAX_BLOB, QUIP_MAX_DIM, QUIP_MAX_EFF_LAYERS,
@@ -397,41 +398,71 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<QuipModel, LoadError> {
         });
     }
 
-    let n_blks = header.n_mxfp4_blocks as usize;
-    let n_fp16 = header.n_fp16_params as usize;
+    let n_blks = usize::try_from(header.n_mxfp4_blocks)
+        .map_err(|_| LoadError::InvalidHeader("n_mxfp4_blocks"))?;
+    let n_fp16 = usize::try_from(header.n_fp16_params)
+        .map_err(|_| LoadError::InvalidHeader("n_fp16_params"))?;
     let vocab_size = header.vocab_size as usize;
     let blob_len = header.vocab_blob_bytes as usize;
     let n_merges = header.n_merges as usize;
 
-    let mxfp4_nib = cur.take_bytes(n_blks * 16, "mxfp4_nib")?.to_vec();
-    let mxfp4_exp: Vec<i8> = cur
-        .take_bytes(n_blks, "mxfp4_exp")?
-        .iter()
-        .map(|&b| b as i8)
-        .collect();
-    let fp16_raw = cur.take_bytes(n_fp16 * 2, "fp16_params")?;
-    let fp32_params: Vec<f32> = fp16_raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| fp16_to_f32(u16::from_le_bytes(c)))
-        .collect();
+    let nib_bytes = n_blks
+        .checked_mul(16)
+        .ok_or(LoadError::Truncated("mxfp4_nib"))?;
+    let fp16_bytes = n_fp16
+        .checked_mul(2)
+        .ok_or(LoadError::Truncated("fp16_params"))?;
+    let vocab_off_bytes = vocab_size
+        .checked_mul(4)
+        .ok_or(LoadError::Truncated("vocab_off"))?;
+    let vocab_len_bytes = vocab_size
+        .checked_mul(2)
+        .ok_or(LoadError::Truncated("vocab_len"))?;
+    let merges_bytes = n_merges
+        .checked_mul(6)
+        .ok_or(LoadError::Truncated("bpe_merges"))?;
 
-    let vocab_blob = cur.take_bytes(blob_len, "vocab_blob")?.to_vec();
-    let vocab_off: Vec<u32> = cur
-        .take_bytes(vocab_size * 4, "vocab_off")?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| u32::from_le_bytes(c))
-        .collect();
-    let vocab_len: Vec<u16> = cur
-        .take_bytes(vocab_size * 2, "vocab_len")?
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
+    let nib_slice = cur.take_bytes(nib_bytes, "mxfp4_nib")?;
+    let mut mxfp4_nib = try_vec_with_capacity(nib_bytes, "mxfp4_nib")?;
+    mxfp4_nib.extend_from_slice(nib_slice);
+
+    let exp_slice = cur.take_bytes(n_blks, "mxfp4_exp")?;
+    let mut mxfp4_exp = try_vec_with_capacity(n_blks, "mxfp4_exp")?;
+    mxfp4_exp.extend(exp_slice.iter().map(|&b| b as i8));
+
+    let fp16_raw = cur.take_bytes(fp16_bytes, "fp16_params")?;
+    let mut fp32_params = try_vec_with_capacity(n_fp16, "fp32_params")?;
+    fp32_params.extend(
+        fp16_raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| fp16_to_f32(u16::from_le_bytes(c))),
+    );
+
+    let blob_slice = cur.take_bytes(blob_len, "vocab_blob")?;
+    let mut vocab_blob = try_vec_with_capacity(blob_len, "vocab_blob")?;
+    vocab_blob.extend_from_slice(blob_slice);
+
+    let off_slice = cur.take_bytes(vocab_off_bytes, "vocab_off")?;
+    let mut vocab_off = try_vec_with_capacity(vocab_size, "vocab_off")?;
+    vocab_off.extend(
+        off_slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c)),
+    );
+
+    let len_slice = cur.take_bytes(vocab_len_bytes, "vocab_len")?;
+    let mut vocab_len = try_vec_with_capacity(vocab_size, "vocab_len")?;
+    vocab_len.extend(
+        len_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c)),
+    );
 
     let b2t_raw = cur.take_bytes(128 * 2, "byte_to_tok")?;
     let mut byte_to_tok = [0i16; 128];
@@ -442,8 +473,8 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<QuipModel, LoadError> {
         *dst = i16::from_le_bytes(c);
     }
 
-    let merges_raw = cur.take_bytes(n_merges * 6, "bpe_merges")?;
-    let mut bpe_merges = Vec::with_capacity(n_merges);
+    let merges_raw = cur.take_bytes(merges_bytes, "bpe_merges")?;
+    let mut bpe_merges = try_vec_with_capacity(n_merges, "bpe_merges")?;
     for c in merges_raw.as_chunks::<6>().0 {
         bpe_merges.push([
             u16::from_le_bytes([c[0], c[1]]),
@@ -458,7 +489,12 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<QuipModel, LoadError> {
 
     validate_tables(&header, &vocab_off, &vocab_len, &byte_to_tok, &bpe_merges)?;
 
-    let mut merge_lookup = HashMap::with_capacity(n_merges);
+    let mut merge_lookup = HashMap::new();
+    merge_lookup
+        .try_reserve(n_merges)
+        .map_err(|_| LoadError::OutOfMemory {
+            what: "merge_lookup",
+        })?;
     for (rank, &[a, b, merged]) in bpe_merges.iter().enumerate() {
         merge_lookup.entry((a, b)).or_insert((rank, merged));
     }
@@ -515,9 +551,29 @@ fn validate_tables(
     Ok(())
 }
 
+/// Read a `.qbin` file into memory using fallible reservations so OOM returns an error.
+fn read_file_fallible(path: &Path) -> Result<Vec<u8>, LoadError> {
+    let mut file = File::open(path)?;
+    let hint = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    let cap = usize::try_from(hint).map_err(|_| LoadError::OutOfMemory { what: "model file" })?;
+    let mut bytes = try_vec_with_capacity(cap, "model file")?;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        bytes
+            .try_reserve(n)
+            .map_err(|_| LoadError::OutOfMemory { what: "model file" })?;
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    Ok(bytes)
+}
+
 /// Load and validate a `.qbin` model from a file path.
 pub fn load_model(path: impl AsRef<Path>) -> Result<QuipModel, LoadError> {
-    let bytes = fs::read(path)?;
+    let bytes = read_file_fallible(path.as_ref())?;
     load_from_bytes(&bytes)
 }
 

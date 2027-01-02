@@ -32,6 +32,10 @@ pub enum LoadError {
     ByteMapOutOfBounds { byte: usize, tok_id: i16 },
     #[error("BPE merge {rank} references out-of-range token id")]
     MergeOutOfBounds { rank: usize },
+    #[error("requested state size ({bytes} bytes) exceeds limit ({max} bytes)")]
+    StateTooLarge { bytes: u64, max: u64 },
+    #[error("out of memory while allocating {what}")]
+    OutOfMemory { what: &'static str },
 }
 
 /// Top-level error type for the `quip-engine` library.
@@ -39,4 +43,26 @@ pub enum LoadError {
 pub enum QuipError {
     #[error(transparent)]
     Load(#[from] LoadError),
+}
+
+/// Allocate an empty `Vec` with exact capacity `len`, returning `OutOfMemory` instead of aborting.
+pub(crate) fn try_vec_with_capacity<T>(
+    len: usize,
+    what: &'static str,
+) -> Result<Vec<T>, LoadError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| LoadError::OutOfMemory { what })?;
+    Ok(v)
+}
+
+/// Allocate a `Vec` of `len` copies of `val`, returning `OutOfMemory` instead of aborting.
+pub(crate) fn try_vec_filled<T: Copy>(
+    len: usize,
+    val: T,
+    what: &'static str,
+) -> Result<Vec<T>, LoadError> {
+    let mut v = try_vec_with_capacity(len, what)?;
+    v.resize(len, val);
+    Ok(v)
 }

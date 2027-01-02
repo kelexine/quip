@@ -16,6 +16,7 @@ pub const QUIP_MAX_EFF_LAYERS: u32 = 128;
 pub const QUIP_MAX_SEQ: u32 = 8_192;
 pub const QUIP_MAX_BLOB: u32 = 4 * 1024 * 1024;
 pub const QUIP_MAX_MERGES: u32 = 65_536;
+pub const QUIP_MAX_STATE_BYTES: usize = 256 * 1024 * 1024;
 
 pub const QUIP_TOK_PAD: usize = 0;
 pub const QUIP_TOK_BOS: usize = 1;

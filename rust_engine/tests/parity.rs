@@ -7,14 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quip_engine::chat::{QuipChat, QuipChatConfig, QuipChatStatus};
-use quip_engine::engine::{bpe_encode, sample, step};
+use quip_engine::engine::{QuipState, bpe_encode, sample, step};
+use quip_engine::error::LoadError;
 use quip_engine::ffi::{
     QuipFfiCallbacks, quip_ffi_calc, quip_ffi_chat_cancel, quip_ffi_chat_close,
     quip_ffi_chat_default_config, quip_ffi_chat_open, quip_ffi_chat_reset, quip_ffi_chat_turn,
     quip_ffi_session_stats, quip_ffi_simd_name, quip_ffi_state_bytes,
 };
 use quip_engine::metrics::{QuipSessionStats, QuipTurnStats};
-use quip_engine::model::{QUIP_MAGIC, QUIP_TOK_END, QUIP_VERSION, QuipModel, load_from_bytes};
+use quip_engine::model::{
+    QUIP_MAGIC, QUIP_TOK_END, QUIP_VERSION, QUIP_VERSION_V2, QuipModel, load_from_bytes,
+};
 use quip_engine::tools::QuipToolKind;
 
 fn repo_root() -> PathBuf {
@@ -35,20 +38,34 @@ fn c_binary_path() -> PathBuf {
     repo_root().join("c_engine/quip")
 }
 
-/// Build a tiny, valid self-contained `.qbin` (2 unique layers: 1 KDA + 1 GQA, 2 loops = 4 passes)
-/// so malformed-file fuzz tests, FFI tests, and C-vs-Rust parity always execute in CI.
-fn build_synthetic_qbin() -> Vec<u8> {
+struct SynthSpec {
+    version: u32,
+    d_model: u32,
+    d_ff: u32,
+    n_unique_layers: u32,
+    n_loops: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    max_seq_len: u32,
+    kda_mask: u32,
+}
+
+/// Build a valid self-contained `.qbin` with caller-chosen version and dimensions.
+fn build_synthetic_qbin_with(spec: SynthSpec) -> Vec<u8> {
+    let SynthSpec {
+        version,
+        d_model,
+        d_ff,
+        n_unique_layers,
+        n_loops,
+        n_q_heads,
+        n_kv_heads,
+        max_seq_len,
+        kda_mask,
+    } = spec;
     let vocab_size: u32 = 128;
     let d_emb: u32 = 32;
-    let d_model: u32 = 32;
-    let d_ff: u32 = 32;
-    let n_unique_layers: u32 = 2;
-    let n_loops: u32 = 2;
-    let n_q_heads: u32 = 2;
-    let n_kv_heads: u32 = 2;
-    let max_seq_len: u32 = 64;
     let n_specials: u32 = 7;
-    let kda_mask: u32 = 0b01; // layer 0 = KDA, layer 1 = GQA
 
     let d_head = d_model / n_q_heads;
     let d_kv = n_kv_heads * d_head;
@@ -72,9 +89,19 @@ fn build_synthetic_qbin() -> Vec<u8> {
         }
     }
     for _ in 0..n_eff_layers {
-        n_fp16 += d_model + d_model + d_head + d_head + d_model + d_model + 1 + 2 + 2;
+        let loop_bias = if n_loops > 1 { d_model } else { 0 };
+        n_fp16 += d_model + d_model + d_head + d_head + loop_bias + d_model + 1 + 2 + 2;
     }
     n_fp16 += d_model; // final_norm
+    if version == QUIP_VERSION_V2 {
+        let n_slots = (n_loops * (n_loops + 1)) / 2;
+        let n_entry = (n_loops * (n_loops - 1)) / 2;
+        n_fp16 += d_model * d_model
+            + 2 * d_model
+            + 3 * n_entry * d_model
+            + n_slots * d_model
+            + 2 * n_loops * d_model;
+    }
 
     // Vocab: 7 specials + printable ASCII + padding tokens
     let specials = [
@@ -116,7 +143,7 @@ fn build_synthetic_qbin() -> Vec<u8> {
     let mut buf = Vec::new();
     let hdr = [
         QUIP_MAGIC,
-        QUIP_VERSION,
+        version,
         vocab_size,
         d_emb,
         d_model,
@@ -166,6 +193,22 @@ fn build_synthetic_qbin() -> Vec<u8> {
         }
     }
     buf
+}
+
+/// Build a tiny, valid self-contained `.qbin` (2 unique layers: 1 KDA + 1 GQA, 2 loops = 4 passes)
+/// so malformed-file fuzz tests, FFI tests, and C-vs-Rust parity always execute in CI.
+fn build_synthetic_qbin() -> Vec<u8> {
+    build_synthetic_qbin_with(SynthSpec {
+        version: QUIP_VERSION,
+        d_model: 32,
+        d_ff: 32,
+        n_unique_layers: 2,
+        n_loops: 2,
+        n_q_heads: 2,
+        n_kv_heads: 2,
+        max_seq_len: 64,
+        kda_mask: 0b01,
+    })
 }
 
 fn check_c_parity_on_qbin(qbin: &Path, c_bin: &Path, prompts: &[&str]) {
@@ -398,14 +441,78 @@ fn ffi_round_trip_cancel_and_null_safety() {
         ));
         assert!(cancel_stats.decode_steps <= 1);
 
+        // Verify a cancel issued *before* quip_ffi_chat_turn is honored and cleared on exit.
+        col.cancel_handle = std::ptr::null();
+        col.text.clear();
+        quip_ffi_chat_cancel(handle);
+        let mut pre_cancel_stats = QuipTurnStats::default();
+        let st3 = quip_ffi_chat_turn(
+            handle,
+            c"should cancel".as_ptr(),
+            &cb,
+            &mut pre_cancel_stats,
+        );
+        assert_eq!(st3, QuipChatStatus::Ok);
+        assert_eq!(pre_cancel_stats.prompt_tokens, 0);
+        assert_eq!(pre_cancel_stats.decode_steps, 0);
+        assert!(col.text.is_empty());
+
+        // Subsequent turn after exit drop guard must run normally.
+        let mut after_stats = QuipTurnStats::default();
+        let st4 = quip_ffi_chat_turn(handle, c"hi after".as_ptr(), &cb, &mut after_stats);
+        assert!(matches!(
+            st4,
+            QuipChatStatus::Ok | QuipChatStatus::OkAfterReset
+        ));
+        assert!(after_stats.prompt_tokens > 0);
+
         let mut sess = QuipSessionStats::default();
         assert_eq!(quip_ffi_session_stats(handle, &mut sess), 1);
-        assert_eq!(sess.turns, 2);
+        assert_eq!(sess.turns, 3);
 
         quip_ffi_chat_reset(handle);
         quip_ffi_chat_close(handle);
     }
     let _ = std::fs::remove_file(&synth_path);
+}
+
+#[test]
+fn oversized_state_qbin_rejected_without_abort() {
+    // 4 unique GQA layers * 32 loops = 128 GQA passes, d_model=128, max_seq=8192 -> ~1 GiB KV cache
+    // packed inside a ~250 KiB valid .qbin file (both v1 and v2).
+    for version in [QUIP_VERSION, QUIP_VERSION_V2] {
+        let bytes = build_synthetic_qbin_with(SynthSpec {
+            version,
+            d_model: 128,
+            d_ff: 128,
+            n_unique_layers: 4,
+            n_loops: 32,
+            n_q_heads: 4,
+            n_kv_heads: 4,
+            max_seq_len: 8192,
+            kda_mask: 0,
+        });
+        let model = load_from_bytes(&bytes).expect("crafted valid weights load");
+        assert!(matches!(
+            QuipState::new(&model, 0, 1),
+            Err(LoadError::StateTooLarge { .. })
+        ));
+        assert!(matches!(
+            QuipChat::from_model(model, QuipChatConfig::with_seed(1)),
+            Err(LoadError::StateTooLarge { .. })
+        ));
+
+        let path = std::env::temp_dir().join(format!(
+            "quip_oversized_v{version}_{}.qbin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).expect("write oversized qbin");
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path, null cfg uses defaults.
+        let handle = unsafe { quip_ffi_chat_open(path_c.as_ptr(), std::ptr::null()) };
+        assert!(handle.is_null(), "FFI open must return null, never abort");
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[test]
