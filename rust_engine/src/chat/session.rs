@@ -11,7 +11,9 @@ use crate::metrics::{QuipSessionStats, QuipTurnStats, now_ns};
 use crate::model::{
     QUIP_TOK_ASST, QUIP_TOK_END, QUIP_TOK_RES, QUIP_TOK_TOOL, QUIP_TOK_USER, QuipModel,
 };
-use crate::tools::{QuipToolKind, ToolHooks, exec_call, parse_call, tool_args_grounded};
+use crate::tools::{
+    QuipToolKind, ToolHooks, exec_call, parse_call, tool_args_grounded, tool_error_for,
+};
 
 pub const QUIP_CHAT_MAX_INPUT: usize = 256;
 pub const QUIP_CHAT_MAX_NEW: usize = 128;
@@ -211,8 +213,6 @@ impl QuipChat {
 
         if tool_mode && !is_stopped() {
             self.run_tool_followup(msg, &call_buf, max_new, cb, stop, &mut stats);
-        } else {
-            self.last_tool_result.clear();
         }
 
         self.session.add(&stats);
@@ -236,7 +236,8 @@ impl QuipChat {
         let prev_ref = (!prev.is_empty()).then_some(prev.as_str());
         let (kind, arg, result) = if let Some(call) = parsed {
             if !tool_args_grounded(&call, user_msg, prev_ref) {
-                (call.kind, call.arg, "error".to_string())
+                let err = tool_error_for(call.kind).to_string();
+                (call.kind, call.arg, err)
             } else {
                 let res = if let Some(cbs) = cb.as_deref_mut() {
                     let fixed_now = cbs.fixed_now;
@@ -265,13 +266,13 @@ impl QuipChat {
                 } else {
                     exec_call(&call, None)
                 };
-                if call.kind == QuipToolKind::Calc && res != "error" {
+                if call.kind == QuipToolKind::Calc && !res.starts_with("error") {
                     self.last_tool_result.clone_from(&res);
                 }
                 (call.kind, call.arg, res)
             }
         } else {
-            (QuipToolKind::None, String::new(), "error".to_string())
+            (QuipToolKind::None, String::new(), "error:tool".to_string())
         };
         stats.tool_ns += now_ns().saturating_sub(tt0);
         stats.tool_calls += 1;

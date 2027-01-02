@@ -3,7 +3,7 @@
 // Purpose: Tool-call protocol parser, number-grounding guard, and executor matching
 //          quip/tools/{protocol,exec}.py and c_engine/quip_tools.c.
 
-use super::calc::calc_fmt;
+use super::calc::calc_fmt_typed;
 
 const MAX_TOOL_ARG_LEN: usize = 63;
 
@@ -591,24 +591,38 @@ fn format_time_12h(hour: u8, min: u8) -> String {
     format!("{h12}:{min:02} {period}")
 }
 
-/// Execute a parsed tool call and return its string result (`"error"` on failure).
+/// Canonical typed protocol error string (`error:<kind>`) for a failed or ungrounded tool.
+#[must_use]
+pub const fn tool_error_for(kind: QuipToolKind) -> &'static str {
+    match kind {
+        QuipToolKind::Calc => "error:calc",
+        QuipToolKind::Timer => "error:timer",
+        QuipToolKind::CancelTimer => "error:cancel_timer",
+        QuipToolKind::Time | QuipToolKind::None => "error:tool",
+    }
+}
+
+/// Execute a parsed tool call and return its string result (`"error:<kind>"` on failure).
 #[must_use]
 pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
     match call.kind {
-        QuipToolKind::Calc => calc_fmt(&call.arg).unwrap_or_else(|| "error".to_string()),
+        QuipToolKind::Calc => match calc_fmt_typed(&call.arg) {
+            Ok(val) => val,
+            Err(err) => err.as_str().to_string(),
+        },
         QuipToolKind::Time => {
             let (hour, min) = hooks.and_then(|h| h.fixed_now).unwrap_or_else(local_hh_mm);
             format_time_12h(hour, min)
         }
         QuipToolKind::Timer => {
             let Some(secs) = parse_timer_seconds(&call.arg) else {
-                return "error".to_string();
+                return "error:timer".to_string();
             };
             if let Some(h) = hooks
                 && let Some(cb) = h.on_timer.as_mut()
                 && !cb(secs)
             {
-                return "error".to_string();
+                return "error:timer".to_string();
             }
             secs.to_string()
         }
@@ -617,7 +631,7 @@ pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
                 None
             } else {
                 let Some(secs) = parse_timer_seconds(&call.arg) else {
-                    return "error".to_string();
+                    return "error:cancel_timer".to_string();
                 };
                 Some(secs)
             };
@@ -626,12 +640,12 @@ pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
                 None => 0,
             };
             if count < 0 {
-                "error".to_string()
+                "error:cancel_timer".to_string()
             } else {
                 count.to_string()
             }
         }
-        QuipToolKind::None => "error".to_string(),
+        QuipToolKind::None => "error:tool".to_string(),
     }
 }
 
@@ -649,7 +663,15 @@ mod tests {
         assert_eq!(exec_call(&c, None), "0.1111");
 
         let c = parse_call("<|t|>calc 10/0").expect("valid calc syntax");
-        assert_eq!(exec_call(&c, None), "error");
+        assert_eq!(exec_call(&c, None), "error:div0");
+        assert_eq!(
+            exec_call(&parse_call("<|t|>calc 9999999999*9999999999").expect("ovf"), None),
+            "error:overflow"
+        );
+        assert_eq!(
+            exec_call(&parse_call("<|t|>calc 42").expect("bad"), None),
+            "error:calc"
+        );
 
         let c = parse_call("<|t|>time").expect("valid time");
         for ((h, m), want) in [
@@ -689,7 +711,7 @@ mod tests {
             on_timer: Some(&mut fail_cb),
             ..ToolHooks::default()
         };
-        assert_eq!(exec_call(&c, Some(&mut fail_hooks)), "error");
+        assert_eq!(exec_call(&c, Some(&mut fail_hooks)), "error:timer");
 
         let canceled = std::cell::Cell::new(None);
         let mut cancel_cb = |t: Option<i64>| {
@@ -711,14 +733,14 @@ mod tests {
         assert_eq!(canceled.get(), Some(300));
         assert_eq!(
             exec_call(&parse_call("<|t|>cancel_timer 0m").expect("zero"), None),
-            "error"
+            "error:cancel_timer"
         );
         let mut cancel_err = |_: Option<i64>| -1;
         let mut cancel_err_hooks = ToolHooks {
             on_cancel_timer: Some(&mut cancel_err),
             ..ToolHooks::default()
         };
-        assert_eq!(exec_call(&ca, Some(&mut cancel_err_hooks)), "error");
+        assert_eq!(exec_call(&ca, Some(&mut cancel_err_hooks)), "error:cancel_timer");
 
         assert!(parse_call("<|t|>shell ls").is_none());
         assert!(parse_call("<|t|>calc 1+1<|r|>9").is_none());
@@ -886,11 +908,11 @@ mod tests {
         assert_eq!(exec_call(&c4, None), "150");
         assert_eq!(
             exec_call(&parse_call("<|t|>timer 15m1h").expect("bad order"), None),
-            "error"
+            "error:timer"
         );
         assert_eq!(
             exec_call(&parse_call("<|t|>timer 5m5m").expect("dup unit"), None),
-            "error"
+            "error:timer"
         );
 
         // cancel_timer grounding

@@ -5,5 +5,7 @@
 mod calc;
 mod protocol;
 
-pub use calc::{calc, calc_fmt};
-pub use protocol::{QuipCall, QuipToolKind, ToolHooks, exec_call, parse_call, tool_args_grounded};
+pub use calc::{CalcErr, calc, calc_fmt, calc_fmt_typed};
+pub use protocol::{
+    QuipCall, QuipToolKind, ToolHooks, exec_call, parse_call, tool_args_grounded, tool_error_for,
+};
