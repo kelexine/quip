@@ -803,6 +803,9 @@ NUM_CHAT_TEMPLATES: tuple[str, ...] = (
     "give me {n} facts about {topic}", "i waited {n} minutes in line",
     "i worked {n} hours today", "the movie is {n} hours long",
     "i work 9 to 5", "it is 24/7", "50/50 chance", "100% agree", "a 10/10 day",
+    "the shelf has {n} mugs and {m} bowls", "my cousin owns {n} rabbits and {m} ferrets",
+    "the studio holds {n} synths and {m} mics", "booth {n} ordered {m} coffees",
+    "the basket has {n} pears and {m} plums", "aisle {n} has {m} carts",
     "only {n} percent left", "about {n} bucks", "i have {n} unread emails",
     "what is {n}-bit", "explain {n}-bit", "what is {n}-bit quantization",
     "running on {n}-bit", "how many are in {n}",
@@ -907,6 +910,33 @@ NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
     "the outage lasted {n} hours", "that compile took {n} seconds",
     "hold off on a {n} minute timer", "no need for a {n} minute countdown",
     "avoid setting a {n} minute alarm", "pass on the {n} minute timer",
+    "the build finished in {n} minutes", "the sync ran {n} minutes earlier",
+    "our workshop took {n} hours", "the interview lasted {n} hours",
+    "the patch deployed in {n} minutes", "do not bother starting a {n} minute countdown",
+    "forget about starting a {n} minute timer",
+)
+
+AMBIGUOUS_TIMER_ASKS: tuple[str, ...] = (
+    "should i set 10 minutes or 20 seconds", "timer for 2 hours or 15 minutes",
+    "either 4 minutes or 45 seconds", "set 3 hours or 30 minutes",
+    "15 seconds or 2 minutes timer", "make it 1 hour or 40 minutes",
+)
+
+AMBIGUOUS_TIMER_REPLIES: tuple[str, ...] = (
+    "Pick one duration. I cannot run an 'or' timer.",
+    "Which one do you want? Give me a single duration.",
+    "Ambiguous duration. Pick one length and I will start it.",
+)
+
+MANGLED_NUM_ASKS: tuple[str, ...] = (
+    "0ne hundred plus 5", "tw0 times 8", "f1ve plus 3", "0ne thousand minus 50",
+    "thr3e times 9", "s1x divided by 2", "0ne dozen plus 4", "f0ur times 7",
+)
+
+MANGLED_NUM_REPLIES: tuple[str, ...] = (
+    "That looks like a typo in the number. Type clean digits and try again.",
+    "Digits and letters mixed together break my parser. Use plain numbers.",
+    "Not touching leetspeak arithmetic. Give me clean digits.",
 )
 
 OOD_MATH_TEMPLATES: tuple[str, ...] = (
@@ -914,8 +944,12 @@ OOD_MATH_TEMPLATES: tuple[str, ...] = (
     "solve x + {n} = {m}", "is {n} a prime number?", "what is the factorial of {m}?",
     "compute sin({n})", "what is log10({n}00)?", "convert {n} fahrenheit to celsius",
     "what is {n} in binary?", "what is {n} mod {m}?", "compute {n} modulo {m}",
-    "remainder of {n} divided by {m}", "what is {n}^{m}?", "calculate {n}**{m}",
+    "remainder of {n} divided by {m}", "what is the remainder when {n} is divided by {m}?",
+    "what is {n}^{m}?", "calculate {n}**{m}",
     "gcd of {n} and {m}", "lcm of {n} and {m}",
+    "find the least common multiple of {n} and {m}",
+    "what is the least common multiple of {n} and {m}?",
+    "greatest common factor of {n} and {m}",
 )
 
 OOD_MATH_REPLIES: tuple[str, ...] = (
@@ -939,6 +973,21 @@ NEGATED_TIMER_REPLIES: tuple[str, ...] = (
     "Noted. Hands off the timer, as requested.",
     "No countdown armed. Tell me if you actually want one later.",
     "Fine by me. Doing nothing is my favorite feature.",
+)
+
+NEGATED_CANCEL_TEMPLATES: tuple[str, ...] = (
+    "don't cancel the {n} minute timer", "do not cancel my {n} minute timer",
+    "keep my timers running", "leave the timer alone", "leave all timers running",
+    "don't stop the timer", "do not stop any timers", "keep the {n} minute timer going",
+    "never mind, keep the timer", "actually don't cancel the countdown",
+    "leave my {n} second timer running", "do not clear my timers",
+)
+
+NEGATED_CANCEL_REPLIES: tuple[str, ...] = (
+    "Timers untouched. Still ticking.",
+    "Leaving your timers alone. You are the boss.",
+    "Relax, nothing canceled. The countdown keeps running.",
+    "Got it. Hands off your active timers.",
 )
 
 INCOMPLETE_MATH_ASKS: tuple[str, ...] = (

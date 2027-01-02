@@ -84,6 +84,14 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "put {a} and {b} together",
         "tally {a} and {b}",
         "what is {a} together with {b}?",
+        "paid {a} and then another {b}, total?",
+        "spent {a} and another {b}, total?",
+        "billed {a} plus another {b}, total?",
+        "had {a} and got {b} more, total?",
+        "need {a} and another {b}, how much total?",
+        "logged {a} and then {b} more, total?",
+        "owe {a} plus {b} more, total?",
+        "put in {a} and another {b}, total?",
     ),
     "-": (
         "subtract {b} from {a}",
@@ -148,15 +156,18 @@ CALC_FOLLOWUP: dict[str, tuple[str, ...]] = {
         "now subtract {b}", "subtract {b} from that", "minus {b}", "take away {b}",
         "shave {b} off that", "ok subtract {b} from it", "deduct {b} from that number",
         "drop {b} from the result", "now remove {b}", "trim {b} off the answer",
+        "take {b} off", "take {b} off that", "ok take {b} off that", "remove {b} from that",
+        "now take {b} off",
     ),
     "*": (
         "multiply that by {b}", "now times {b}", "times {b}", "scale the result by {b}",
         "ok multiply it by {b}", "then multiply that number by {b}", "next times {b}",
+        "now multiply that by {b}", "multiply the result by {b}",
     ),
     "/": (
         "divide that by {b}", "now divide by {b}", "split that by {b}",
         "split the result across {b}", "ok divide it by {b}", "share that answer among {b}",
-        "then over {b}",
+        "then over {b}", "divide that answer by {b}", "split that across {b} shares",
     ),
 }
 
@@ -301,6 +312,28 @@ REPLIES = {
         "Division by zero. Math says no, and so do I.",
         "Error. Dividing by zero still does not work.",
         "Clever, still division by zero. Try a real divisor.",
+    ),
+    "calc_overflow": (
+        "Too big for my 64-bit calculator. Try smaller numbers.",
+        "Integer overflow. Those digits broke my tiny register.",
+        "Way too large for a 64-bit pocket calculator. Scale it down.",
+        "Overflow. Even my rational math has limits.",
+    ),
+    "timer_error": (
+        "Invalid timer duration. Try something like 5 minutes or 30 seconds.",
+        "Cannot set that timer. Give me a positive duration in seconds, minutes, or hours.",
+        "Timer rejected. Check the duration and try again.",
+        "That timer does not add up. Try a real duration.",
+    ),
+    "cancel_timer_error": (
+        "Could not cancel that timer. Give me a valid duration or say cancel all timers.",
+        "Invalid cancel request. Specify a real duration or cancel all.",
+        "Timer cancellation failed. Check the duration and try again.",
+    ),
+    "tool_error": (
+        "Unknown or invalid tool call. Stick to math, time, or timers.",
+        "That tool request failed. Try arithmetic, the time, or a timer.",
+        "Tool error. Give me clean math, time, or timer instructions.",
     ),
     "time": (
         "It is {r}. Somewhere you should be?",

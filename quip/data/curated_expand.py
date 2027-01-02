@@ -150,8 +150,14 @@ def _tool_reply(rng: random.Random, pool: str, special: str | None = None, **val
 
 def _calc_turn_dict(rng: random.Random, expr: str, div0: bool = False) -> dict[str, str]:
     result = execute_call(Call("calc", expr))
-    if result == "error":
-        pool, special = ("calc_div0" if div0 else "calc_error"), None
+    if result.startswith("error"):
+        if result == "error:div0" or div0:
+            pool = "calc_div0"
+        elif result == "error:overflow":
+            pool = "calc_overflow"
+        else:
+            pool = "calc_error"
+        special = None
     else:
         pool, special = "calc", persona.calc_special(result)
     reply = _tool_reply(rng, pool, special=special, r=result)
@@ -160,7 +166,7 @@ def _calc_turn_dict(rng: random.Random, expr: str, div0: bool = False) -> dict[s
 
 def _timer_arg_turn_dict(rng: random.Random, arg: str) -> dict[str, str]:
     result = execute_call(Call("timer", arg))
-    if result == "error":
+    if result.startswith("error"):
         raise ValueError(f"invalid timer {arg}")
     reply = _tool_reply(rng, "timer", special=persona.timer_special(int(result)), r=result)
     return {"call": f"timer {arg}", "result": result, "reply": reply}
@@ -735,13 +741,13 @@ def _validate_row(turns: list[object]) -> str:
         if call.name in ("calc", "timer") and execute_call(call) != turn["result"]:
             raise ValueError(f"tool result mismatch: {turn!r}")
         if call.name == "cancel_timer":
-            if execute_call(call) == "error":
+            if execute_call(call).startswith("error"):
                 raise ValueError(f"invalid cancel_timer arg: {turn!r}")
-            if not (turn["result"].isdigit() or turn["result"] == "error"):
+            if not (turn["result"].isdigit() or turn["result"].startswith("error")):
                 raise ValueError(f"invalid cancel_timer result: {turn!r}")
         if SPELLED_NUM_RE.search(turn["reply"]):
             raise ValueError(f"spelled number in tool reply: {turn!r}")
-        prev_calc = turn["result"] if (call.name == "calc" and turn["result"] != "error") else None
+        prev_calc = turn["result"] if (call.name == "calc" and not turn["result"].startswith("error")) else None
     return doc
 
 

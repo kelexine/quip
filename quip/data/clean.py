@@ -40,7 +40,7 @@ def _format_tool_turn(turn: dict) -> str | None:
     return f"{format_call(Call(call.name, normalize(call.arg)))}<|r|>{result}<|a|>{reply}"
 
 
-def format_dialogue(turns: object, max_chars: int = 600, allow_tools: bool = False) -> str | None:
+def format_dialogue(turns: object, max_chars: int = 1500, allow_tools: bool = False) -> str | None:
     """Alternate user/assistant turns; None if unusable. Always ends on the assistant.
     When allow_tools=True, assistant turns may be structured dicts with call/result/reply."""
     if not isinstance(turns, list) or not turns:

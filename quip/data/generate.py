@@ -87,7 +87,7 @@ WEIGHTS = (0.28, 0.13, 0.29, 0.08, 0.13, 0.06, 0.03)
 
 
 FOLLOWUP_P = 0.20       # chance a later turn is a nudge like "come on" / "?"
-MAX_PROMPT_REPEATS = 20  # per normalized user prompt across one generated dataset
+MAX_PROMPT_REPEATS = 40  # per normalized user prompt across one generated dataset
 WRAP_P = 0.55            # chance a chat/tool request gets a conversational prefix/suffix
 TYPO_P = 0.12            # chance of one typo in a long (>= 6 letters) word
 MIN_TYPO_WORD = 6        # keeps "timer"/"time" intact so typos never flip the tool
@@ -285,7 +285,7 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     op1, op2 = rng.choice(("+", "-")), rng.choice(("*", "/"))
     b = rng.randint(2, 9) if (op2 == "/" and b == 0) else b
     c = rng.randint(2, 9) if (op2 == "/" and c == 0) else c
-    pattern = rng.randint(0, 21)
+    pattern = rng.randint(0, 29)
     if pattern == 0:
         expr, spaced = f"{a}{op1}{b}{op2}{c}", f"{a} {op1} {b} {op2} {c}"
     elif pattern == 1:
@@ -352,6 +352,21 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
     elif pattern == 20:
         pa, pb, pc, pd = rng.randint(20, 300), rng.randint(5, 80), rng.randint(2, 12), rng.randint(5, 60)
         expr, spaced = f"{pa}+{pb}*{pc}-{pd}", f"{pa} + {pb} * {pc} - {pd}"
+    elif pattern in (21, 26):
+        pa, pb, pc, pd = rng.randint(80, 960), rng.randint(2, 9), rng.randint(2, 6), rng.randint(2, 5)
+        expr, spaced = f"{pa}/{pb}/{pc}/{pd}", f"{pa} / {pb} / {pc} / {pd}"
+    elif pattern in (22, 27):
+        pa, pb, pc, pd = rng.randint(60, 250), rng.randint(5, 25), rng.randint(5, 25), rng.randint(2, 20)
+        expr, spaced = f"{pa}-{pb}-{pc}-{pd}", f"{pa} - {pb} - {pc} - {pd}"
+    elif pattern in (23, 28):
+        pa, pb, pc, pd = rng.randint(5, 99), rng.randint(5, 99), rng.randint(5, 99), rng.randint(5, 99)
+        expr, spaced = f"{pa}+{pb}+{pc}+{pd}", f"{pa} + {pb} + {pc} + {pd}"
+    elif pattern in (24, 29):
+        d1 = f"{rng.randint(1, 50)}.{rng.choice(('25', '5', '75', str(rng.randint(1, 9))))}"
+        d2 = f"{rng.randint(1, 50)}.{rng.choice(('25', '5', '75', str(rng.randint(1, 9))))}"
+        pc = rng.randint(2, 15)
+        dop = rng.choice(("+", "-"))
+        expr, spaced = f"({d1}{dop}{d2})*{pc}", f"({d1} {dop} {d2}) * {pc}"
     else:
         pa, pb, pc, pd = rng.randint(2, 9), rng.randint(1, 9), rng.randint(2, 9), rng.randint(2, 9)
         if rng.random() < 0.25:
@@ -487,18 +502,29 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
             (f"a quarter of {a}", f"{a}/4"),
         ))
         return ask, expr
-    a, b = rng.randint(10, 999), rng.randint(2, 99)
+    if roll < 0.90:
+        a, b = rng.randint(10, 999), rng.randint(2, 99)
+        return rng.choice((
+            (f"I have {a} apples and eat {b}. How many are left?", f"{a}-{b}"),
+            (f"I had {a} dollars and spent {b}, what remains?", f"{a}-{b}"),
+            (f"{a} boxes with {b} pens each, how many pens?", f"{a}*{b}"),
+            (f"{a} tickets at {b} dollars each, total cost?", f"{a}*{b}"),
+            (f"a train travels {a} miles per hour for {b} hours, how far?", f"{a}*{b}"),
+            (f"dinner came to {a} dollars for {b} friends, how much each?", f"{a}/{b}"),
+            (f"started with {a} pages and read {b}, how many pages left?", f"{a}-{b}"),
+            (f"working {b} hours at {a} dollars an hour earns how much?", f"{a}*{b}"),
+            (f"rent is {a} and utilities are {b}, what is the monthly total?", f"{a}+{b}"),
+            (f"a jacket listed at {a} dollars gets a {b} dollar discount, final price?", f"{a}-{b}"),
+        ))
+    a, b, c = rng.randint(2, 12), rng.randint(4, 30), rng.randint(2, 20)
+    big = rng.randint(80, 400)
     return rng.choice((
-        (f"I have {a} apples and eat {b}. How many are left?", f"{a}-{b}"),
-        (f"I had {a} dollars and spent {b}, what remains?", f"{a}-{b}"),
-        (f"{a} boxes with {b} pens each, how many pens?", f"{a}*{b}"),
-        (f"{a} tickets at {b} dollars each, total cost?", f"{a}*{b}"),
-        (f"a train travels {a} miles per hour for {b} hours, how far?", f"{a}*{b}"),
-        (f"dinner came to {a} dollars for {b} friends, how much each?", f"{a}/{b}"),
-        (f"started with {a} pages and read {b}, how many pages left?", f"{a}-{b}"),
-        (f"working {b} hours at {a} dollars an hour earns how much?", f"{a}*{b}"),
-        (f"rent is {a} and utilities are {b}, what is the monthly total?", f"{a}+{b}"),
-        (f"a jacket listed at {a} dollars gets a {b} dollar discount, final price?", f"{a}-{b}"),
+        (f"ordered {a} binders at {b} dollars plus a {c} dollar shipping fee, total?", f"{a}*{b}+{c}"),
+        (f"budget was {big} dollars, paid {b} for tools and {c} for tape, left?", f"{big}-{b}-{c}"),
+        (f"{a} cartons of {b} cans divided across {c} coolers, cans per cooler?", f"{a}*{b}/{c}"),
+        (f"picked up {a} trays of {b} muffins and ate {c}, how many left?", f"{a}*{b}-{c}"),
+        (f"{a} members pitched in {b} dollars each then paid a {c} dollar hall fee, remaining?", f"{a}*{b}-{c}"),
+        (f"drove {big} miles in {a} hours then {c} bonus miles, average per hour plus {c}?", f"{big}/{a}+{c}"),
     ))
 
 
@@ -527,8 +553,12 @@ def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[st
         word = rng.choice(CALC_OP_TYPOS[op]) if rng.random() < CALC_OP_TYPO_P else rng.choice(OP_WORDS[op])
         ask = rng.choice(persona.CALC_INFIX).format(a=a_s, b=b_s, op=op, w=word)
     expr = f"{a_s}{op}{b_s}".replace("+-", "-").replace("--", "+")
-    expr = expr.replace("+-", "-").replace("--", "+")
     return _wrap_calc(rng, ask), expr
+
+
+RESET_PREFIXES: tuple[str, ...] = (
+    "actually forget that, ", "scratch that, ", "never mind that, ", "new question, ",
+)
 
 
 def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
@@ -537,6 +567,7 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
         if len(prev_val) <= 12 and rng.random() < 0.24:
             ask, expr = rng.choice((
                 ("double that", f"{prev_val}*2"),
+                ("now double that", f"{prev_val}*2"),
                 ("double it", f"{prev_val}*2"),
                 ("twice that", f"{prev_val}*2"),
                 ("triple that", f"{prev_val}*3"),
@@ -552,24 +583,34 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
             if op == "/" and b_s in ("0", "-0", "0.0"):
                 b_s = str(rng.randint(2, 9))
             ask = rng.choice(persona.CALC_FOLLOWUP[op]).format(b=b_s)
-            expr = f"{prev_val}{op}{b_s}"
+            expr = f"{prev_val}{op}{b_s}".replace("+-", "-").replace("--", "+")
     else:
         style = rng.random()
         if style < 0.015:
-            # Non-div-by-zero int64 overflow gives real training signal for calc_error replies.
+            # Non-div-by-zero int64 overflow gives real training signal for calc_overflow replies.
             big_a = rng.randint(2_000_000_000, 9_999_999_999)
             big_b = rng.randint(2_000_000_000, 9_999_999_999)
             ask, expr = f"what is {big_a} * {big_b}?", f"{big_a}*{big_b}"
-        elif style < 0.16:
+        elif style < 0.025:
+            # Malformed grounded arithmetic gives real training signal for error:calc replies.
+            a_v, b_v = rng.randint(2, 99), rng.randint(2, 99)
+            ask, expr = rng.choice((
+                (f"compute {a_v} */ {b_v}", f"{a_v}*/{b_v}"),
+                (f"what is ({a_v} + {b_v}?", f"({a_v}+{b_v}"),
+                (f"solve {a_v} /* {b_v}", f"{a_v}/*{b_v}"),
+            ))
+        elif style < 0.21:
             ask, expr = _make_multi_op_calc(rng)
-        elif style < 0.24:
+        elif style < 0.28:
             ask, expr = _make_word_calc(rng, op)
-        elif style < 0.32:
+        elif style < 0.36:
             ask, expr = _make_scaled_calc(rng, op)
-        elif style < 0.54:
+        elif style < 0.56:
             ask, expr = _make_special_calc(rng)
         else:
-            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.72)
+            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.74)
+        if prev_val is not None and rng.random() < 0.30:
+            ask = rng.choice(RESET_PREFIXES) + ask
 
     call = Call("calc", expr)
     pool = persona.REPLIES["calc"]
@@ -579,10 +620,14 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
         result = calculate(call.arg)
         out_val = result
         pool = _result_pool(rng, persona.calc_special(result), "calc")
-    except CalcError:
-        is_div0 = "/0" in expr or "/(" in expr
-        result = "error"
-        pool = persona.REPLIES["calc_div0"] if is_div0 else persona.REPLIES["calc_error"]
+    except CalcError as exc:
+        result = f"error:{exc.code}"
+        if exc.code == "div0":
+            pool = persona.REPLIES["calc_div0"]
+        elif exc.code == "overflow":
+            pool = persona.REPLIES["calc_overflow"]
+        else:
+            pool = persona.REPLIES["calc_error"]
         allow_opener = False
     turn = (f"<|u|>{_noisy(rng, ask)}<|a|>{format_call(call)}"
             f"<|r|>{result}<|a|>{_reply(rng, pool, allow_opener=allow_opener, r=result)}")
@@ -675,7 +720,13 @@ def _pick_timer_spec(rng: random.Random) -> tuple[str, str, int, bool, bool]:
     return dur, f"{n}{code}", n * mult, used_unit_typo, False
 
 
-def _make_timer_turn(rng: random.Random) -> tuple[str, tuple[str, str, int]]:
+def _make_timer_turn(rng: random.Random) -> tuple[str, tuple[str, str, int] | None]:
+    if rng.random() < 0.02:
+        unit_name, code = rng.choice((("seconds", "s"), ("minutes", "m"), ("hours", "h")))
+        ask = rng.choice((f"set a timer for 0 {unit_name}", f"timer 0 {unit_name}", f"start a 0 {unit_name} countdown"))
+        call = Call("timer", f"0{code}")
+        reply_text = _reply(rng, persona.REPLIES["timer_error"], allow_opener=False)
+        return f"<|u|>{_ask(rng, ask)}<|a|>{format_call(call)}<|r|>error:timer<|a|>{reply_text}", None
     dur, arg, secs, used_unit_typo, is_hyphen = _pick_timer_spec(rng)
     if is_hyphen:
         template = rng.choice(("i need a {dur} timer", "set a {dur} timer", "pop a {dur} timer on", "need a {dur} countdown"))
@@ -703,7 +754,13 @@ def _make_cancel_timer_turn(
     rng: random.Random,
     active_timers: list[tuple[str, str, int]] | None = None,
 ) -> str:
-    """Generate a `cancel_timer` turn (`all` or `<dur>`), updating `active_timers` when provided."""
+    """Generate a `cancel_timer` turn (`all`, `<dur>`, or zero-duration error), updating `active_timers`."""
+    if rng.random() < 0.02:
+        unit_name, code = rng.choice((("seconds", "s"), ("minutes", "m"), ("hours", "h")))
+        ask = rng.choice((f"cancel the 0 {unit_name} timer", f"stop 0 {unit_name} timer"))
+        call = Call("cancel_timer", f"0{code}")
+        reply_text = _reply(rng, persona.REPLIES["cancel_timer_error"], allow_opener=False)
+        return f"<|u|>{_ask(rng, ask)}<|a|>{format_call(call)}<|r|>error:cancel_timer<|a|>{reply_text}"
     has_active = bool(active_timers)
     if has_active and active_timers is not None:
         if rng.random() < 0.45:
@@ -780,17 +837,17 @@ def _numeric_chat_prompt(rng: random.Random, tmpl: str) -> str:
 def _make_hard_negative_turn(rng: random.Random) -> str:
     """Chat turn containing digits, durations, time idioms, alarms, or ANSI keys (NO tool call)."""
     roll = rng.random()
-    if roll < 0.20:
+    if roll < 0.18:
         if rng.random() < 0.55:
             ask = str(_pick_operand(rng, max_digits=4))
         else:
             ask = f"{_pick_operand(rng, max_digits=3)} {_pick_operand(rng, max_digits=3)}"
         return f"<|u|>{ask}<|a|>{_reply(rng, banter.BARE_NUM_REPLIES)}"
-    if roll < 0.42:
+    if roll < 0.38:
         tmpl = rng.choice(banter.NUM_CHAT_TEMPLATES)
         ask = _numeric_chat_prompt(rng, tmpl)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NUM_CHAT_REPLIES)}"
-    if roll < 0.58:
+    if roll < 0.52:
         if rng.random() < 0.55:
             ask = rng.choice(banter.NEGATED_TIMER_TEMPLATES).format(n=rng.randint(2, 99))
         else:
@@ -799,23 +856,32 @@ def _make_hard_negative_turn(rng: random.Random) -> str:
             )
             ask = rng.choice(banter.NEGATED_COMPOUND_TIMER_TEMPLATES).format(dur=dur)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NEGATED_TIMER_REPLIES)}"
-    if roll < 0.67:
+    if roll < 0.58:
+        ask = rng.choice(banter.NEGATED_CANCEL_TEMPLATES).format(n=rng.randint(2, 90))
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NEGATED_CANCEL_REPLIES)}"
+    if roll < 0.63:
         ask = rng.choice(banter.TIME_IDIOM_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.TIME_IDIOM_REPLIES)}"
-    if roll < 0.76:
+    if roll < 0.70:
         h = rng.randint(1, 12)
         ask = rng.choice(banter.WALL_ALARM_TEMPLATES).format(h=h)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALL_ALARM_REPLIES)}"
-    if roll < 0.81:
+    if roll < 0.74:
         ask = rng.choice(banter.BARE_TIMER_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.BARE_TIMER_REPLIES)}"
+    if roll < 0.78:
+        ask = rng.choice(banter.AMBIGUOUS_TIMER_ASKS)
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.AMBIGUOUS_TIMER_REPLIES)}"
+    if roll < 0.82:
+        ask = rng.choice(banter.MANGLED_NUM_ASKS)
+        return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.MANGLED_NUM_REPLIES)}"
     if roll < 0.86:
         ask = rng.choice(banter.INCOMPLETE_MATH_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.INCOMPLETE_MATH_REPLIES)}"
-    if roll < 0.92:
+    if roll < 0.95:
         ask = rng.choice(banter.OOD_MATH_TEMPLATES).format(n=rng.randint(2, 200), m=rng.randint(2, 12))
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.OOD_MATH_REPLIES)}"
-    if roll < 0.96:
+    if roll < 0.975:
         ask = rng.choice(banter.WALLET_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALLET_REPLIES)}"
     ask = rng.choice(banter.ANSI_ESCAPE_ASKS)
@@ -855,45 +921,118 @@ def make_turn(rng: random.Random, kind: str | None = None,
     if kind == "cancel_timer":
         return _make_cancel_timer_turn(rng, active_timers=active_timers), None
     turn, spec = _make_timer_turn(rng)
-    if active_timers is not None:
+    if spec is not None and active_timers is not None:
         active_timers.append(spec)
     return turn, None
 
 
-def _make_name_arc(rng: random.Random) -> str:
+_SPECIAL_TAG_RE = re.compile(r"<\|[a-z]+\|>")
+MAX_DOC_TOKENS = 505  # keeps 6-12 turn conversations densely filling 512-ctx with 0% > 512 truncation
+
+
+def _est_tokens(text: str) -> int:
+    """Conservative BPE token estimate (exact for 1-digit tokens and <|...|> specials)."""
+    specials = text.count("<|")
+    body = _SPECIAL_TAG_RE.sub("", text)
+    digits = sum(c.isdigit() for c in body)
+    other = len(body) - digits
+    return specials + digits + (other * 10 + 21) // 22
+
+
+def _make_name_arc(rng: random.Random, target_turns: int = 3) -> str:
     name = rng.choice(banter.NAMES)
     t1 = (f"<|u|>{_noisy(rng, rng.choice(banter.NAME_INTROS).format(name=name), allow_punct=True)}"
           f"<|a|>{rng.choice(banter.NAME_ACKS).format(name=name)}")
     parts = [t1]
-    if rng.random() < 0.70:
+    total_toks = _est_tokens(t1)
+    if target_turns >= 6:
+        n_mid = rng.randint(4, min(target_turns - 2, 10))
+    elif rng.random() < 0.70:
         n_mid = 2 if rng.random() < 0.35 else 1
-        for _ in range(n_mid):
-            mid, _ = make_turn(rng, kind=rng.choice(("calc", "time", "timer", "cancel_timer", "chat")))
-            parts.append(mid)
+    else:
+        n_mid = 0
+    active_timers: list[tuple[str, str, int]] = []
+    prev_calc: str | None = None
+    for _ in range(n_mid):
+        mid, out_val = make_turn(
+            rng,
+            kind=rng.choice(("calc", "time", "timer", "cancel_timer", "chat", "ood")),
+            prev_calc=prev_calc,
+            active_timers=active_timers,
+        )
+        mid_toks = _est_tokens(mid)
+        if total_toks + mid_toks > MAX_DOC_TOKENS - 36:
+            break
+        parts.append(mid)
+        total_toks += mid_toks
+        prev_calc = out_val
     t_end = (f"<|u|>{_ask(rng, rng.choice(banter.NAME_ASKS))}"
              f"<|a|>{rng.choice(banter.NAME_RECALLS).format(name=name)}")
     parts.append(t_end)
     return "".join(parts) + "<|e|>"
 
 
+def _turn_prompt_key(turn: str) -> str:
+    """Normalized user prompt key of a single `<|u|>...<|a|>...` turn."""
+    u = turn[5 : turn.index("<|a|>")]
+    return _NON_ALNUM.sub("", u.lower()).strip()
+
+
 def make_conversation(rng: random.Random, n_turns: int | None = None,
-                      first_kind: str | None = None) -> str:
+                      first_kind: str | None = None,
+                      prompt_counts: Counter[str] | None = None) -> str:
     turns = n_turns or rng.randint(1, 3)
     if first_kind == "name":
-        return _make_name_arc(rng)
+        return _make_name_arc(rng, target_turns=turns)
     parts: list[str] = []
+    local_counts: Counter[str] = Counter()
+    total_toks = 1  # trailing <|e|>
     prev_calc: str | None = None
+    banter_since_calc = 0
+    prev_error = False
     active_timers: list[tuple[str, str, int]] = []
     for i in range(turns):
         k = first_kind if i == 0 else None
-        if i > 0 and prev_calc is not None and rng.random() < 0.45:
+        if i > 0 and prev_error and rng.random() < 0.55:
+            k = rng.choice(("calc", "timer"))
+        elif i > 0 and prev_calc is not None and banter_since_calc == 1 and rng.random() < 0.65:
+            k = "calc"
+        elif i > 0 and prev_calc is not None and banter_since_calc == 0 and rng.random() < 0.45:
             k = "calc"
         elif i > 0 and active_timers and rng.random() < 0.35:
             k = "cancel_timer"
         elif i > 0 and rng.random() < FOLLOWUP_P:
             k = "followup"
-        turn, prev_calc = make_turn(rng, kind=k, prev_calc=prev_calc, active_timers=active_timers)
+        turn, out_val = "", None
+        for attempt in range(6):
+            timers_snap = list(active_timers) if prompt_counts is not None else active_timers
+            cand_k = k if attempt < 3 else None
+            turn, out_val = make_turn(rng, kind=cand_k, prev_calc=prev_calc, active_timers=timers_snap)
+            if prompt_counts is None:
+                break
+            pk = _turn_prompt_key(turn)
+            if prompt_counts[pk] + local_counts[pk] < MAX_PROMPT_REPEATS:
+                active_timers = timers_snap
+                local_counts[pk] += 1
+                break
+        else:
+            if prompt_counts is not None:
+                active_timers = timers_snap
+                local_counts[_turn_prompt_key(turn)] += 1
+        turn_toks = _est_tokens(turn)
+        if i > 0 and total_toks + turn_toks > MAX_DOC_TOKENS:
+            break
         parts.append(turn)
+        total_toks += turn_toks
+        prev_error = "<|r|>error:" in turn
+        if "<|t|>calc " in turn:
+            prev_calc = out_val
+            banter_since_calc = 0
+        elif "<|t|>" not in turn and prev_calc is not None and banter_since_calc == 0:
+            banter_since_calc = 1  # preserve prev_calc across 1 intervening banter turn
+        else:
+            prev_calc = None
+            banter_since_calc = 0
     return "".join(parts) + "<|e|>"
 
 
@@ -912,12 +1051,12 @@ def conversations(count: int, seed: int) -> Iterator[str]:
     seen: set[str] = set()
     stale = 0
     prompt_counts: Counter[str] = Counter()
-    n_turns_cycle = (1, 2, 3, 4, 5)
+    n_turns_cycle = (1, 2, 3, 4, 5, 6, 8, 10, 12)
     yielded = 0
     while yielded < count:
         target_turns = n_turns_cycle[yielded % len(n_turns_cycle)]
-        first_kind = "name" if (target_turns >= 2 and rng.random() < 0.03) else rng.choices(KINDS, WEIGHTS)[0]
-        doc = make_conversation(rng, n_turns=target_turns, first_kind=first_kind)
+        first_kind = "name" if (target_turns >= 2 and rng.random() < 0.04) else rng.choices(KINDS, WEIGHTS)[0]
+        doc = make_conversation(rng, n_turns=target_turns, first_kind=first_kind, prompt_counts=prompt_counts)
         keys = Counter(prompt_keys(doc))
         if doc in seen or _is_capped(prompt_counts, keys):
             stale += 1
@@ -927,7 +1066,7 @@ def conversations(count: int, seed: int) -> Iterator[str]:
                     f"{MAX_PROMPT_REPEATS}-repeat prompt cap")
             if not (target_turns == 1 and stale > 200):
                 continue
-            doc = make_conversation(rng, n_turns=2)
+            doc = make_conversation(rng, n_turns=2, prompt_counts=prompt_counts)
             keys = Counter(prompt_keys(doc))
             if doc in seen or _is_capped(prompt_counts, keys):
                 continue
