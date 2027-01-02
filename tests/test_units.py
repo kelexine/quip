@@ -123,6 +123,9 @@ def test_normalize_input():
     assert normalize_input("10 \u2212 3 \u2013 2 \u2014 1") == "10 - 3 - 2 - 1"
     assert normalize_input("what\u2019s \u201c1,234,567\u201d + $70,483.50?") == 'what\'s "1234567" + $70483.50?'
     assert normalize_input("keep 1,2345 and 1, 2, 3 intact") == "keep 1,2345 and 1, 2, 3 intact"
+    assert normalize_input("keep 1234,567 and 1234,567,890 intact") == "keep 1234,567 and 1234,567,890 intact"
+    assert normalize_input("keep 1,234,5678 and 0.123,456 intact") == "keep 1,234,5678 and 0.123,456 intact"
+    assert normalize_input("compute 1,234, then add 5") == "compute 1234, then add 5"
 
 
 def test_vectorized_batching_parity(tmp_path):

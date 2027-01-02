@@ -31,18 +31,39 @@ pub(crate) fn normalize_input(msg: &str) -> String {
     }
     let b = mapped.as_bytes();
     let mut out = Vec::with_capacity(b.len());
-    for i in 0..b.len() {
-        if b[i] == b','
-            && out.last().is_some_and(u8::is_ascii_digit)
-            && i + 3 < b.len()
-            && b[i + 1].is_ascii_digit()
-            && b[i + 2].is_ascii_digit()
-            && b[i + 3].is_ascii_digit()
-            && (i + 4 == b.len() || !b[i + 4].is_ascii_digit())
-        {
-            continue;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let start = i;
+            let preceded_by_dot = start > 0 && b[start - 1] == b'.';
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let head_len = i - start;
+            let mut valid = !preceded_by_dot && (1..=3).contains(&head_len);
+            let mut groups = 0usize;
+            while i + 1 < b.len() && b[i] == b',' && b[i + 1].is_ascii_digit() {
+                let g_start = i + 1;
+                i = g_start;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i - g_start != 3 {
+                    valid = false;
+                }
+                groups += 1;
+            }
+            let strip = valid && groups > 0;
+            for &ch in &b[start..i] {
+                if strip && ch == b',' {
+                    continue;
+                }
+                out.push(ch);
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
         }
-        out.push(b[i]);
     }
     // SAFETY: `mapped` was valid UTF-8 and we only skipped ASCII `,` bytes.
     String::from_utf8(out).unwrap_or(mapped)
@@ -382,6 +403,18 @@ mod tests {
         assert_eq!(
             normalize_input("keep 1,2345 and 1, 2, 3 intact"),
             "keep 1,2345 and 1, 2, 3 intact"
+        );
+        assert_eq!(
+            normalize_input("keep 1234,567 and 1234,567,890 intact"),
+            "keep 1234,567 and 1234,567,890 intact"
+        );
+        assert_eq!(
+            normalize_input("keep 1,234,5678 and 0.123,456 intact"),
+            "keep 1,234,5678 and 0.123,456 intact"
+        );
+        assert_eq!(
+            normalize_input("compute 1,234, then add 5"),
+            "compute 1234, then add 5"
         );
     }
 }

@@ -155,20 +155,38 @@ priv fn normalize_input(msg: str) -> str {
     let n = tmp.len()
     i = 0u64
     while i < n {
-        if tmp[i] == 44u8
-            && out.len() > 0u64
-            && is_ascii_digit_u8(out[out.len() - 1u64])
-            && i + 3u64 < n
-            && is_ascii_digit_u8(tmp[i + 1u64])
-            && is_ascii_digit_u8(tmp[i + 2u64])
-            && is_ascii_digit_u8(tmp[i + 3u64])
-            && (i + 4u64 == n || !is_ascii_digit_u8(tmp[i + 4u64]))
-        {
+        if is_ascii_digit_u8(tmp[i]) {
+            let start = i
+            let preceded_by_dot = start > 0u64 && tmp[start - 1u64] == 46u8
+            while i < n && is_ascii_digit_u8(tmp[i]) {
+                i = i + 1u64
+            }
+            let head_len = i - start
+            let valid = !preceded_by_dot && head_len >= 1u64 && head_len <= 3u64
+            let groups = 0u64
+            while i + 1u64 < n && tmp[i] == 44u8 && is_ascii_digit_u8(tmp[i + 1u64]) {
+                let g_start = i + 1u64
+                i = g_start
+                while i < n && is_ascii_digit_u8(tmp[i]) {
+                    i = i + 1u64
+                }
+                if i - g_start != 3u64 {
+                    valid = false
+                }
+                groups = groups + 1u64
+            }
+            let strip = valid && groups > 0u64
+            let k = start
+            while k < i {
+                if !(strip && tmp[k] == 44u8) {
+                    out.push(tmp[k])
+                }
+                k = k + 1u64
+            }
+        } else {
+            out.push(tmp[i])
             i = i + 1u64
-            continue
         }
-        out.push(tmp[i])
-        i = i + 1u64
     }
     std.text.from_utf8_lossy(out.view_of())
 }

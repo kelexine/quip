@@ -10,7 +10,8 @@ SPECIALS = ("<|pad|>", "<|bos|>", "<|e|>", "<|u|>", "<|a|>", "<|t|>", "<|r|>")
 TOOLS = ("calc", "time", "timer", "cancel_timer")
 
 _NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?")
-_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_COMMA_NUM_RUN_RE = re.compile(r"\d+(?:,\d+)+")
+_THOUSANDS_GROUP_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$")
 _UNICODE_NORM_TABLE = str.maketrans({
     "\u00d7": "*",
     "\u00f7": "/",
@@ -24,9 +25,16 @@ _UNICODE_NORM_TABLE = str.maketrans({
 })
 
 
+def _strip_thousands_commas(match: re.Match[str]) -> str:
+    tok = match.group(0)
+    if match.start() > 0 and match.string[match.start() - 1] == ".":
+        return tok
+    return tok.replace(",", "") if _THOUSANDS_GROUP_RE.match(tok) else tok
+
+
 def normalize_input(text: str) -> str:
     """Normalize Unicode math operators/quotes to ASCII and strip thousands commas in digit groups."""
-    return _THOUSANDS_COMMA_RE.sub("", text.translate(_UNICODE_NORM_TABLE))
+    return _COMMA_NUM_RUN_RE.sub(_strip_thousands_commas, text.translate(_UNICODE_NORM_TABLE))
 _WORD_RE = re.compile(r"[a-zA-Z]+")
 _TIMER_ARG_RE = re.compile(r"^(\d{1,6})([smh])(?:(\d{1,6})([smh]))?$")
 _TIMER_UNIT_RANK = {"s": 1, "m": 2, "h": 3}

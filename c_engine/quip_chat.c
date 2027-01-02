@@ -86,16 +86,30 @@ static void normalize_input(const char *src, char *dst, size_t dst_cap) {
     tmp[tlen] = '\0';
 
     size_t out = 0;
-    for (size_t i = 0; i < tlen && out + 1 < dst_cap; i++) {
-        if (tmp[i] == ',' && out > 0 && is_ascii_digit((unsigned char)dst[out - 1]) &&
-            i + 3 < tlen &&
-            is_ascii_digit((unsigned char)tmp[i + 1]) &&
-            is_ascii_digit((unsigned char)tmp[i + 2]) &&
-            is_ascii_digit((unsigned char)tmp[i + 3]) &&
-            (i + 4 == tlen || !is_ascii_digit((unsigned char)tmp[i + 4]))) {
-            continue;
+    size_t i = 0;
+    while (i < tlen && out + 1 < dst_cap) {
+        if (is_ascii_digit((unsigned char)tmp[i])) {
+            size_t start = i;
+            int preceded_by_dot = (start > 0 && tmp[start - 1] == '.');
+            while (i < tlen && is_ascii_digit((unsigned char)tmp[i])) i++;
+            size_t head_len = i - start;
+            int valid = !preceded_by_dot && head_len >= 1 && head_len <= 3;
+            int groups = 0;
+            while (i + 1 < tlen && tmp[i] == ',' && is_ascii_digit((unsigned char)tmp[i + 1])) {
+                size_t g_start = i + 1;
+                i = g_start;
+                while (i < tlen && is_ascii_digit((unsigned char)tmp[i])) i++;
+                if (i - g_start != 3) valid = 0;
+                groups++;
+            }
+            int strip = valid && groups > 0;
+            for (size_t k = start; k < i && out + 1 < dst_cap; k++) {
+                if (strip && tmp[k] == ',') continue;
+                dst[out++] = tmp[k];
+            }
+        } else {
+            dst[out++] = tmp[i++];
         }
-        dst[out++] = tmp[i];
     }
     dst[out] = '\0';
 }
