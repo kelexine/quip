@@ -48,7 +48,7 @@ model-index:
 
 **A 1.008M-parameter (`571 KiB` packed MXFP4) sarcastic tool-calling language model that runs at >4,000 tokens/sec on a laptop CPU.**
 
-Quip-1M is an edge-sized hybrid language model trained from scratch with native W4A8 MXFP4 quantization-aware training (QAT) to emit deterministic tool calls (`calc`, `time`, `timer`) and reply in dry, concise English. It exports into a single self-contained `.qbin` file (`571 KiB`, including weights, adapters, and byte-level BPE tokenizer) executed by standalone native Rust and C11 engines with zero runtime ML framework dependencies.
+Quip-1M is an edge-sized hybrid language model trained from scratch with native W4A8 MXFP4 quantization-aware training (QAT) to emit deterministic tool calls (`calc`, `time`, `timer`, `cancel_timer`) and reply in dry, concise English. It exports into a single self-contained `.qbin` file (`571 KiB`, including weights, adapters, and byte-level BPE tokenizer) executed by standalone native Rust and C11 engines with zero runtime ML framework dependencies.
 
 ---
 
@@ -241,11 +241,11 @@ Supported tools:
 
 ## Limitations & Intended Use
 
-- **Scope:** Designed for deterministic local tool routing (`calc`, `time`, `timer`) and brief banter on constrained hardware—not general factual knowledge, coding, or long-form reasoning.
+- **Scope:** Designed for deterministic local tool routing (`calc`, `time`, `timer`, `cancel_timer`) and brief banter on constrained hardware—not general factual knowledge, coding, or long-form reasoning.
 - **Known `v0.6.0` weight edge cases:** Unicode math operators (`×`, `÷`) are not in the ASCII training alphabet; multistep word problems (`0/6`), verbal two-step chains (`0/60`), distractor-separated multi-turn follow-ups (`0/30`), and some unseen timer-negation verbs (`25/45`) remain open headroom for the next dataset/model iteration. `v0.6.0` resolved `v0.5.0`'s hyphenated `N-second timer` and `whats the tim` misses.
 - **Out-of-distribution phrasing:** The held-out probe above shows compound/two-step word problems, percentages, scale words, and some multi-turn follow-ups still misroute or return a confident wrong tool call; the engine grounding guard validates numeric literals and timer units against the prompt, but not operator semantics or multi-step intent.
 - **ASCII focus:** The 1,536-token BPE vocabulary is English/ASCII-oriented; non-ASCII text may drop bytes in the compact native tokenizer.
-- **Short context:** Fixed `256`-token sliding context window; the native chat session automatically resets context when headroom runs low.
+- **Short context:** Fixed `256`-token context window in published `v0.6.0` weights (raised to `512` tokens on `main`); the native chat session automatically resets context when headroom runs low.
 
 ---
 
