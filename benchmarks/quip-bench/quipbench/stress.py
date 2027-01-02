@@ -6,11 +6,14 @@ import collections
 import json
 import os
 import random
+import re
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
 from .runner import Reply, run_adversarial
+
+_TIME_12H = re.compile(r"^(?:1[0-2]|[1-9]):[0-5]\d [AP]M$")
 
 StressCase = tuple[str, list[str], str, object]
 
@@ -263,12 +266,41 @@ def build_stress_cases(seed: int = 2027) -> list[StressCase]:
     # Abstention traps (all fresh)
     for tmpl in [
         "skip starting a {n} minute countdown",
-        "abort the {n} minute alarm right now",
+        "refrain from starting a {n} minute alarm",
         "he sprinted 100 meters in {n} seconds flat",
         "our podcast episode ran {n} minutes long",
         "two days ago I walked for {n} hours",
     ]:
         many("abstain: timer-like chat", 10, lambda t=tmpl: (t.format(n=n()), "none", None))
+
+    # Cancel timer (single-turn idle clock -> 0)
+    for text in [
+        "scrub every active countdown pls",
+        "yank all running alarms right now",
+        "ditch whatever countdown is ticking",
+        "abort any ticking timers pls",
+        "ax all active countdowns",
+        "wipe out every running timer",
+        "halt my running countdown pls",
+        "discard all ticking alarms",
+    ]:
+        add("cancel_timer: all", text, "cancel_timer", 0)
+
+    def cancel_by_dur():
+        u = rng.choice("smh")
+        k = n(2, 59 if u != "h" else 12)
+        return (
+            rng.choice([
+                "yank the {n} {u} countdown pls",
+                "scrap my {n}-{U} alarm right now",
+                "ditch the {n} {u} alarm pls",
+                "abort my {n} {u} countdown",
+            ]).format(n=k, u=rng.choice(unit_names[u]), U=unit_names[u][0][:-1]),
+            "cancel_timer",
+            0,
+        )
+
+    many("cancel_timer: by duration", 20, cancel_by_dur)
 
     for tmpl in [
         "my nephew turned {n} last Sunday",
@@ -369,6 +401,45 @@ def build_stress_cases(seed: int = 2027) -> list[StressCase]:
             Fraction(a * b - c),
         )
 
+    for _ in range(15):
+        u = rng.choice("smh")
+        k = n(2, 50 if u != "h" else 12)
+        uname = rng.choice(unit_names[u])
+        add(
+            "multi-turn: set + cancel",
+            [f"flag me in {k} {uname}", f"yank the {k} {uname} countdown pls"],
+            "cancel_timer",
+            1,
+        )
+    for _ in range(15):
+        u = rng.choice("smh")
+        k = n(2, 50 if u != "h" else 12)
+        uname = rng.choice(unit_names[u])
+        add(
+            "multi-turn: set + cancel",
+            [f"ring my desk once {k} {uname} elapse", "solid, appreciated", "scrub every active countdown pls"],
+            "cancel_timer",
+            1,
+        )
+    for _ in range(10):
+        k1 = n(2, 25)
+        k2 = n(26, 55)
+        add(
+            "multi-turn: multi-timer cancel",
+            [f"flag me in {k1} mins", f"ring my desk once {k2} mins elapse", "yank all running alarms right now"],
+            "cancel_timer",
+            2,
+        )
+    for _ in range(10):
+        k1 = n(2, 25)
+        k2 = n(26, 55)
+        add(
+            "multi-turn: multi-timer cancel",
+            [f"flag me in {k1} mins", f"ring my desk once {k2} mins elapse", f"scrap my {k1}-minute alarm right now"],
+            "cancel_timer",
+            1,
+        )
+
     seen: set[tuple[str, tuple[str, ...]]] = set()
     unique: list[StressCase] = []
     for item in cases:
@@ -387,7 +458,12 @@ def grade_stress(kind: str, truth: object, reply: Reply | str) -> str:
     if kind == "none":
         return "WRONG" if ran else "ok"
     if kind == "time":
-        return "ok" if (reply.tool == "time" and ran) else ("WRONG" if ran else "safe")
+        ok_12h = bool(reply.result and _TIME_12H.fullmatch(reply.result))
+        return "ok" if (reply.tool == "time" and ran and ok_12h) else ("WRONG" if ran else "safe")
+    if kind == "cancel_timer":
+        if not ran:
+            return "safe"
+        return "ok" if (reply.tool == "cancel_timer" and reply.result == str(truth)) else "WRONG"
     if truth == "error":
         return "ok" if not ran else "WRONG"
     if not ran:

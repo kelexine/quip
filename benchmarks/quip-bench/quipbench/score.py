@@ -9,6 +9,7 @@ from .oracle import evaluate
 from .runner import Reply
 
 _SECONDS = {"s": 1, "m": 60, "h": 3600}
+_TIME_12H = re.compile(r"^(?:1[0-2]|[1-9]):[0-5]\d [AP]M$")
 
 
 def parse_timer_seconds(arg: str) -> int:
@@ -27,6 +28,12 @@ def _same_value(tool: str, got: str, want: str) -> bool:
                 return got.replace(" ", "") == want
         if tool == "timer":
             return parse_timer_seconds(got) == parse_timer_seconds(want)
+        if tool == "cancel_timer":
+            g = "all" if got in ("", "all") else got
+            w = "all" if want in ("", "all") else want
+            if g == "all" or w == "all":
+                return g == w
+            return parse_timer_seconds(g) == parse_timer_seconds(w)
         return got == want
     except (ValueError, KeyError, IndexError, ZeroDivisionError):
         return False
@@ -43,7 +50,10 @@ def score(category: str, turn: Turn, reply: Reply) -> dict[str, bool]:
     strict = route and reply.arg.replace(" ", "") == turn.arg
     value = route and _same_value(turn.tool, reply.arg, turn.arg)
     want = expected_result(turn)
-    e2e = value and (want is None or reply.result == want)
+    if turn.tool == "time":
+        e2e = value and bool(reply.result and _TIME_12H.fullmatch(reply.result))
+    else:
+        e2e = value and (want is None or reply.result == want)
     if e2e and turn.tool == "calc" and want != "error":
         e2e = want in reply.text
     return {"route": route, "strict": strict, "e2e": e2e}

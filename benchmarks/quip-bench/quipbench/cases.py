@@ -13,6 +13,7 @@ class Turn:
     prompt: str
     tool: str | None = None
     arg: str = ""
+    expected: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,16 @@ _HAND: dict[str, list[tuple[str, str]]] = {
         ("yo time check pls", ""),
         ("how late is it now", ""),
     ],
+    "cancel_timer": [
+        ("abort my running countdown", "all"),
+        ("scrub every active alarm", "all"),
+        ("yank the 7 min countdown", "7m"),
+        ("ditch my 45 sec countdown", "45s"),
+        ("scrap the 2 hr countdown", "2h"),
+        ("ax the 1 hour 20 minute countdown", "1h20m"),
+        ("ditch the half an hour countdown", "30m"),
+        ("scrub my 90 second alarm", "90s"),
+    ],
 }
 
 _ABSTAIN: dict[str, list[str]] = {
@@ -135,7 +146,7 @@ _ABSTAIN: dict[str, list[str]] = {
     ],
 }
 
-_MULTI: tuple[list[tuple[str, str | None, str]], ...] = (
+_MULTI: tuple[list[tuple[str, str | None, str] | tuple[str, str | None, str, str | None]], ...] = (
     [("crunch 25 times 8 for me", "calc", "25*8"), ("ok knock off 50", "calc", "200-50")],
     [("sum together 340 with 160", "calc", "340+160"), ("quarter it, so over 4", "calc", "500/4")],
     [
@@ -157,6 +168,20 @@ _MULTI: tuple[list[tuple[str, str | None, str]], ...] = (
     [("evening, machine", None, ""), ("split 64 across 8 teams", "calc", "64/8")],
     [("hold a 4 min countdown for me", "timer", "4m"), ("nice one, cheers", None, "")],
     [("crunch 1000 minus 1 asap", "calc", "1000-1"), ("wait, what kind of bot are you", None, "")],
+    [
+        ("hold a 6 min countdown for me", "timer", "6m", "360"),
+        ("yank the 6 min countdown", "cancel_timer", "6m", "1"),
+    ],
+    [
+        ("hold a 3 min countdown for me", "timer", "3m", "180"),
+        ("lol fair enough", None, "", None),
+        ("abort my running countdown", "cancel_timer", "all", "1"),
+    ],
+    [
+        ("hold a 4 min countdown for me", "timer", "4m", "240"),
+        ("hold a 9 min countdown for me", "timer", "9m", "540"),
+        ("scrub every active alarm", "cancel_timer", "all", "2"),
+    ],
 )
 
 
@@ -186,8 +211,12 @@ def build_suite(seed: int = 20261231, per_digits: int = 20) -> list[Case]:
 
 def expected_result(turn: Turn) -> str | None:
     """Compute canonical expected tool result string for `turn`."""
+    if turn.expected is not None:
+        return turn.expected
     if turn.tool == "calc":
         return render(turn.arg)
     if turn.tool == "timer":
         return str(int(turn.arg[:-1]) * {"s": 1, "m": 60, "h": 3600}[turn.arg[-1]])
+    if turn.tool == "cancel_timer":
+        return "0"
     return None

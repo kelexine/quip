@@ -33,6 +33,12 @@ def test_quipbench_oracle_and_scoring() -> None:
     assert verdict_of("timer", turn, Reply("timer", "5400s", "5400", "")) == "ok"
     assert verdict_of("timer", turn, Reply("timer", "1m", "error", "")) == "safe"
     assert verdict_of("timer", turn, Reply("timer", "1m", "60", "")) == "WRONG"
+    assert score("time", Turn("t", "time", ""), Reply("time", "", "2:30 PM", "It is 2:30 PM."))["e2e"]
+    assert not score("time", Turn("t", "time", ""), Reply("time", "", "14:30", "It is 14:30."))["e2e"]
+    ct_all = Turn("c", "cancel_timer", "all", "1")
+    assert score("cancel_timer", ct_all, Reply("cancel_timer", "", "1", "Canceled 1 timer."))["e2e"]
+    ct_dur = Turn("c", "cancel_timer", "90m", "1")
+    assert score("cancel_timer", ct_dur, Reply("cancel_timer", "1h30m", "1", "Canceled 1 timer."))["e2e"]
 
 
 def test_quipbench_zero_dataset_overlap() -> None:
