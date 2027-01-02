@@ -383,11 +383,43 @@ fn ffi_round_trip_cancel_and_null_safety() {
 
         let path_c = CString::new(synth_path.to_str().unwrap()).unwrap();
         let mut cfg = quip_ffi_chat_default_config(42);
+        assert_eq!(cfg.n_loops, 0);
+        assert_eq!(cfg.last_loop_kv, 0);
         cfg.temperature = 0.0;
         cfg.max_new = 8;
+
+        // Invalid n_loops values must fail cleanly (return null).
+        let mut bad_cfg = cfg;
+        bad_cfg.n_loops = -1;
+        assert!(quip_ffi_chat_open(path_c.as_ptr(), &bad_cfg).is_null());
+        bad_cfg.n_loops = 99;
+        assert!(quip_ffi_chat_open(path_c.as_ptr(), &bad_cfg).is_null());
+
         let handle = quip_ffi_chat_open(path_c.as_ptr(), &cfg);
         assert!(!handle.is_null());
-        assert!(quip_ffi_state_bytes(handle) > 0);
+        let full_state = quip_ffi_state_bytes(handle);
+        assert!(full_state > 0);
+
+        // Verify n_loops override opens cleanly and last_loop_kv sharing shrinks KV state.
+        let mut reduced_cfg = cfg;
+        reduced_cfg.n_loops = 1;
+        let h_loop1 = quip_ffi_chat_open(path_c.as_ptr(), &reduced_cfg);
+        assert!(!h_loop1.is_null());
+        assert_eq!(quip_ffi_state_bytes(h_loop1), full_state);
+        let mut loop1_stats = QuipTurnStats::default();
+        assert_eq!(
+            quip_ffi_chat_turn(h_loop1, c"hi there".as_ptr(), std::ptr::null(), &mut loop1_stats),
+            QuipChatStatus::Ok
+        );
+        assert!(loop1_stats.prompt_tokens > 0);
+        quip_ffi_chat_close(h_loop1);
+
+        let mut shared_kv_cfg = cfg;
+        shared_kv_cfg.last_loop_kv = 1;
+        let h_shared_kv = quip_ffi_chat_open(path_c.as_ptr(), &shared_kv_cfg);
+        assert!(!h_shared_kv.is_null());
+        assert!(quip_ffi_state_bytes(h_shared_kv) < full_state);
+        quip_ffi_chat_close(h_shared_kv);
 
         struct Collector {
             text: String,

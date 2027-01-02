@@ -32,6 +32,8 @@ pub struct QuipFfiChatConfig {
     pub max_new: c_int,
     pub enable_tools: c_int,
     pub seed: u32,
+    pub n_loops: c_int,
+    pub last_loop_kv: c_int,
 }
 
 /// C-compatible callback table matching `QuipChatCallbacks` in `quip_chat.h`.
@@ -75,6 +77,8 @@ pub extern "C" fn quip_ffi_chat_default_config(seed: u32) -> QuipFfiChatConfig {
         max_new: cfg.max_new as c_int,
         enable_tools: i32::from(cfg.enable_tools),
         seed: cfg.seed,
+        n_loops: cfg.n_loops as c_int,
+        last_loop_kv: i32::from(cfg.last_loop_kv),
     }
 }
 
@@ -123,6 +127,9 @@ pub unsafe extern "C" fn quip_ffi_chat_open(
         } else {
             // SAFETY: non-null pointer checked above.
             let c = unsafe { *cfg };
+            if c.n_loops < 0 {
+                return std::ptr::null_mut();
+            }
             QuipChatConfig {
                 temperature: c.temperature,
                 top_p: c.top_p,
@@ -130,8 +137,8 @@ pub unsafe extern "C" fn quip_ffi_chat_open(
                 max_new: c.max_new,
                 enable_tools: c.enable_tools != 0,
                 seed: c.seed,
-                n_loops: 0,
-                last_loop_kv: false,
+                n_loops: c.n_loops as u32,
+                last_loop_kv: c.last_loop_kv != 0,
             }
         };
         match QuipChat::open(path_str, rust_cfg) {
