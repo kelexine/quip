@@ -64,7 +64,11 @@ pub struct QuipChat {
 }
 
 pub fn chat_from_model(move model: QuipModel, cfg_in: QuipChatConfig) -> QuipChat fails { LoadError } {
-    if cfg_in.n_loops > model.header.n_loops {
+    if cfg_in.n_loops > model.header.n_loops
+        || (cfg_in.n_loops > 0u32
+            && model.header.version != QUIP_VERSION_V2
+            && cfg_in.n_loops != model.header.n_loops)
+    {
         fail LoadError.InvalidHeader { field: "n_loops" }
     }
     let cfg = cfg_in

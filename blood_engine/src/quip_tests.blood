@@ -244,6 +244,23 @@ test "state size cap rejects oversized kv cache" {
         layers: std.Vec.new<QuipLayerLayout>(),
         passes: std.Vec.new<QuipPassLayout>(),
     }
+    let v1_trunc_rejected = try {
+        let _ = state_new_with_options(dummy, 0u64, 1u32, 1u64, KvCacheMode.PerPass)?
+        false
+    } catch {
+        LoadError.InvalidHeader { .. } => true,
+        LoadError.StateTooLarge { .. } => false,
+        LoadError.Io { .. } => false,
+        LoadError.Truncated { .. } => false,
+        LoadError.InvalidMagic { .. } => false,
+        LoadError.LayoutMismatch { .. } => false,
+        LoadError.TrailingBytes => false,
+        LoadError.VocabOutOfBounds { .. } => false,
+        LoadError.ByteMapOutOfBounds { .. } => false,
+        LoadError.MergeOutOfBounds { .. } => false,
+    }
+    assert v1_trunc_rejected
+
     let rejected = try {
         let _ = state_new_with_options(dummy, 0u64, 1u32, 0u64, KvCacheMode.PerPass)?
         false

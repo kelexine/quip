@@ -72,7 +72,9 @@ pub fn state_new_with_options(
     }
     let n_loops_run = if n_loops_arg == 0u64 {
         h.n_loops.to_u64()
-    } else if n_loops_arg <= h.n_loops.to_u64() {
+    } else if n_loops_arg <= h.n_loops.to_u64()
+        && (h.version == QUIP_VERSION_V2 || n_loops_arg == h.n_loops.to_u64())
+    {
         n_loops_arg
     } else {
         fail LoadError.InvalidHeader { field: "n_loops" }
