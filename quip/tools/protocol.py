@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 SPECIALS = ("<|pad|>", "<|bos|>", "<|e|>", "<|u|>", "<|a|>", "<|t|>", "<|r|>")
-TOOLS = ("calc", "time", "timer")
+TOOLS = ("calc", "time", "timer", "cancel_timer")
 
 _NUM_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?")
 _WORD_RE = re.compile(r"[a-zA-Z]+")
@@ -99,18 +99,21 @@ def parse_call(text: str) -> Call | None:
 
 def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None) -> bool:
     """Verify numeric literals (with multiset counts) and timer units are grounded in `user_msg`,
-    `prev_result`, or known English word-number/duration phrases (matching Rust and C11 engines)."""
+    `prev_result`, or known English word-number/duration phrases (matching Rust, C11, and Blood)."""
     if "<|" in user_msg:
         return False
     if call.name == "time":
         return True
-    if call.name not in ("calc", "timer"):
+    if call.name == "cancel_timer" and call.arg in ("", "all"):
+        return True
+    if call.name not in ("calc", "timer", "cancel_timer"):
         return False
+    is_timer_like = call.name in ("timer", "cancel_timer")
     arg_nums = _NUM_RE.findall(call.arg)
     if not arg_nums:
         return False
     timer_units: list[str] = []
-    if call.name == "timer":
+    if is_timer_like:
         tm = _TIMER_ARG_RE.match(call.arg)
         if not tm:
             return False
@@ -136,7 +139,7 @@ def tool_args_grounded(call: Call, user_msg: str, prev_result: str | None = None
         have["25"] += 1
     if "forty" in word_set and "five" in word_set:
         have["45"] += 1
-    if call.name == "timer":
+    if is_timer_like:
         has_h = _timer_unit_direct(user_msg, "h")
         has_m = _timer_unit_direct(user_msg, "m")
         if not any(ch.isdigit() for ch in user_msg) and ("a" in word_set or "an" in word_set):

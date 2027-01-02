@@ -1,5 +1,5 @@
 # Author: kelexine <https://github.com/kelexine>
-"""Execute parsed tool calls (calc, time, timer) matching C engine semantics."""
+"""Execute parsed tool calls (calc, time, timer, cancel_timer) matching native engine semantics."""
 from __future__ import annotations
 
 import datetime as dt
@@ -12,6 +12,13 @@ from .protocol import Call
 _TIMER = re.compile(r"^(\d{1,6})([smh])(?:(\d{1,6})([smh]))?$")
 _UNIT_SECS = {"s": 1, "m": 60, "h": 3600}
 _UNIT_RANK = {"s": 1, "m": 2, "h": 3}
+
+
+def format_time_12h(hour: int, minute: int) -> str:
+    """Format 24-hour (0..23, 0..59) clock into unpadded 12-hour 'h:MM AM/PM'."""
+    period = "AM" if hour < 12 else "PM"
+    h12 = hour % 12 or 12
+    return f"{h12}:{minute:02d} {period}"
 
 
 def parse_timer_seconds(arg: str) -> int | None:
@@ -35,6 +42,7 @@ def execute_call(
     call: Call,
     now: dt.datetime | None = None,
     on_timer: Callable[[int], bool | None] | None = None,
+    on_cancel_timer: Callable[[int | None], int | None] | None = None,
 ) -> str:
     if call.name == "calc":
         try:
@@ -43,7 +51,7 @@ def execute_call(
             return "error"
     if call.name == "time":
         t = now or dt.datetime.now()
-        return f"{t.hour:02d}:{t.minute:02d}"
+        return format_time_12h(t.hour, t.minute)
     if call.name == "timer":
         secs = parse_timer_seconds(call.arg)
         if secs is None:
@@ -51,4 +59,17 @@ def execute_call(
         if on_timer is not None and on_timer(secs) is False:
             return "error"
         return str(secs)
+    if call.name == "cancel_timer":
+        if call.arg in ("", "all"):
+            target: int | None = None
+        else:
+            target = parse_timer_seconds(call.arg)
+            if target is None:
+                return "error"
+        if on_cancel_timer is None:
+            return "0"
+        removed = on_cancel_timer(target)
+        if removed is None or removed < 0:
+            return "error"
+        return str(removed)
     return "error"

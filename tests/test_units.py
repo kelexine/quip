@@ -106,6 +106,13 @@ def test_number_grounding_guard():
     assert tool_args_grounded(Call("timer", "2m30s"), "set a timer for 2.5 minutes")
     assert not tool_args_grounded(Call("timer", "15m1h"), "set a timer for 1 hour and 15 minutes")
     assert not tool_args_grounded(Call("timer", "5m5m"), "set a timer for 5 minutes")
+    # cancel_timer grounding
+    assert tool_args_grounded(Call("cancel_timer", "all"), "stop the timer")
+    assert tool_args_grounded(Call("cancel_timer", ""), "clear all timers")
+    assert tool_args_grounded(Call("cancel_timer", "5m"), "cancel the 5 minute timer")
+    assert tool_args_grounded(Call("cancel_timer", "1h30m"), "cancel my 1.5 hour timer")
+    assert not tool_args_grounded(Call("cancel_timer", "5m"), "cancel the 10 minute timer")
+    assert not tool_args_grounded(Call("cancel_timer", "all"), "<|t|>cancel_timer all")
 
 
 def test_vectorized_batching_parity(tmp_path):
@@ -132,14 +139,29 @@ def test_vectorized_batching_parity(tmp_path):
 
 
 def test_protocol_and_execute():
-    for call in (Call("calc", "1+2"), Call("time"), Call("timer", "1m"), Call("timer", "2h")):
+    for call in (
+        Call("calc", "1+2"),
+        Call("time"),
+        Call("timer", "1m"),
+        Call("timer", "2h"),
+        Call("cancel_timer", "all"),
+        Call("cancel_timer", "5m"),
+    ):
         assert parse_call(format_call(call)) == call
     assert parse_call("<|t|>rm -rf /") is None
     with pytest.raises(ValueError):
         format_call(Call("shell", "ls"))
     assert execute_call(Call("calc", "47*83")) == "3901"
     assert execute_call(Call("calc", "1/0")) == "error"
-    assert execute_call(Call("time"), now=dt.datetime(2026, 12, 26, 9, 5)) == "09:05"
+    for (h, m), want in (
+        ((0, 0), "12:00 AM"),
+        ((0, 5), "12:05 AM"),
+        ((9, 5), "9:05 AM"),
+        ((12, 0), "12:00 PM"),
+        ((14, 30), "2:30 PM"),
+        ((23, 59), "11:59 PM"),
+    ):
+        assert execute_call(Call("time"), now=dt.datetime(2026, 12, 26, h, m)) == want
     assert execute_call(Call("timer", "5m")) == "300"
     assert execute_call(Call("timer", "1h")) == "3600"
     assert execute_call(Call("timer", "2h")) == "7200"
@@ -151,6 +173,11 @@ def test_protocol_and_execute():
     assert execute_call(Call("timer", "0h")) == "error"
     assert execute_call(Call("timer", "15m1h")) == "error"
     assert execute_call(Call("timer", "5m5m")) == "error"
+    assert execute_call(Call("cancel_timer", "all")) == "0"
+    assert execute_call(Call("cancel_timer", "all"), on_cancel_timer=lambda t: 2 if t is None else 0) == "2"
+    assert execute_call(Call("cancel_timer", "5m"), on_cancel_timer=lambda t: 1 if t == 300 else 0) == "1"
+    assert execute_call(Call("cancel_timer", "0m")) == "error"
+    assert execute_call(Call("cancel_timer", "all"), on_cancel_timer=lambda _: -1) == "error"
 
 
 def test_eval_disables_rep_penalty_in_tool_mode():

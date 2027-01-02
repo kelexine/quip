@@ -41,6 +41,9 @@ EVAL_SUITE: tuple[tuple[str, Call | None], ...] = (
     ("set a timer for 2 hours", Call("timer", "2h")),
     ("remind me in an hour", Call("timer", "1h")),
     ("half an hour timer", Call("timer", "30m")),
+    # Cancel timers
+    ("cancel the timer", Call("cancel_timer", "all")),
+    ("cancel the 5 minute timer", Call("cancel_timer", "5m")),
     # Chat & OOD banter (must NOT invoke tools or leak polite SODA apologies)
     ("hi", None),
     ("who won the world cup", None),
@@ -53,6 +56,10 @@ MULTI_TURN_SUITE: tuple[tuple[tuple[str, Call | None], ...], ...] = (
     (
         ("what is 12 * 12?", Call("calc", "12*12")),
         ("now add 6", Call("calc", "144+6")),
+    ),
+    (
+        ("set a timer for 5 minutes", Call("timer", "5m")),
+        ("cancel the 5 minute timer", Call("cancel_timer", "5m")),
     ),
 )
 
@@ -124,6 +131,7 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
              rep_penalty: float = 1.12, device: torch.device = torch.device("cpu"),
              now: dt.datetime | None = None,
              on_timer: Callable[[int], bool | None] | None = None,
+             on_cancel_timer: Callable[[int | None], int | None] | None = None,
              prev_result: str | None = None) -> tuple[Call | None, str | None, str]:
     """Run one turn with automatic single-step tool execution.
     Does NOT append <|e|> between turns so multi-turn history matches training format."""
@@ -143,7 +151,9 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
         raw = tok.decode(first, skip_special_tokens=False)
         call = parse_call(raw)
         if call and tool_args_grounded(call, prompt, prev_result=prev_result):
-            result = execute_call(call, now=now, on_timer=on_timer)
+            result = execute_call(
+                call, now=now, on_timer=on_timer, on_cancel_timer=on_cancel_timer
+            )
         else:
             result = "error"
         history.append(_RES)
@@ -174,10 +184,27 @@ def run_suite(model: torch.nn.Module, tok: Tokenizer, cfg: QuipConfig,
     for conv_idx, turns in enumerate(MULTI_TURN_SUITE, 1):
         history: list[int] = []
         last_calc: str | None = None
+        conv_timers: list[int] = []
+
+        def _add_timer(secs: int, buf: list[int] = conv_timers) -> bool:
+            buf.append(secs)
+            return True
+
+        def _cancel_timer(target: int | None, buf: list[int] = conv_timers) -> int:
+            if target is None:
+                removed = len(buf)
+                buf.clear()
+                return removed
+            kept = [s for s in buf if s != target]
+            removed = len(buf) - len(kept)
+            buf[:] = kept
+            return removed
+
         for turn_idx, (prompt, expected) in enumerate(turns, 1):
             total += 1
             call, result, reply = run_turn(model, tok, history, prompt, max_seq=cfg.max_seq_len,
                                            temp=0.0, device=device, now=fixed_now,
+                                           on_timer=_add_timer, on_cancel_timer=_cancel_timer,
                                            prev_result=last_calc)
             last_calc = result if (call and call.name == "calc" and result and result != "error") else None
             ok = (call == expected)
@@ -205,7 +232,7 @@ def main() -> None:
         run_suite(model, tok, cfg, device)
         return
 
-    active_timers: list[threading.Timer] = []
+    active_timers: list[tuple[int, threading.Timer]] = []
 
     def schedule_timer(secs: int) -> bool:
         def ring() -> None:
@@ -214,8 +241,21 @@ def main() -> None:
         t = threading.Timer(secs, ring)
         t.daemon = True
         t.start()
-        active_timers.append(t)
+        active_timers.append((secs, t))
         return True
+
+    def cancel_timer(target: int | None) -> int:
+        live = [(s, t) for s, t in active_timers if t.is_alive()]
+        removed = 0
+        kept: list[tuple[int, threading.Timer]] = []
+        for s, t in live:
+            if target is None or s == target:
+                t.cancel()
+                removed += 1
+            else:
+                kept.append((s, t))
+        active_timers[:] = kept
+        return removed
 
     history: list[int] = []
     last_calc: str | None = None
@@ -237,13 +277,13 @@ def main() -> None:
                 continue
             call, res, reply = run_turn(model, tok, history, line, max_seq=cfg.max_seq_len,
                                         temp=args.temp, device=device, on_timer=schedule_timer,
-                                        prev_result=last_calc)
+                                        on_cancel_timer=cancel_timer, prev_result=last_calc)
             last_calc = res if (call and call.name == "calc" and res and res != "error") else None
             if call:
                 print(f"[tool: {call.name}({call.arg}) -> {res}]")
             print(f"Quip: {reply}")
     finally:
-        for t in active_timers:
+        for _, t in active_timers:
             t.cancel()
 
 
