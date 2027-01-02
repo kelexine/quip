@@ -6,9 +6,18 @@ namespace quip
 
 const DEFAULT_RNG_SEED: u32 = 0x1234_5678u32
 
+@derive(Copy, Eq)
+pub enum KvCacheMode {
+    PerPass,
+    LastLoop,
+}
+
 pub struct QuipState {
     pub pos: u64,
     pub max_seq: u64,
+    pub n_loops_run: u64,
+    pub kv_mode: KvCacheMode,
+    pub gqa_slots: u64,
     pub rng_state: u32,
 
     pub kda_s: Vec<f32>,
@@ -24,6 +33,11 @@ pub struct QuipState {
     h_mid: Vec<f32>,
     h_norm: Vec<f32>,
     h_conv: Vec<f32>,
+    h_in_emb: Vec<f32>,
+    s0_prev: Vec<f32>,
+    s1_prev: Vec<f32>,
+    s_tilde: Vec<f32>,
+    loop_beta: Vec<f32>,
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -44,11 +58,31 @@ pub struct QuipState {
 }
 
 pub fn state_new(model: QuipModel, max_seq_arg: u64, seed: u32) -> QuipState {
+    state_new_with_options(model, max_seq_arg, seed, 0u64, KvCacheMode.PerPass)
+}
+
+pub fn state_new_with_options(
+    model: QuipModel,
+    max_seq_arg: u64,
+    seed: u32,
+    n_loops_arg: u64,
+    kv_mode: KvCacheMode,
+) -> QuipState {
     let h = model.header
     let max_seq = if max_seq_arg == 0u64 || max_seq_arg > h.max_seq_len.to_u64() {
         h.max_seq_len.to_u64()
     } else {
         max_seq_arg
+    }
+    let n_loops_run = if n_loops_arg == 0u64 || n_loops_arg > h.n_loops.to_u64() {
+        h.n_loops.to_u64()
+    } else {
+        n_loops_arg
+    }
+    let gqa_slots = if kv_mode == KvCacheMode.LastLoop {
+        h.n_gqa_unique.to_u64()
+    } else {
+        h.n_gqa_eff.to_u64()
     }
     let d_emb = h.d_emb.to_u64()
     let d_model = h.d_model.to_u64()
@@ -70,11 +104,14 @@ pub fn state_new(model: QuipModel, max_seq_arg: u64, seed: u32) -> QuipState {
     let max_blks = (max_dim + 31u64) >> 5u64
     let kda_s_n = h.n_kda_eff.to_u64() * n_q * d_head * d_head
     let kda_c_n = h.n_kda_eff.to_u64() * 3u64 * d_model
-    let gqa_n = h.n_gqa_eff.to_u64() * n_kv * max_seq * d_head
+    let gqa_n = gqa_slots * n_kv * max_seq * d_head
 
     QuipState {
         pos: 0u64,
         max_seq: max_seq,
+        n_loops_run: n_loops_run,
+        kv_mode: kv_mode,
+        gqa_slots: gqa_slots,
         rng_state: if seed != 0u32 { seed } else { DEFAULT_RNG_SEED },
         kda_s: std.Vec.filled<f32>(kda_s_n, 0.0f32),
         kda_conv: std.Vec.filled<f32>(kda_c_n, 0.0f32),
@@ -88,6 +125,11 @@ pub fn state_new(model: QuipModel, max_seq_arg: u64, seed: u32) -> QuipState {
         h_mid: std.Vec.filled<f32>(d_model, 0.0f32),
         h_norm: std.Vec.filled<f32>(d_model, 0.0f32),
         h_conv: std.Vec.filled<f32>(d_model, 0.0f32),
+        h_in_emb: std.Vec.filled<f32>(d_model, 0.0f32),
+        s0_prev: std.Vec.filled<f32>(d_model, 0.0f32),
+        s1_prev: std.Vec.filled<f32>(d_model, 0.0f32),
+        s_tilde: std.Vec.filled<f32>(d_model, 0.0f32),
+        loop_beta: std.Vec.filled<f32>(d_model, 0.0f32),
         q: std.Vec.filled<f32>(d_model, 0.0f32),
         k: std.Vec.filled<f32>(d_kv, 0.0f32),
         v: std.Vec.filled<f32>(d_kv, 0.0f32),
@@ -129,7 +171,7 @@ priv fn shift_gqa_cache(mut st: QuipState, model: QuipModel) {
     let head_stride = st.max_seq * d_head
     let keep = (st.max_seq - 1u64) * d_head
     let g = 0u64
-    while g < h.n_gqa_eff.to_u64() {
+    while g < st.gqa_slots {
         let kh = 0u64
         while kh < n_kv {
             let base = (g * n_kv + kh) * head_stride
@@ -346,6 +388,9 @@ pub fn step(mut st: QuipState, model: QuipModel, tok_id_arg: u64) {
         b = b + 1u64
     }
     mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.s0.view_of_mut(), st.h_emb.view_of(), model.emb_proj_blk, d_model, d_emb)
+    if model.adaptive is .Some(_) {
+        let _ = std.slice.copy_from(mut st.h_in_emb.view_of_mut(), st.s0.view_of())
+    }
     let _ = std.slice.copy_from(mut st.s1.view_of_mut(), st.s0.view_of())
     let _ = std.slice.copy_from(mut st.history.slice_mut(0u64, d_model), st.s0.view_of())
 
@@ -357,114 +402,189 @@ pub fn step(mut st: QuipState, model: QuipModel, tok_id_arg: u64) {
         st.pos
     }
 
+    let n_unique = h.n_unique_layers.to_u64()
+    let n_loops_run = st.n_loops_run
+
     // 2. Looped passes
-    let p = 0u64
-    while p < h.n_eff_layers.to_u64() {
-        let hist_len = p + 1u64
-        let pl = model.passes[p]
-        let ll = model.layers[p % h.n_unique_layers.to_u64()]
-
-        // mHC doubly-stochastic stream mixing
-        let mp = fast_sigmoid(fp[pl.mhc_p_off])
-        let qmp = 1.0f32 - mp
-        let w0 = fp[pl.mhc_in_off]
-        let w1 = fp[pl.mhc_in_off + 1u64]
-        let wm = if w0 > w1 { w0 } else { w1 }
-        let e0 = std.f32.exp(w0 - wm)
-        let e1 = std.f32.exp(w1 - wm)
-        let inv_e = 1.0f32 / (e0 + e1)
-        let wi0 = e0 * inv_e
-        let wi1 = e1 * inv_e
-
-        let i = 0u64
-        while i < d_model {
-            let a = st.s0[i]
-            let bv = st.s1[i]
-            let ns0 = mp * a + qmp * bv
-            let ns1 = qmp * a + mp * bv
-            st.s0[i] = ns0
-            st.s1[i] = ns1
-            st.h_in[i] = 0.5f32 * (wi0 * ns0 + wi1 * ns1)
-            i = i + 1u64
-        }
-
-        // AttnRes depth history attention
-        let arq = fp[pl.attn_res_q_off..pl.attn_res_q_off + d_model]
-        let max_s = -1e30f32
-        let k = 0u64
-        while k < hist_len {
-            let sc = dot_f32(st.history.view_of()[k * d_model..(k + 1u64) * d_model], arq) * inv_sqrt_d
-            st.ar_scores[k] = sc
-            if sc > max_s {
-                max_s = sc
+    let loop_idx = 0u64
+    while loop_idx < n_loops_run {
+        if model.adaptive is .Some(adp_loop) {
+            let _ = std.slice.copy_from(mut st.s0_prev.view_of_mut(), st.s0.view_of())
+            let _ = std.slice.copy_from(mut st.s1_prev.view_of_mut(), st.s1.view_of())
+            let ai = 0u64
+            while ai < d_model {
+                st.s_tilde[ai] = 0.5f32 * (st.s0_prev[ai] + st.s1_prev[ai]) + st.h_in_emb[ai]
+                ai = ai + 1u64
             }
-            k = k + 1u64
+            if loop_idx == 0u64 {
+                ai = 0u64
+                while ai < d_model {
+                    st.s0[ai] = st.s0_prev[ai] + st.h_in_emb[ai]
+                    st.s1[ai] = st.s1_prev[ai] + st.h_in_emb[ai]
+                    ai = ai + 1u64
+                }
+            } else {
+                let es = ((n_loops_run - 1u64) * (n_loops_run - 2u64) / 2u64) + (loop_idx - 1u64)
+                let ss = dot_f32(st.s_tilde.view_of(), st.s_tilde.view_of())
+                let inv = 1.0f32 / std.f32.sqrt(ss / d_model.to_f32() + 1e-6f32)
+                let sc_off = adp_loop.entry_scale_off + es * d_model
+                let sh_off = adp_loop.entry_shift_off + es * d_model
+                let hi_off = adp_loop.entry_hin_off + es * d_model
+                ai = 0u64
+                while ai < d_model {
+                    let z = (1.0f32 + fp[sc_off + ai]) * (st.s_tilde[ai] * inv)
+                        + fp[sh_off + ai] + fp[hi_off + ai] * st.h_in_emb[ai]
+                    st.s0[ai] = z
+                    st.s1[ai] = z
+                    ai = ai + 1u64
+                }
+            }
         }
-        let sum_e = 0.0f32
-        k = 0u64
-        while k < hist_len {
-            let ev = std.f32.exp(st.ar_scores[k] - max_s)
-            st.ar_scores[k] = ev
-            sum_e = sum_e + ev
-            k = k + 1u64
-        }
-        let half_inv_se = 0.5f32 / sum_e
-        k = 0u64
-        while k < hist_len {
-            axpy_f32(
-                mut st.h_in.view_of_mut(),
-                st.history.view_of()[k * d_model..(k + 1u64) * d_model],
-                st.ar_scores[k] * half_inv_se,
-            )
-            k = k + 1u64
-        }
-        if pl.loop_bias_off is .Some(lb_off) {
-            i = 0u64
+
+        let li = 0u64
+        while li < n_unique {
+            let p = loop_idx * n_unique + li
+            let hist_len = p + 1u64
+            let pl = model.passes[p]
+            let ll = model.layers[li]
+
+            // mHC doubly-stochastic stream mixing
+            let mp = fast_sigmoid(fp[pl.mhc_p_off])
+            let qmp = 1.0f32 - mp
+            let w0 = fp[pl.mhc_in_off]
+            let w1 = fp[pl.mhc_in_off + 1u64]
+            let wm = if w0 > w1 { w0 } else { w1 }
+            let e0 = std.f32.exp(w0 - wm)
+            let e1 = std.f32.exp(w1 - wm)
+            let inv_e = 1.0f32 / (e0 + e1)
+            let wi0 = e0 * inv_e
+            let wi1 = e1 * inv_e
+
+            let i = 0u64
             while i < d_model {
-                st.h_in[i] = st.h_in[i] + fp[lb_off + i]
+                let a = st.s0[i]
+                let bv = st.s1[i]
+                let ns0 = mp * a + qmp * bv
+                let ns1 = qmp * a + mp * bv
+                st.s0[i] = ns0
+                st.s1[i] = ns1
+                st.h_in[i] = 0.5f32 * (wi0 * ns0 + wi1 * ns1)
                 i = i + 1u64
             }
+
+            // AttnRes depth history attention
+            let arq = fp[pl.attn_res_q_off..pl.attn_res_q_off + d_model]
+            let max_s = -1e30f32
+            let k = 0u64
+            while k < hist_len {
+                let sc = dot_f32(st.history.view_of()[k * d_model..(k + 1u64) * d_model], arq) * inv_sqrt_d
+                st.ar_scores[k] = sc
+                if sc > max_s {
+                    max_s = sc
+                }
+                k = k + 1u64
+            }
+            let sum_e = 0.0f32
+            k = 0u64
+            while k < hist_len {
+                let ev = std.f32.exp(st.ar_scores[k] - max_s)
+                st.ar_scores[k] = ev
+                sum_e = sum_e + ev
+                k = k + 1u64
+            }
+            let half_inv_se = 0.5f32 / sum_e
+            k = 0u64
+            while k < hist_len {
+                axpy_f32(
+                    mut st.h_in.view_of_mut(),
+                    st.history.view_of()[k * d_model..(k + 1u64) * d_model],
+                    st.ar_scores[k] * half_inv_se,
+                )
+                k = k + 1u64
+            }
+            if pl.loop_bias_off is .Some(lb_off) {
+                i = 0u64
+                while i < d_model {
+                    st.h_in[i] = st.h_in[i] + fp[lb_off + i]
+                    i = i + 1u64
+                }
+            }
+
+            rmsnorm_fp32(model, mut st.h_norm.view_of_mut(), st.h_in.view_of(), pl.norm1_off)
+
+            if pl.kda_slot is .Some(ks) {
+                run_kda_branch(mut st, model, pl, ll, ks)
+            } else {
+                let gqa_opt = if st.kv_mode == KvCacheMode.LastLoop {
+                    ll.gqa_unique_slot
+                } else {
+                    pl.gqa_slot
+                }
+                if gqa_opt is .Some(gs) {
+                    run_gqa_branch(mut st, model, pl, ll, gs, kv_pos, inv_sqrt_head)
+                }
+            }
+
+            i = 0u64
+            while i < d_model {
+                st.h_mid[i] = st.h_in[i] + st.attn_out[i]
+                i = i + 1u64
+            }
+            rmsnorm_fp32(model, mut st.h_norm.view_of_mut(), st.h_mid.view_of(), pl.norm2_off)
+            mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.ffn_g.view_of_mut(), st.h_norm.view_of(), ll.wg_blk, d_ff, d_model)
+            mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.ffn_u.view_of_mut(), st.h_norm.view_of(), ll.wu_blk, d_ff, d_model)
+            i = 0u64
+            while i < d_ff {
+                let g = std.f32.clamp(st.ffn_g[i], -6.0f32, 6.0f32)
+                let u = std.f32.clamp(st.ffn_u[i], -6.0f32, 6.0f32)
+                st.ffn_g[i] = (g / (1.0f32 + std.f32.exp(-g))) * u
+                i = i + 1u64
+            }
+            mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.ffn_out.view_of_mut(), st.ffn_g.view_of(), ll.wd_blk, d_model, d_ff)
+
+            let wo0 = fast_sigmoid(fp[pl.mhc_out_off]) * 2.0f32
+            let wo1 = fast_sigmoid(fp[pl.mhc_out_off + 1u64]) * 2.0f32
+            let h_off = hist_len * d_model
+            i = 0u64
+            while i < d_model {
+                let dv = st.attn_out[i] + st.ffn_out[i]
+                let ns0 = st.s0[i] + wo0 * dv
+                let ns1 = st.s1[i] + wo1 * dv
+                st.s0[i] = ns0
+                st.s1[i] = ns1
+                st.history[h_off + i] = 0.5f32 * (ns0 + ns1)
+                i = i + 1u64
+            }
+            li = li + 1u64
         }
 
-        rmsnorm_fp32(model, mut st.h_norm.view_of_mut(), st.h_in.view_of(), pl.norm1_off)
-
-        if pl.kda_slot is .Some(ks) {
-            run_kda_branch(mut st, model, pl, ll, ks)
-        } else if pl.gqa_slot is .Some(gs) {
-            run_gqa_branch(mut st, model, pl, ll, gs, kv_pos, inv_sqrt_head)
+        if model.adaptive is .Some(adp_loop) {
+            fp32_matvec_bias(
+                model,
+                mut st.loop_beta.view_of_mut(),
+                st.s_tilde.view_of(),
+                adp_loop.gate_w_off,
+                adp_loop.gate_b_off,
+                d_model,
+                d_model,
+            )
+            let slot = (n_loops_run * (n_loops_run - 1u64) / 2u64) + loop_idx
+            let pi = if loop_idx == 0u64 { 1.0f32 } else { 0.0f32 }
+            let eg_off = adp_loop.exit_gate_off + slot * d_model
+            let last_h_off = (loop_idx + 1u64) * n_unique * d_model
+            let ei = 0u64
+            while ei < d_model {
+                let beta_i = fast_sigmoid(st.loop_beta[ei]) * fast_softplus(fp[adp_loop.gamma_off + ei])
+                let step_i = (pi + fp[eg_off + ei]) * beta_i
+                let ns0 = st.s0_prev[ei] + step_i * (st.s0[ei] - st.s0_prev[ei])
+                let ns1 = st.s1_prev[ei] + step_i * (st.s1[ei] - st.s1_prev[ei])
+                st.s0[ei] = ns0
+                st.s1[ei] = ns1
+                st.history[last_h_off + ei] = 0.5f32 * (ns0 + ns1)
+                ei = ei + 1u64
+            }
         }
-
-        i = 0u64
-        while i < d_model {
-            st.h_mid[i] = st.h_in[i] + st.attn_out[i]
-            i = i + 1u64
-        }
-        rmsnorm_fp32(model, mut st.h_norm.view_of_mut(), st.h_mid.view_of(), pl.norm2_off)
-        mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.ffn_g.view_of_mut(), st.h_norm.view_of(), ll.wg_blk, d_ff, d_model)
-        mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.ffn_u.view_of_mut(), st.h_norm.view_of(), ll.wu_blk, d_ff, d_model)
-        i = 0u64
-        while i < d_ff {
-            let g = std.f32.clamp(st.ffn_g[i], -6.0f32, 6.0f32)
-            let u = std.f32.clamp(st.ffn_u[i], -6.0f32, 6.0f32)
-            st.ffn_g[i] = (g / (1.0f32 + std.f32.exp(-g))) * u
-            i = i + 1u64
-        }
-        mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.ffn_out.view_of_mut(), st.ffn_g.view_of(), ll.wd_blk, d_model, d_ff)
-
-        let wo0 = fast_sigmoid(fp[pl.mhc_out_off]) * 2.0f32
-        let wo1 = fast_sigmoid(fp[pl.mhc_out_off + 1u64]) * 2.0f32
-        let h_off = hist_len * d_model
-        i = 0u64
-        while i < d_model {
-            let dv = st.attn_out[i] + st.ffn_out[i]
-            let ns0 = st.s0[i] + wo0 * dv
-            let ns1 = st.s1[i] + wo1 * dv
-            st.s0[i] = ns0
-            st.s1[i] = ns1
-            st.history[h_off + i] = 0.5f32 * (ns0 + ns1)
-            i = i + 1u64
-        }
-        p = p + 1u64
+        loop_idx = loop_idx + 1u64
     }
 
     let j = 0u64
@@ -473,6 +593,15 @@ pub fn step(mut st: QuipState, model: QuipModel, tok_id_arg: u64) {
         j = j + 1u64
     }
     rmsnorm_fp32(model, mut st.h_norm.view_of_mut(), st.h_in.view_of(), model.final_norm_off)
+    if model.adaptive is .Some(adp_loop) {
+        let fs_off = adp_loop.final_scale_off + (n_loops_run - 1u64) * d_model
+        let fh_off = adp_loop.final_shift_off + (n_loops_run - 1u64) * d_model
+        j = 0u64
+        while j < d_model {
+            st.h_norm[j] = (1.0f32 + fp[fs_off + j]) * st.h_norm[j] + fp[fh_off + j]
+            j = j + 1u64
+        }
+    }
     mxfp4_matvec_t(model, mut st.xq.view_of_mut(), mut st.h_emb.view_of_mut(), st.h_norm.view_of(), model.emb_proj_blk, d_model, d_emb)
     mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.logits.view_of_mut(), st.h_emb.view_of(), model.emb_blk, h.vocab_size.to_u64(), d_emb)
     st.pos = st.pos + 1u64

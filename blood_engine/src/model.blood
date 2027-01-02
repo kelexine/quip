@@ -6,6 +6,7 @@ namespace quip
 
 pub const QUIP_MAGIC: u32 = 0x5049_5551u32
 pub const QUIP_VERSION: u32 = 1u32
+pub const QUIP_VERSION_V2: u32 = 2u32
 
 pub const QUIP_MAX_VOCAB: u32 = 65_536u32
 pub const QUIP_MAX_DIM: u32 = 4_096u32
@@ -52,6 +53,7 @@ pub fn load_error_str(e: LoadError) -> str {
 }
 
 pub struct QuipHeader {
+    pub version: u32,
     pub vocab_size: u32,
     pub d_emb: u32,
     pub d_model: u32,
@@ -72,6 +74,7 @@ pub struct QuipHeader {
     pub n_eff_layers: u32,
     pub n_kda_eff: u32,
     pub n_gqa_eff: u32,
+    pub n_gqa_unique: u32,
 }
 
 pub fn header_total_params(h: QuipHeader) -> u64 {
@@ -88,6 +91,19 @@ pub struct QuipLayerLayout {
     pub wd_blk: u64,
     pub extra_fp16_off: u64,
     pub is_kda: bool,
+    pub gqa_unique_slot: Option<u64>,
+}
+
+pub struct AdaptiveLoopLayout {
+    pub gate_w_off: u64,
+    pub gate_b_off: u64,
+    pub gamma_off: u64,
+    pub entry_scale_off: u64,
+    pub entry_shift_off: u64,
+    pub entry_hin_off: u64,
+    pub exit_gate_off: u64,
+    pub final_scale_off: u64,
+    pub final_shift_off: u64,
 }
 
 pub struct QuipPassLayout {
@@ -123,6 +139,7 @@ pub struct QuipModel {
     pub emb_blk: u64,
     pub emb_proj_blk: u64,
     pub final_norm_off: u64,
+    pub adaptive: Option<AdaptiveLoopLayout>,
     pub layers: Vec<QuipLayerLayout>,
     pub passes: Vec<QuipPassLayout>,
 }
@@ -242,7 +259,7 @@ priv fn parse_header(mut r: std.bytes.Reader) -> QuipHeader fails { LoadError } 
     let n_merges = read_u32_req(mut r, "header")?
     let kda_mask = read_u32_req(mut r, "kda_mask")?
 
-    if magic != QUIP_MAGIC || version != QUIP_VERSION {
+    if magic != QUIP_MAGIC || (version != QUIP_VERSION && version != QUIP_VERSION_V2) {
         fail LoadError.InvalidMagic { magic: magic, version: version }
     }
 
@@ -266,17 +283,20 @@ priv fn parse_header(mut r: std.bytes.Reader) -> QuipHeader fails { LoadError } 
     let n_eff_layers = n_unique_layers * n_loops
     let n_kda_eff = 0u32
     let n_gqa_eff = 0u32
+    let n_gqa_unique = 0u32
     let i = 0u32
     while i < n_unique_layers {
         if ((kda_mask >> i) & 1u32) != 0u32 {
             n_kda_eff = n_kda_eff + n_loops
         } else {
             n_gqa_eff = n_gqa_eff + n_loops
+            n_gqa_unique = n_gqa_unique + 1u32
         }
         i = i + 1u32
     }
 
     QuipHeader {
+        version: version,
         vocab_size: vocab_size,
         d_emb: d_emb,
         d_model: d_model,
@@ -297,6 +317,7 @@ priv fn parse_header(mut r: std.bytes.Reader) -> QuipHeader fails { LoadError } 
         n_eff_layers: n_eff_layers,
         n_kda_eff: n_kda_eff,
         n_gqa_eff: n_gqa_eff,
+        n_gqa_unique: n_gqa_unique,
     }
 }
 
@@ -304,6 +325,7 @@ struct ComputedLayout {
     emb_blk: u64,
     emb_proj_blk: u64,
     final_norm_off: u64,
+    adaptive: Option<AdaptiveLoopLayout>,
     layers: Vec<QuipLayerLayout>,
     passes: Vec<QuipPassLayout>,
     exp_blks: u64,
@@ -319,9 +341,17 @@ priv fn compute_layout(h: QuipHeader) -> ComputedLayout {
 
     let fp16 = 0u64
     let layers = std.Vec.with_capacity<QuipLayerLayout>(h.n_unique_layers.to_u64())
+    let gqa_unique = 0u64
     let i = 0u32
     while i < h.n_unique_layers {
         let is_kda = ((h.kda_mask >> i) & 1u32) != 0u32
+        let gqa_u_slot: Option<u64> = if is_kda {
+            Option.None
+        } else {
+            let s = gqa_unique
+            gqa_unique = gqa_unique + 1u64
+            Option.Some(s)
+        }
         let wq_blk = blk
         blk = blk + ((h.d_model.to_u64() * h.d_model.to_u64()) >> 5u64)
         let wk_blk = blk
@@ -355,6 +385,7 @@ priv fn compute_layout(h: QuipHeader) -> ComputedLayout {
             wd_blk: wd_blk,
             extra_fp16_off: extra_fp16_off,
             is_kda: is_kda,
+            gqa_unique_slot: gqa_u_slot,
         })
         i = i + 1u32
     }
@@ -416,10 +447,49 @@ priv fn compute_layout(h: QuipHeader) -> ComputedLayout {
     let final_norm_off = fp16
     fp16 = fp16 + h.d_model.to_u64()
 
+    let adaptive: Option<AdaptiveLoopLayout> = if h.version == QUIP_VERSION_V2 {
+        let k = h.n_loops.to_u64()
+        let n_slots = (k * (k + 1u64)) / 2u64
+        let n_entry = (k * (k - 1u64)) / 2u64
+        let d = h.d_model.to_u64()
+        let gate_w_off = fp16
+        fp16 = fp16 + d * d
+        let gate_b_off = fp16
+        fp16 = fp16 + d
+        let gamma_off = fp16
+        fp16 = fp16 + d
+        let entry_scale_off = fp16
+        fp16 = fp16 + n_entry * d
+        let entry_shift_off = fp16
+        fp16 = fp16 + n_entry * d
+        let entry_hin_off = fp16
+        fp16 = fp16 + n_entry * d
+        let exit_gate_off = fp16
+        fp16 = fp16 + n_slots * d
+        let final_scale_off = fp16
+        fp16 = fp16 + k * d
+        let final_shift_off = fp16
+        fp16 = fp16 + k * d
+        Option.Some(AdaptiveLoopLayout {
+            gate_w_off: gate_w_off,
+            gate_b_off: gate_b_off,
+            gamma_off: gamma_off,
+            entry_scale_off: entry_scale_off,
+            entry_shift_off: entry_shift_off,
+            entry_hin_off: entry_hin_off,
+            exit_gate_off: exit_gate_off,
+            final_scale_off: final_scale_off,
+            final_shift_off: final_shift_off,
+        })
+    } else {
+        Option.None
+    }
+
     ComputedLayout {
         emb_blk: emb_blk,
         emb_proj_blk: emb_proj_blk,
         final_norm_off: final_norm_off,
+        adaptive: move adaptive,
         layers: move layers,
         passes: move passes,
         exp_blks: blk,
@@ -552,6 +622,7 @@ pub fn load_from_bytes(bytes: [u8]) -> QuipModel fails { LoadError } {
         emb_blk: layout.emb_blk,
         emb_proj_blk: layout.emb_proj_blk,
         final_norm_off: layout.final_norm_off,
+        adaptive: move layout.adaptive,
         layers: move layout.layers,
         passes: move layout.passes,
     }

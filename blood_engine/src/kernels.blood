@@ -51,6 +51,18 @@ pub fn fast_silu(x: f32) -> f32 {
     x * fast_sigmoid(x)
 }
 
+/// Numerically stable softplus matching PyTorch `F.softplus(x, beta=1, threshold=20)`.
+@inline(always)
+pub fn fast_softplus(x: f32) -> f32 {
+    if x > 20.0f32 {
+        x
+    } else if x < -20.0f32 {
+        std.f32.exp(x)
+    } else {
+        std.f32.log1p(std.f32.exp(x))
+    }
+}
+
 /// Exact IEEE-754 round-to-nearest-even to `i32` for `|v| <= 127.0` using `1.5 * 2^23` magic bias.
 @inline(always)
 @overflow(wrap)

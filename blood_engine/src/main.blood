@@ -136,7 +136,7 @@ priv fn default_seed() -> u32 needs { std.sys.Clock, std.sys.Process } {
 }
 
 priv fn print_usage(prog: str, to_stderr: bool) needs { std.sys.Stdio } {
-    let text = "usage: $prog -m MODEL.qbin [options]\n  -m PATH       path to exported .qbin model (required)\n  -p TEXT       one-shot prompt\n  -b N          benchmark: N greedy runs with p50/p95/min/max stats (1-10000)\n  -t TEMP       temperature 0-5, 0 = greedy (default 0.5)\n  -k TOP_P      0.01-1 (default 0.85)\n  -r PENALTY    repetition penalty 1-2 (default 1.12)\n  -n TOKENS     max reply tokens 1-$QUIP_CHAT_MAX_NEW (default 48)\n  -s SEED       RNG seed (integer)\n  -T            disable automatic tool execution\n  -j            output metrics as JSON\n  -q            hide per-turn metrics\n  -P TEXT       parity mode: dump BPE ids, first-token logits, and greedy rollout\n  -h            show help\n"
+    let text = "usage: $prog -m MODEL.qbin [options]\n  -m PATH       path to exported .qbin model (required)\n  -p TEXT       one-shot prompt\n  -b N          benchmark: N greedy runs with p50/p95/min/max stats (1-10000)\n  -t TEMP       temperature 0-5, 0 = greedy (default 0.5)\n  -k TOP_P      0.01-1 (default 0.85)\n  -r PENALTY    repetition penalty 1-2 (default 1.12)\n  -n TOKENS     max reply tokens 1-$QUIP_CHAT_MAX_NEW (default 48)\n  -s SEED       RNG seed (integer)\n  -L LOOPS      inference loop count 1..model_loops (default model max)\n  -K            enable last-loop KV caching (1-loop GQA KV footprint)\n  -T            disable automatic tool execution\n  -j            output metrics as JSON\n  -q            hide per-turn metrics\n  -P TEXT       parity mode: dump BPE ids, first-token logits, and greedy rollout\n  -h            show help\n"
     if to_stderr {
         let _ = write_stderr(text)
     } else {
@@ -193,7 +193,8 @@ priv fn parse_cli(argv: Vec<str>) -> ParseOutcome needs { std.sys.Clock, std.sys
             let opt = arg[j]
             j = j + 1u64
             let takes_val = opt == 109u8 || opt == 112u8 || opt == 98u8 || opt == 116u8
-                || opt == 107u8 || opt == 114u8 || opt == 110u8 || opt == 115u8 || opt == 80u8
+                || opt == 107u8 || opt == 114u8 || opt == 110u8 || opt == 115u8
+                || opt == 76u8 || opt == 80u8
             let val_opt: Option<str> = Option.None
             if takes_val {
                 if j < arg.len() {
@@ -210,6 +211,8 @@ priv fn parse_cli(argv: Vec<str>) -> ParseOutcome needs { std.sys.Clock, std.sys
             if opt == 104u8 {
                 print_usage(prog, false)
                 return ParseOutcome.ShowedHelp
+            } else if opt == 75u8 {
+                cfg.kv_mode = KvCacheMode.LastLoop
             } else if opt == 84u8 {
                 cfg.enable_tools = false
             } else if opt == 106u8 {
@@ -294,6 +297,16 @@ priv fn parse_cli(argv: Vec<str>) -> ParseOutcome needs { std.sys.Clock, std.sys
                     return ParseOutcome.Error
                 }
                 cfg.seed = n.to_u32()
+            } else if opt == 76u8 {
+                let .Some(v) = val_opt else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                let .Some(n) = parse_i64_range(v, 1i64, QUIP_MAX_LOOPS.to_i64()) else {
+                    print_usage(prog, true)
+                    return ParseOutcome.Error
+                }
+                cfg.n_loops = n.to_u32()
             } else {
                 print_usage(prog, true)
                 return ParseOutcome.Error
