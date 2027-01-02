@@ -63,6 +63,19 @@ pub fn fast_silu(x: f32) -> f32 {
     x * fast_sigmoid(x)
 }
 
+/// Numerically stable softplus matching PyTorch `F.softplus(x, beta=1, threshold=20)`.
+#[must_use]
+#[inline]
+pub fn fast_softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
 /// Per-vector symmetric INT8 activation quantization (ties-to-even matching C `nearbyintf`).
 #[must_use]
 pub fn quantize_act_i8(x: &[f32], xq: &mut [i8]) -> f32 {

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 pub const QUIP_MAGIC: u32 = 0x5049_5551; // "QUIP" LE
 pub const QUIP_VERSION: u32 = 1;
+pub const QUIP_VERSION_V2: u32 = 2;
 
 pub const QUIP_MAX_VOCAB: u32 = 65_536;
 pub const QUIP_MAX_DIM: u32 = 4_096;
@@ -27,6 +28,7 @@ pub const QUIP_TOK_RES: usize = 6;
 /// Validated metadata extracted from a `.qbin` file header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuipHeader {
+    pub version: u32,
     pub vocab_size: u32,
     pub d_emb: u32,
     pub d_model: u32,
@@ -47,6 +49,7 @@ pub struct QuipHeader {
     pub n_eff_layers: u32,
     pub n_kda_eff: u32,
     pub n_gqa_eff: u32,
+    pub n_gqa_unique: u32,
 }
 
 impl QuipHeader {
@@ -69,6 +72,21 @@ pub struct QuipLayerLayout {
     pub wd_blk: usize,
     pub extra_fp16_off: usize,
     pub is_kda: bool,
+    pub gqa_unique_slot: Option<usize>,
+}
+
+/// FP32 parameter offsets for Dory2.0 adaptive-loop gate and per-`(loop, k)` conditioning (`.qbin` v2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AdaptiveLoopLayout {
+    pub gate_w_off: usize,
+    pub gate_b_off: usize,
+    pub gamma_off: usize,
+    pub entry_scale_off: usize,
+    pub entry_shift_off: usize,
+    pub entry_hin_off: usize,
+    pub exit_gate_off: usize,
+    pub final_scale_off: usize,
+    pub final_shift_off: usize,
 }
 
 /// FP32 parameter offsets and cache slot indices for one looped pass.
@@ -103,6 +121,7 @@ pub struct QuipModel {
     pub emb_blk: usize,
     pub emb_proj_blk: usize,
     pub final_norm_off: usize,
+    pub adaptive: Option<AdaptiveLoopLayout>,
     pub layers: Vec<QuipLayerLayout>,
     pub passes: Vec<QuipPassLayout>,
 }

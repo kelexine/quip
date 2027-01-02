@@ -130,6 +130,8 @@ pub unsafe extern "C" fn quip_ffi_chat_open(
                 max_new: c.max_new,
                 enable_tools: c.enable_tools != 0,
                 seed: c.seed,
+                n_loops: 0,
+                last_loop_kv: false,
             }
         };
         match QuipChat::open(path_str, rust_cfg) {

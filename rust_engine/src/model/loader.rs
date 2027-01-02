@@ -9,9 +9,9 @@ use std::path::Path;
 use crate::error::LoadError;
 
 use super::format::{
-    QUIP_MAGIC, QUIP_MAX_BLOB, QUIP_MAX_DIM, QUIP_MAX_EFF_LAYERS, QUIP_MAX_LAYERS, QUIP_MAX_LOOPS,
-    QUIP_MAX_MERGES, QUIP_MAX_SEQ, QUIP_MAX_VOCAB, QUIP_VERSION, QuipHeader, QuipLayerLayout,
-    QuipModel, QuipPassLayout,
+    AdaptiveLoopLayout, QUIP_MAGIC, QUIP_MAX_BLOB, QUIP_MAX_DIM, QUIP_MAX_EFF_LAYERS,
+    QUIP_MAX_LAYERS, QUIP_MAX_LOOPS, QUIP_MAX_MERGES, QUIP_MAX_SEQ, QUIP_MAX_VOCAB, QUIP_VERSION,
+    QUIP_VERSION_V2, QuipHeader, QuipLayerLayout, QuipModel, QuipPassLayout,
 };
 
 struct Cursor<'a> {
@@ -79,13 +79,14 @@ fn parse_header(cur: &mut Cursor<'_>) -> Result<QuipHeader, LoadError> {
         *slot = cur.read_u32_le("header")?;
     }
     let kda_mask = cur.read_u32_le("kda_mask")?;
-    if raw[0] != QUIP_MAGIC || raw[1] != QUIP_VERSION {
+    if raw[0] != QUIP_MAGIC || (raw[1] != QUIP_VERSION && raw[1] != QUIP_VERSION_V2) {
         return Err(LoadError::InvalidMagic {
             magic: raw[0],
             version: raw[1],
         });
     }
 
+    let version = raw[1];
     let vocab_size = raw[2];
     let d_emb = raw[3];
     let d_model = raw[4];
@@ -121,15 +122,18 @@ fn parse_header(cur: &mut Cursor<'_>) -> Result<QuipHeader, LoadError> {
     let n_eff_layers = n_unique_layers * n_loops;
     let mut n_kda_eff = 0u32;
     let mut n_gqa_eff = 0u32;
+    let mut n_gqa_unique = 0u32;
     for i in 0..n_unique_layers {
         if (kda_mask >> i) & 1 != 0 {
             n_kda_eff += n_loops;
         } else {
             n_gqa_eff += n_loops;
+            n_gqa_unique += 1;
         }
     }
 
     Ok(QuipHeader {
+        version,
         vocab_size,
         d_emb,
         d_model,
@@ -150,6 +154,7 @@ fn parse_header(cur: &mut Cursor<'_>) -> Result<QuipHeader, LoadError> {
         n_eff_layers,
         n_kda_eff,
         n_gqa_eff,
+        n_gqa_unique,
     })
 }
 
@@ -204,17 +209,18 @@ fn validate_header_bounds(
     Ok(())
 }
 
-fn compute_layout(
-    h: &QuipHeader,
-) -> (
-    usize,
-    usize,
-    usize,
-    Vec<QuipLayerLayout>,
-    Vec<QuipPassLayout>,
-    u64,
-    u64,
-) {
+struct ComputedLayout {
+    emb_blk: usize,
+    emb_proj_blk: usize,
+    final_norm_off: usize,
+    adaptive: Option<AdaptiveLoopLayout>,
+    layers: Vec<QuipLayerLayout>,
+    passes: Vec<QuipPassLayout>,
+    exp_blks: u64,
+    exp_fp16: u64,
+}
+
+fn compute_layout(h: &QuipHeader) -> ComputedLayout {
     let mut blk = 0u64;
     let emb_blk = blk as usize;
     blk += (u64::from(h.vocab_size) * u64::from(h.d_emb)) >> 5;
@@ -223,8 +229,16 @@ fn compute_layout(
 
     let mut fp16 = 0u64;
     let mut layers = Vec::with_capacity(h.n_unique_layers as usize);
+    let mut gqa_unique = 0usize;
     for i in 0..h.n_unique_layers {
         let is_kda = ((h.kda_mask >> i) & 1) != 0;
+        let gqa_unique_slot = if is_kda {
+            None
+        } else {
+            let s = gqa_unique;
+            gqa_unique += 1;
+            Some(s)
+        };
         let wq_blk = blk as usize;
         blk += (u64::from(h.d_model) * u64::from(h.d_model)) >> 5;
         let wk_blk = blk as usize;
@@ -258,6 +272,7 @@ fn compute_layout(
             wd_blk,
             extra_fp16_off,
             is_kda,
+            gqa_unique_slot,
         });
     }
 
@@ -315,28 +330,68 @@ fn compute_layout(
     let final_norm_off = fp16 as usize;
     fp16 += u64::from(h.d_model);
 
-    (
+    let adaptive = if h.version == QUIP_VERSION_V2 {
+        let k = u64::from(h.n_loops);
+        let n_slots = (k * (k + 1)) / 2;
+        let n_entry = (k * (k - 1)) / 2;
+        let d = u64::from(h.d_model);
+        let gate_w_off = fp16 as usize;
+        fp16 += d * d;
+        let gate_b_off = fp16 as usize;
+        fp16 += d;
+        let gamma_off = fp16 as usize;
+        fp16 += d;
+        let entry_scale_off = fp16 as usize;
+        fp16 += n_entry * d;
+        let entry_shift_off = fp16 as usize;
+        fp16 += n_entry * d;
+        let entry_hin_off = fp16 as usize;
+        fp16 += n_entry * d;
+        let exit_gate_off = fp16 as usize;
+        fp16 += n_slots * d;
+        let final_scale_off = fp16 as usize;
+        fp16 += k * d;
+        let final_shift_off = fp16 as usize;
+        fp16 += k * d;
+        Some(AdaptiveLoopLayout {
+            gate_w_off,
+            gate_b_off,
+            gamma_off,
+            entry_scale_off,
+            entry_shift_off,
+            entry_hin_off,
+            exit_gate_off,
+            final_scale_off,
+            final_shift_off,
+        })
+    } else {
+        None
+    };
+
+    ComputedLayout {
         emb_blk,
         emb_proj_blk,
         final_norm_off,
+        adaptive,
         layers,
         passes,
-        blk,
-        fp16,
-    )
+        exp_blks: blk,
+        exp_fp16: fp16,
+    }
 }
 
 /// Load and validate a `.qbin` model from a byte buffer.
 pub fn load_from_bytes(bytes: &[u8]) -> Result<QuipModel, LoadError> {
     let mut cur = Cursor::new(bytes);
     let header = parse_header(&mut cur)?;
-    let (emb_blk, emb_proj_blk, final_norm_off, layers, passes, exp_blks, exp_fp16) =
-        compute_layout(&header);
+    let layout = compute_layout(&header);
 
-    if u64::from(header.n_mxfp4_blocks) != exp_blks || u64::from(header.n_fp16_params) != exp_fp16 {
+    if u64::from(header.n_mxfp4_blocks) != layout.exp_blks
+        || u64::from(header.n_fp16_params) != layout.exp_fp16
+    {
         return Err(LoadError::LayoutMismatch {
-            expected_blocks: exp_blks,
-            expected_fp16: exp_fp16,
+            expected_blocks: layout.exp_blks,
+            expected_fp16: layout.exp_fp16,
             actual_blocks: u64::from(header.n_mxfp4_blocks),
             actual_fp16: u64::from(header.n_fp16_params),
         });
@@ -419,11 +474,12 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<QuipModel, LoadError> {
         byte_to_tok,
         bpe_merges,
         merge_lookup,
-        emb_blk,
-        emb_proj_blk,
-        final_norm_off,
-        layers,
-        passes,
+        emb_blk: layout.emb_blk,
+        emb_proj_blk: layout.emb_proj_blk,
+        final_norm_off: layout.final_norm_off,
+        adaptive: layout.adaptive,
+        layers: layout.layers,
+        passes: layout.passes,
     })
 }
 

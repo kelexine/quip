@@ -28,6 +28,8 @@ pub struct QuipChatConfig {
     pub max_new: i32,
     pub enable_tools: bool,
     pub seed: u32,
+    pub n_loops: u32,
+    pub last_loop_kv: bool,
 }
 
 impl QuipChatConfig {
@@ -41,6 +43,8 @@ impl QuipChatConfig {
             max_new: 48,
             enable_tools: true,
             seed,
+            n_loops: 0,
+            last_loop_kv: false,
         }
     }
 }
@@ -82,6 +86,9 @@ impl QuipChat {
     /// Open a `.qbin` model file and initialize a chat session.
     pub fn open(path: impl AsRef<Path>, cfg: QuipChatConfig) -> Result<Self, LoadError> {
         let model = QuipModel::load(path)?;
+        if cfg.n_loops > model.header.n_loops {
+            return Err(LoadError::InvalidHeader("n_loops"));
+        }
         Ok(Self::from_model(model, cfg))
     }
 
@@ -89,7 +96,13 @@ impl QuipChat {
     #[must_use]
     pub fn from_model(model: QuipModel, mut cfg: QuipChatConfig) -> Self {
         cfg.max_new = cfg.max_new.clamp(1, QUIP_CHAT_MAX_NEW as i32);
-        let state = QuipState::new(&model, model.header.max_seq_len as usize, cfg.seed);
+        let state = QuipState::new_with_options(
+            &model,
+            model.header.max_seq_len as usize,
+            cfg.seed,
+            cfg.n_loops as usize,
+            cfg.last_loop_kv,
+        );
         Self {
             model,
             state,

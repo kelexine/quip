@@ -17,7 +17,7 @@ use quip_engine::kernels::simd_name;
 use quip_engine::metrics::{
     QuipSessionStats, format_session_stats, format_turn_stats, now_ns, percentile, rate,
 };
-use quip_engine::model::QUIP_TOK_END;
+use quip_engine::model::{QUIP_MAX_LOOPS, QUIP_TOK_END};
 use quip_engine::tools::QuipToolKind;
 
 const MAX_TIMERS: usize = 16;
@@ -146,6 +146,8 @@ fn usage(prog: &str, to_stderr: bool) {
   -r PENALTY    repetition penalty 1-2 (default 1.12)\n\
   -n TOKENS     max reply tokens 1-{QUIP_CHAT_MAX_NEW} (default 48)\n\
   -s SEED       RNG seed (integer)\n\
+  -L LOOPS      inference loop count 1..model_loops (default model max)\n\
+  -K            enable last-loop KV caching (1-loop GQA KV footprint)\n\
   -T            disable automatic tool execution\n\
   -j            output metrics as JSON\n\
   -q            hide per-turn metrics\n\
@@ -199,7 +201,10 @@ fn parse_cli(argv: &[String]) -> Result<Option<CliArgs>, ()> {
         while j < bytes.len() {
             let opt = bytes[j] as char;
             j += 1;
-            let takes_val = matches!(opt, 'm' | 'p' | 'b' | 't' | 'k' | 'r' | 'n' | 's' | 'P');
+            let takes_val = matches!(
+                opt,
+                'm' | 'p' | 'b' | 't' | 'k' | 'r' | 'n' | 's' | 'L' | 'P'
+            );
             let val_str = if takes_val {
                 if j < bytes.len() {
                     let s = arg[j..].to_string();
@@ -218,6 +223,7 @@ fn parse_cli(argv: &[String]) -> Result<Option<CliArgs>, ()> {
                     usage(prog, false);
                     return Ok(None);
                 }
+                'K' => cfg.last_loop_kv = true,
                 'T' => cfg.enable_tools = false,
                 'j' => json_mode = true,
                 'q' => quiet = true,
@@ -252,6 +258,11 @@ fn parse_cli(argv: &[String]) -> Result<Option<CliArgs>, ()> {
                 's' => {
                     let s = val_str.ok_or_else(|| usage(prog, true))?;
                     cfg.seed = parse_i64_range(&s, 0, i64::from(u32::MAX))
+                        .ok_or_else(|| usage(prog, true))? as u32;
+                }
+                'L' => {
+                    let s = val_str.ok_or_else(|| usage(prog, true))?;
+                    cfg.n_loops = parse_i64_range(&s, 1, i64::from(QUIP_MAX_LOOPS))
                         .ok_or_else(|| usage(prog, true))? as u32;
                 }
                 _ => {
