@@ -232,9 +232,10 @@ Quip-1M uses single-token protocol markers:
 
 Supported tools:
 - `calc <expr>` — bounded checked-`int64` exact-rational arithmetic (`+`, `-`, `*`, `/`, unary `-`, `(...)`, decimal literals) formatted as exact integers or rounded half-away-from-zero to 4 trimmed decimal places (`1000/9000 -> 0.1111`), 32-bit ARM safe
-- `time` — local `HH:MM` wall clock
+- `time` — local 12-hour `h:MM AM/PM` wall clock (e.g. `2:30 PM`, `12:05 AM`)
 - `timer <N><s|m|h>` — duration in seconds returned to the model, including compound two-unit forms such as `1h30m` (hookable to host schedulers / Android `AlarmManager`)
-- **Engine-side grounding guard:** Native Rust, C11, and PyTorch chat drivers verify every numeric literal in `calc`/`timer` tool calls against the user's message, previous tool result, or known word-number phrases, rejecting truncated/hallucinated arguments as `"error"` before execution.
+- `cancel_timer [all|<dur>]` — cancels all active timers (`all`) or timers matching `<dur>` (e.g. `5m`, `1h30m`) and returns the number canceled (`"0"`, `"1"`, `"2"`, ...)
+- **Engine-side grounding guard:** Native Rust, C11, Blood, and PyTorch chat drivers verify every numeric literal and duration unit in `calc`/`timer`/`cancel_timer` tool calls against the user's message, previous tool result, or known word-number phrases, rejecting truncated/hallucinated arguments as `"error"` before execution.
 
 ---
 
