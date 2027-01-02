@@ -17,6 +17,7 @@
 #define QUIP_MAX_SEQ        8192u
 #define QUIP_MAX_BLOB       (4u * 1024u * 1024u)
 #define QUIP_MAX_MERGES     65536u
+#define QUIP_MAX_STATE_BYTES (256u * 1024u * 1024u)
 
 #define QUIP_TOK_PAD  0
 #define QUIP_TOK_BOS  1
@@ -106,6 +107,9 @@ typedef struct {
     int last_loop_kv;
     uint32_t gqa_slots;
     uint32_t rng_state;
+    size_t kda_s_n;
+    size_t kda_c_n;
+    size_t gqa_n;
 
     /* Recurrent & head-major contiguous FP32 KV caches */
     float *kda_s;    /* [n_kda_eff * n_q_heads * d_head * d_head] */

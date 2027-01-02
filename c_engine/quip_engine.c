@@ -511,6 +511,18 @@ static int read_exact(FILE *f, void *buf, size_t n) {
     return n == 0 || fread(buf, 1, n, f) == n;
 }
 
+static int mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > SIZE_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int add_size(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) return 0;
+    *out = a + b;
+    return 1;
+}
+
 static void compute_layout(QuipModel *m, uint64_t *out_blks, uint64_t *out_fp16) {
     const QuipHeader *h = &m->h;
     uint64_t blk = 0;
@@ -671,14 +683,29 @@ int quip_load(QuipModel *m, const char *path) {
         return -6;
     }
 
-    uint16_t *fp16_tmp = malloc((size_t)h->n_fp16_params * sizeof(uint16_t));
-    m->mxfp4_nib   = malloc((size_t)h->n_mxfp4_blocks * 16u);
+    size_t fp16_tmp_bytes = 0, nib_bytes = 0, fp32_bytes = 0;
+    size_t vocab_off_bytes = 0, vocab_len_bytes = 0, merges_alloc_bytes = 0, merges_read_bytes = 0;
+    size_t merges_alloc_n = h->n_merges ? (size_t)h->n_merges : 1u;
+    if (!mul_size((size_t)h->n_fp16_params, sizeof(uint16_t), &fp16_tmp_bytes) ||
+        !mul_size((size_t)h->n_mxfp4_blocks, 16u, &nib_bytes) ||
+        !mul_size((size_t)h->n_fp16_params, sizeof(float), &fp32_bytes) ||
+        !mul_size((size_t)h->vocab_size, sizeof(uint32_t), &vocab_off_bytes) ||
+        !mul_size((size_t)h->vocab_size, sizeof(uint16_t), &vocab_len_bytes) ||
+        !mul_size(merges_alloc_n, 3u * sizeof(uint16_t), &merges_alloc_bytes) ||
+        !mul_size((size_t)h->n_merges, 3u * sizeof(uint16_t), &merges_read_bytes)) {
+        fclose(f);
+        quip_free(m);
+        return -5;
+    }
+
+    uint16_t *fp16_tmp = malloc(fp16_tmp_bytes);
+    m->mxfp4_nib   = malloc(nib_bytes);
     m->mxfp4_exp   = malloc((size_t)h->n_mxfp4_blocks);
-    m->fp32_params = malloc((size_t)h->n_fp16_params * sizeof(float));
+    m->fp32_params = malloc(fp32_bytes);
     m->vocab_blob  = malloc((size_t)h->vocab_blob_bytes + 1u);
-    m->vocab_off   = malloc((size_t)h->vocab_size * sizeof(uint32_t));
-    m->vocab_len   = malloc((size_t)h->vocab_size * sizeof(uint16_t));
-    m->bpe_merges  = malloc((size_t)(h->n_merges ? h->n_merges : 1u) * 3u * sizeof(uint16_t));
+    m->vocab_off   = malloc(vocab_off_bytes);
+    m->vocab_len   = malloc(vocab_len_bytes);
+    m->bpe_merges  = malloc(merges_alloc_bytes);
 
     if (!fp16_tmp || !m->mxfp4_nib || !m->mxfp4_exp || !m->fp32_params || !m->vocab_blob ||
         !m->vocab_off || !m->vocab_len || !m->bpe_merges) {
@@ -688,14 +715,14 @@ int quip_load(QuipModel *m, const char *path) {
         return -5;
     }
 
-    int ok = read_exact(f, m->mxfp4_nib,   (size_t)h->n_mxfp4_blocks * 16u)
+    int ok = read_exact(f, m->mxfp4_nib,   nib_bytes)
           && read_exact(f, m->mxfp4_exp,   (size_t)h->n_mxfp4_blocks)
-          && read_exact(f, fp16_tmp,       (size_t)h->n_fp16_params * sizeof(uint16_t))
+          && read_exact(f, fp16_tmp,       fp16_tmp_bytes)
           && read_exact(f, m->vocab_blob,  (size_t)h->vocab_blob_bytes)
-          && read_exact(f, m->vocab_off,   (size_t)h->vocab_size * sizeof(uint32_t))
-          && read_exact(f, m->vocab_len,   (size_t)h->vocab_size * sizeof(uint16_t))
+          && read_exact(f, m->vocab_off,   vocab_off_bytes)
+          && read_exact(f, m->vocab_len,   vocab_len_bytes)
           && read_exact(f, m->byte_to_tok, sizeof(m->byte_to_tok))
-          && read_exact(f, m->bpe_merges,  (size_t)h->n_merges * 3u * sizeof(uint16_t));
+          && read_exact(f, m->bpe_merges,  merges_read_bytes);
     int extra = fgetc(f);
     fclose(f);
     if (!ok || extra != EOF) {
@@ -762,9 +789,48 @@ int quip_state_init_ex(QuipState *st, const QuipModel *m, int max_seq, uint32_t 
     size_t max_dim = h->d_ff > h->d_model ? h->d_ff : h->d_model;
     if (h->d_emb > max_dim) max_dim = h->d_emb;
 
-    size_t kda_s_n = (size_t)h->n_kda_eff * h->n_q_heads * h->d_head * h->d_head;
-    size_t kda_c_n = (size_t)h->n_kda_eff * 3u * h->d_model;
-    size_t gqa_n   = (size_t)st->gqa_slots * h->n_kv_heads * (size_t)max_seq * h->d_head;
+    size_t kda_s_n = 0, kda_c_n = 0, gqa_n = 0, hist_n = 0;
+    size_t tmp = 0;
+    if (!mul_size((size_t)h->n_kda_eff, (size_t)h->n_q_heads, &tmp) ||
+        !mul_size(tmp, (size_t)h->d_head, &tmp) ||
+        !mul_size(tmp, (size_t)h->d_head, &kda_s_n) ||
+        !mul_size((size_t)h->n_kda_eff, 3u, &tmp) ||
+        !mul_size(tmp, (size_t)h->d_model, &kda_c_n) ||
+        !mul_size((size_t)st->gqa_slots, (size_t)h->n_kv_heads, &tmp) ||
+        !mul_size(tmp, (size_t)max_seq, &tmp) ||
+        !mul_size(tmp, (size_t)h->d_head, &gqa_n) ||
+        !mul_size((size_t)h->n_eff_layers + 1u, (size_t)h->d_model, &hist_n)) {
+        memset(st, 0, sizeof(*st));
+        return -3;
+    }
+
+    size_t total_f32 = 0, total_bytes = 0, scratch_f32 = 0;
+    if (!add_size(kda_s_n, kda_c_n, &total_f32) ||
+        !add_size(total_f32, gqa_n, &total_f32) ||
+        !add_size(total_f32, gqa_n, &total_f32) ||
+        !add_size(total_f32, (size_t)h->vocab_size, &total_f32) ||
+        !add_size(total_f32, hist_n, &total_f32) ||
+        !mul_size(14u, (size_t)h->d_model, &scratch_f32) ||
+        !add_size(total_f32, scratch_f32, &total_f32) ||
+        !add_size(total_f32, 2u * (size_t)h->d_kv, &total_f32) ||
+        !add_size(total_f32, 3u * (size_t)h->n_q_heads, &total_f32) ||
+        !add_size(total_f32, 2u * (size_t)h->d_ff, &total_f32) ||
+        !add_size(total_f32, (size_t)max_seq, &total_f32) ||
+        !add_size(total_f32, (size_t)h->n_eff_layers + 1u, &total_f32) ||
+        !add_size(total_f32, 2u * (size_t)h->d_head, &total_f32) ||
+        !add_size(total_f32, (size_t)h->d_emb, &total_f32) ||
+        !add_size(total_f32, (size_t)h->vocab_size, &total_f32) ||
+        !mul_size(total_f32, sizeof(float), &total_bytes) ||
+        !add_size(total_bytes, max_dim, &total_bytes) ||
+        !add_size(total_bytes, (size_t)h->vocab_size, &total_bytes) ||
+        total_bytes > (size_t)QUIP_MAX_STATE_BYTES) {
+        memset(st, 0, sizeof(*st));
+        return -3;
+    }
+
+    st->kda_s_n = kda_s_n;
+    st->kda_c_n = kda_c_n;
+    st->gqa_n   = gqa_n;
 
     st->kda_s         = calloc(kda_s_n ? kda_s_n : 1, sizeof(float));
     st->kda_conv      = calloc(kda_c_n ? kda_c_n : 1, sizeof(float));
@@ -773,7 +839,7 @@ int quip_state_init_ex(QuipState *st, const QuipModel *m, int max_seq, uint32_t 
     st->logits        = calloc(h->vocab_size, sizeof(float));
     st->s0            = calloc(h->d_model, sizeof(float));
     st->s1            = calloc(h->d_model, sizeof(float));
-    st->history       = calloc((size_t)(h->n_eff_layers + 1u) * h->d_model, sizeof(float));
+    st->history       = calloc(hist_n, sizeof(float));
     st->h_in          = calloc(h->d_model, sizeof(float));
     st->h_mid         = calloc(h->d_model, sizeof(float));
     st->h_norm        = calloc(h->d_model, sizeof(float));
@@ -821,14 +887,11 @@ void quip_state_reset(QuipState *st, uint32_t seed) {
     const QuipHeader *h = &st->m->h;
     st->pos = 0;
     st->rng_state = seed ? seed : 0x12345678u;
-    size_t kda_s_n = (size_t)h->n_kda_eff * h->n_q_heads * h->d_head * h->d_head;
-    size_t kda_c_n = (size_t)h->n_kda_eff * 3u * h->d_model;
-    size_t gqa_n   = (size_t)st->gqa_slots * h->n_kv_heads * (size_t)st->max_seq * h->d_head;
-    if (kda_s_n) memset(st->kda_s, 0, kda_s_n * sizeof(float));
-    if (kda_c_n) memset(st->kda_conv, 0, kda_c_n * sizeof(float));
-    if (gqa_n) {
-        memset(st->gqa_k, 0, gqa_n * sizeof(float));
-        memset(st->gqa_v, 0, gqa_n * sizeof(float));
+    if (st->kda_s_n) memset(st->kda_s, 0, st->kda_s_n * sizeof(float));
+    if (st->kda_c_n) memset(st->kda_conv, 0, st->kda_c_n * sizeof(float));
+    if (st->gqa_n) {
+        memset(st->gqa_k, 0, st->gqa_n * sizeof(float));
+        memset(st->gqa_v, 0, st->gqa_n * sizeof(float));
     }
     memset(st->logits, 0, (size_t)h->vocab_size * sizeof(float));
 }
@@ -872,11 +935,7 @@ void quip_state_free(QuipState *st) {
 
 size_t quip_state_bytes(const QuipState *st) {
     const QuipHeader *h = &st->m->h;
-    size_t kda_s = (size_t)h->n_kda_eff * h->n_q_heads * h->d_head * h->d_head * sizeof(float);
-    size_t kda_c = (size_t)h->n_kda_eff * 3u * h->d_model * sizeof(float);
-    size_t gqa   = 2u * (size_t)st->gqa_slots * h->n_kv_heads * (size_t)st->max_seq * h->d_head * sizeof(float);
-    size_t logs  = (size_t)h->vocab_size * sizeof(float);
-    return kda_s + kda_c + gqa + logs;
+    return (st->kda_s_n + st->kda_c_n + 2u * st->gqa_n + (size_t)h->vocab_size) * sizeof(float);
 }
 
 void quip_step(QuipState *st, int tok_id) {

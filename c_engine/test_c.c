@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "quip_chat.h"
@@ -289,10 +290,141 @@ static void test_metrics(void) {
     assert(s.turns == 2 && s.ttft_turns == 1 && s.sum.ttft_ns == 1000000);
 }
 
+static void write_u32_le(FILE *f, uint32_t v) {
+    uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    assert(fwrite(b, 1, 4, f) == 4);
+}
+
+static void write_u16_le(FILE *f, uint16_t v) {
+    uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)};
+    assert(fwrite(b, 1, 2, f) == 2);
+}
+
+static void write_tiny_qbin(const char *path) {
+    const uint32_t vocab_size = 128, d_emb = 32, d_model = 32, d_ff = 32;
+    const uint32_t n_unique = 1, n_loops = 1, n_q = 2, n_kv = 2, max_seq = 160;
+    const uint32_t d_head = d_model / n_q, d_kv = n_kv * d_head;
+    const uint32_t n_blks = (vocab_size * d_emb) / 32u + (d_model * d_emb) / 32u
+        + (d_model * d_model) / 32u + 2u * (d_kv * d_model) / 32u + (d_model * d_model) / 32u
+        + 2u * (d_ff * d_model) / 32u + (d_model * d_ff) / 32u;
+    const uint32_t n_fp16 = n_q * (d_model + 1u)
+        + (d_model + d_model + d_head + d_head + d_model + 1u + 2u + 2u) + d_model;
+    const char *specials[7] = {"<|pad|>", "<|bos|>", "<|e|>", "<|u|>", "<|a|>", "<|t|>", "<|r|>"};
+
+    uint8_t blob[512];
+    uint32_t voff[128], blob_len = 0;
+    uint16_t vlen[128];
+    int16_t b2t[128];
+    for (int i = 0; i < 128; i++) b2t[i] = -1;
+    uint32_t tid = 0;
+    for (int i = 0; i < 7; i++) {
+        size_t sl = strlen(specials[i]);
+        voff[tid] = blob_len;
+        vlen[tid] = (uint16_t)sl;
+        memcpy(blob + blob_len, specials[i], sl);
+        blob_len += (uint32_t)sl;
+        tid++;
+    }
+    for (int b = 32; b < 127 && tid < vocab_size; b++) {
+        b2t[b] = (int16_t)tid;
+        voff[tid] = blob_len;
+        vlen[tid] = 1;
+        blob[blob_len++] = (uint8_t)b;
+        tid++;
+    }
+    while (tid < vocab_size) {
+        voff[tid] = blob_len;
+        vlen[tid] = 1;
+        blob[blob_len++] = (uint8_t)'?';
+        tid++;
+    }
+
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    uint32_t hdr[17] = {
+        QUIP_MAGIC, QUIP_VERSION, vocab_size, d_emb, d_model, d_ff,
+        n_unique, n_loops, n_q, n_kv, max_seq, 7u, n_blks, n_fp16, blob_len, 0u, 0u
+    };
+    for (int i = 0; i < 17; i++) write_u32_le(f, hdr[i]);
+    uint8_t zero16[16] = {0};
+    for (uint32_t i = 0; i < n_blks; i++) assert(fwrite(zero16, 1, 16, f) == 16);
+    uint8_t exp_zero = 0;
+    for (uint32_t i = 0; i < n_blks; i++) assert(fwrite(&exp_zero, 1, 1, f) == 1);
+    for (uint32_t i = 0; i < n_fp16; i++) write_u16_le(f, 0x3C00u);
+    assert(fwrite(blob, 1, blob_len, f) == blob_len);
+    for (uint32_t i = 0; i < vocab_size; i++) write_u32_le(f, voff[i]);
+    for (uint32_t i = 0; i < vocab_size; i++) write_u16_le(f, vlen[i]);
+    for (int i = 0; i < 128; i++) write_u16_le(f, (uint16_t)b2t[i]);
+    fclose(f);
+}
+
+static void test_state_bounds_and_max_new_clamp(void) {
+    /* 1. Crafted header triggering 32-bit wrap (128 * 64 * 8192 * 64 == 2^32) must fail cleanly. */
+    QuipModel fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.h.vocab_size = 128;
+    fake.h.d_emb = 32;
+    fake.h.d_model = 4096;
+    fake.h.d_ff = 4096;
+    fake.h.n_unique_layers = 4;
+    fake.h.n_loops = 32;
+    fake.h.n_q_heads = 64;
+    fake.h.n_kv_heads = 64;
+    fake.h.max_seq_len = 8192;
+    fake.h.d_head = 64;
+    fake.h.d_kv = 4096;
+    fake.h.n_eff_layers = 128;
+    fake.h.n_gqa_eff = 128;
+    fake.h.n_gqa_unique = 4;
+
+    QuipState st;
+    assert(quip_state_init_ex(&st, &fake, 8192, 1, 32, 0) == -3);
+    assert(st.gqa_k == NULL && st.gqa_v == NULL);
+
+    /* 2. Non-wrapping oversized state (512 MiB > 256 MiB cap) must also fail cleanly. */
+    fake.h.n_gqa_eff = 16;
+    fake.h.n_kv_heads = 8;
+    fake.h.d_model = 512;
+    fake.h.d_ff = 512;
+    fake.h.d_kv = 512;
+    fake.h.n_q_heads = 8;
+    assert(quip_state_init_ex(&st, &fake, 8192, 1, 32, 0) == -3);
+    assert(st.gqa_k == NULL);
+
+    /* 3. Raising public cfg.max_new above QUIP_CHAT_MAX_NEW after open must clamp, never smash stack. */
+    const char *path = "/tmp/quip_test_c_clamp.qbin";
+    write_tiny_qbin(path);
+    QuipChat chat;
+    QuipChatConfig cfg = quip_chat_default_config(1);
+    cfg.temperature = 0.0f;
+    cfg.enable_tools = 0;
+    assert(quip_chat_open(&chat, path, &cfg) == 0);
+    remove(path);
+
+    /* Pre-stopped turn must leave state untouched and decode 0 tokens. */
+    volatile sig_atomic_t stop = 1;
+    QuipTurnStats s0;
+    assert(quip_chat_turn(&chat, "hi", NULL, &stop, &s0) == QUIP_CHAT_OK);
+    assert(s0.prompt_tokens == 0 && s0.decode_steps == 0 && chat.state.pos == 0);
+
+    chat.cfg.max_new = 999;
+    QuipTurnStats s1;
+    QuipChatStatus st1 = quip_chat_turn(&chat, "hi", NULL, NULL, &s1);
+    assert(st1 == QUIP_CHAT_OK && s1.decode_steps <= QUIP_CHAT_MAX_NEW);
+
+    chat.cfg.max_new = -10;
+    QuipTurnStats s2;
+    QuipChatStatus st2 = quip_chat_turn(&chat, "hi", NULL, NULL, &s2);
+    assert(st2 == QUIP_CHAT_OK && s2.decode_steps <= 1);
+
+    quip_chat_close(&chat);
+}
+
 int main(void) {
     test_calc();
     test_protocol_and_exec();
     test_metrics();
+    test_state_bounds_and_max_new_clamp();
     printf("c unit tests passed [SIMD=%s]\n", quip_simd_name());
     return 0;
 }

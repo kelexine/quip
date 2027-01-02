@@ -66,9 +66,12 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
 
     QuipState *st = &c->state;
     const QuipChatConfig *cfg = &c->cfg;
+    int max_new = cfg->max_new;
+    if (max_new < 1) max_new = 1;
+    if (max_new > QUIP_CHAT_MAX_NEW) max_new = QUIP_CHAT_MAX_NEW;
 
     int ids[QUIP_CHAT_MAX_INPUT + 4];
-    int max_prompt = st->max_seq - cfg->max_new - 2;
+    int max_prompt = st->max_seq - max_new - 2;
     if (max_prompt < 1) return QUIP_CHAT_TOO_LONG;
     int enc_cap = max_prompt < QUIP_CHAT_MAX_INPUT ? max_prompt : QUIP_CHAT_MAX_INPUT;
 
@@ -79,8 +82,10 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
     ids[n + 1] = QUIP_TOK_ASST;
     int prompt_n = n + 2;
 
+    if (stopped(stop)) return QUIP_CHAT_OK;
+
     QuipChatStatus status = QUIP_CHAT_OK;
-    int headroom = cfg->max_new + (cfg->enable_tools ? 24 : 0);
+    int headroom = max_new + (cfg->enable_tools ? 24 : 0);
     if (st->pos + prompt_n + headroom > st->max_seq) {
         quip_chat_reset(c);
         status = QUIP_CHAT_OK_AFTER_RESET;
@@ -101,7 +106,7 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
     int call_len = 0;
     uint64_t decode_start = 0;
 
-    while (count < cfg->max_new && !stopped(stop)) {
+    while (count < max_new && !stopped(stop)) {
         /* Tool-call args must be copied verbatim; a penalty on repeated digits drops zeros. */
         float rep_penalty = tool_mode ? 1.0f : cfg->rep_penalty;
         int tok = quip_sample(st, reply, count, cfg->temperature, cfg->top_p, rep_penalty);
@@ -179,7 +184,7 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
         int r_reply[QUIP_CHAT_MAX_NEW];
         int r_count = 0;
         uint64_t td0 = quip_now_ns();
-        while (r_count < cfg->max_new && !stopped(stop)) {
+        while (r_count < max_new && !stopped(stop)) {
             int tok = quip_sample(st, r_reply, r_count, cfg->temperature,
                                   cfg->top_p, cfg->rep_penalty);
             if (tok == QUIP_TOK_END || tok == QUIP_TOK_USER) break;
