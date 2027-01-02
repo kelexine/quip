@@ -207,7 +207,7 @@ def _noisy(rng: random.Random, text: str, allow_punct: bool = False) -> str:
 OPERAND_MAX_DIGITS = 10
 ROUND_OPERAND_P = 0.20  # trailing-zero operands (90000) are where tiny models drop digits
 NEGATIVE_OPERAND_P = 0.15
-DECIMAL_OPERAND_P = 0.14  # decimal literal inputs (3.5, 10.25, 0.5) matching rational calc
+DECIMAL_OPERAND_P = 0.16  # decimal literal inputs (3.5, 10.25, 0.5) matching rational calc
 CALC_PREFIX_WRAP_P = 0.14  # conversational prefixes like "yes, multiply 60000 by 60000"
 CALC_OP_TYPO_P = 0.10
 TIMER_MAX_SECS = 120
@@ -217,7 +217,7 @@ LONG_HOUR_VALUES = (25, 30, 45, 60, 90, 120)  # singular "90 hour" style sweep p
 LONG_HOUR_SINGULAR_P = 0.50
 DEFAULT_HOUR_SINGULAR_P = 0.15
 UNIT_TYPO_P = 0.14
-HARD_NEG_CHAT_P = 0.14
+HARD_NEG_CHAT_P = 0.18
 
 CALC_PREFIX_WRAPPERS = ("yes, ", "ok, ", "okay, ", "hey, ", "sure, ", "actually, ", "please ", "alright, ", "quick one, ")
 CALC_OP_TYPOS: dict[str, tuple[str, ...]] = {
@@ -384,7 +384,7 @@ def _make_multi_op_calc(rng: random.Random) -> tuple[str, str]:
 
 
 def _make_word_calc(rng: random.Random, op: str) -> tuple[str, str]:
-    """Generate small word-number arithmetic (both bare and 'what is ...?' forms)."""
+    """Generate small word-number arithmetic (both bare and wrapped forms)."""
     a = rng.choice(list(SMALL_WORDS))
     b = rng.choice(list(SMALL_WORDS))
     if b == a and a in (25, 45):
@@ -394,8 +394,9 @@ def _make_word_calc(rng: random.Random, op: str) -> tuple[str, str]:
         f"what is {SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}?",
         f"{SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}",
         f"compute {SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}",
+        f"calculate {SMALL_WORDS[a]} {w} {SMALL_WORDS[b]}",
     ))
-    return ask, f"{a}{op}{b}"
+    return _wrap_calc(rng, ask), f"{a}{op}{b}"
 
 
 SCALE_WORDS: tuple[tuple[str, int], ...] = (("thousand", 1_000), ("million", 1_000_000))
@@ -426,15 +427,17 @@ def _make_scaled_calc(rng: random.Random, op: str) -> tuple[str, str]:
 def _make_special_calc(rng: random.Random) -> tuple[str, str]:
     """Generate verbal two-step, percent, comma/currency, spoken-negative, unary, and word-problem calc."""
     roll = rng.random()
-    if roll < 0.30:
+    if roll < 0.26:
         a, b, c = rng.randint(2, 99), rng.randint(2, 99), rng.randint(2, 12)
         conn = rng.choice(("then", "next", "after that", "and then"))
-        mode = rng.randrange(11)
+        mode = rng.randrange(13)
         if mode == 0:
             ask = rng.choice((
                 f"add {a} and {b} {conn} multiply by {c}",
                 f"add {a} to {b}, {conn} times {c}",
                 f"what is {a} plus {b} {conn} times {c}",
+                f"sum {a} and {b}, {conn} times {c}",
+                f"add {a} with {b}, {conn} multiply by {c}",
             ))
             return _wrap_calc(rng, ask), f"({a}+{b})*{c}"
         if mode == 1:
@@ -442,6 +445,9 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
                 f"multiply {a} by {b} and subtract {c}",
                 f"{a} times {b}, {conn} take away {c}",
                 f"{a} times {b}, followed by minus {c}",
+                f"take {a} times {b}, {conn} subtract {c}",
+                f"take {a} times {b} and take away {c}",
+                f"multiply {a} by {b}, {conn} deduct {c}",
             ))
             return _wrap_calc(rng, ask), f"{a}*{b}-{c}"
         if mode == 2:
@@ -460,25 +466,51 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
             return _wrap_calc(rng, f"take {a}, add {b}, {conn} divide by {c}"), f"({a}+{b})/{c}"
         if mode == 9:
             return _wrap_calc(rng, f"multiply {a} and {b}, {conn} add {c}"), f"{a}*{b}+{c}"
+        if mode == 10:
+            return _wrap_calc(rng, f"take {a} minus {b}, {conn} multiply by {c}"), f"({a}-{b})*{c}"
+        if mode == 11:
+            return _wrap_calc(rng, f"add {a} and {b}, {conn} divide by {c}"), f"({a}+{b})/{c}"
         return _wrap_calc(rng, f"half of {a}, {conn} add {b}"), f"{a}/2+{b}"
-    if roll < 0.44:
+    if roll < 0.37:
         p = rng.choice(("2.5", "5", "7.5", "10", "12.5", "15", "20", "25", "50", "75"))
         a = rng.randint(20, 2000)
         ask = rng.choice((
             f"what is {p}% of {a}", f"what's {p}% of {a}?",
             f"{p} percent of {a}", f"find {p}% of {a}",
         ))
-        return ask, f"{p}*{a}/100"
-    if roll < 0.56:
+        return _wrap_calc(rng, ask), f"{p}*{a}/100"
+    if roll < 0.52:
         a, b = rng.randint(1000, 99999), rng.randint(1000, 9999)
-        if rng.random() < 0.30:
+        c_small = rng.randint(2, 25)
+        cmode = rng.randrange(9)
+        if cmode == 0:
             ca, cb = f"{a:,}.{rng.choice(('25', '50', '75'))}", f"{b:,}.{rng.choice(('25', '50', '75'))}"
             return f"combine ${ca} with ${cb}", f"{ca.replace(',', '')}+{cb.replace(',', '')}"
-        ask = rng.choice((
-            f"{a:,} + {b:,}", f"what is ${a} plus ${b}", f"what is ${a:,} plus ${b:,}?",
-        ))
-        return ask, f"{a}+{b}"
-    if roll < 0.68:
+        if cmode == 1:
+            return _wrap_calc(rng, f"{a:,} + {b:,}"), f"{a}+{b}"
+        if cmode == 2:
+            return _wrap_calc(rng, f"{a:,} - {b:,}"), f"{a}-{b}"
+        if cmode == 3:
+            return _wrap_calc(rng, f"what is ${a} plus ${b}"), f"{a}+{b}"
+        if cmode == 4:
+            return _wrap_calc(rng, f"what is ${a:,} plus ${b:,}?"), f"{a}+{b}"
+        if cmode == 5:
+            ask = rng.choice((
+                f"total cost of ${a} and ${b}",
+                f"total of ${a} and ${b}",
+                f"sum ${a} and ${b}",
+                f"add ${a} and ${b}",
+                f"combine ${a} and ${b}",
+                f"how much is ${a} and ${b} together?",
+            ))
+            return _wrap_calc(rng, ask), f"{a}+{b}"
+        if cmode == 6:
+            ask = rng.choice((f"${a} minus ${b}", f"subtract ${b} from ${a}"))
+            return _wrap_calc(rng, ask), f"{a}-{b}"
+        if cmode == 7:
+            return _wrap_calc(rng, f"split ${a} among {c_small} people"), f"{a}/{c_small}"
+        return _wrap_calc(rng, f"{c_small} items at ${b} each, total?"), f"{c_small}*{b}"
+    if roll < 0.63:
         a, b = rng.randint(10, 999), rng.randint(2, 99)
         neg_mode = rng.randrange(5)
         if neg_mode == 0:
@@ -491,29 +523,45 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
         if neg_mode == 3:
             return f"negative {a} minus {b}", f"-{a}-{b}"
         return f"what is {a} plus negative {b}", f"{a}-{b}"
-    if roll < 0.80:
+    if roll < 0.78:
         a = rng.randint(4, 999)
         ask, expr = rng.choice((
             (f"what is {a} squared", f"{a}*{a}"),
+            (f"{a} squared", f"{a}*{a}"),
+            (f"compute {a} squared", f"{a}*{a}"),
             (f"square {a}", f"{a}*{a}"),
             (f"double {a}", f"{a}*2"),
+            (f"what is double {a}?", f"{a}*2"),
             (f"triple {a}", f"{a}*3"),
+            (f"what is triple {a}?", f"{a}*3"),
             (f"half of {a}", f"{a}/2"),
+            (f"what is half of {a}?", f"{a}/2"),
             (f"a quarter of {a}", f"{a}/4"),
+            (f"what is a quarter of {a}?", f"{a}/4"),
         ))
-        return ask, expr
-    if roll < 0.90:
+        return _wrap_calc(rng, ask), expr
+    if roll < 0.91:
         a, b = rng.randint(10, 999), rng.randint(2, 99)
         return rng.choice((
             (f"I have {a} apples and eat {b}. How many are left?", f"{a}-{b}"),
             (f"I had {a} dollars and spent {b}, what remains?", f"{a}-{b}"),
+            (f"the depot held {a} barrels and shipped {b} out, how many left?", f"{a}-{b}"),
+            (f"battery started at {a} units and drained {b}, what is left?", f"{a}-{b}"),
+            (f"tank started with {a} gallons and used {b}, how much remains?", f"{a}-{b}"),
             (f"{a} boxes with {b} pens each, how many pens?", f"{a}*{b}"),
             (f"{a} tickets at {b} dollars each, total cost?", f"{a}*{b}"),
+            (f"a chef prepped {a} pans with {b} rolls each, total rolls?", f"{a}*{b}"),
+            (f"a farmer stacked {a} pallets with {b} bags each, how many bags?", f"{a}*{b}"),
+            (f"each rack holds {a} coats across {b} racks, how many coats?", f"{a}*{b}"),
+            (f"each bin carries {a} bolts across {b} bins, total bolts?", f"{a}*{b}"),
+            (f"each crate packs {a} jars across {b} crates, total jars?", f"{a}*{b}"),
             (f"a train travels {a} miles per hour for {b} hours, how far?", f"{a}*{b}"),
             (f"dinner came to {a} dollars for {b} friends, how much each?", f"{a}/{b}"),
             (f"started with {a} pages and read {b}, how many pages left?", f"{a}-{b}"),
             (f"working {b} hours at {a} dollars an hour earns how much?", f"{a}*{b}"),
             (f"rent is {a} and utilities are {b}, what is the monthly total?", f"{a}+{b}"),
+            (f"paid ${a} for parts and ${b} for labor, total bill?", f"{a}+{b}"),
+            (f"item costs ${a} and another costs ${b}, total cost?", f"{a}+{b}"),
             (f"a jacket listed at {a} dollars gets a {b} dollar discount, final price?", f"{a}-{b}"),
         ))
     a, b, c = rng.randint(2, 12), rng.randint(4, 30), rng.randint(2, 20)
@@ -563,7 +611,7 @@ RESET_PREFIXES: tuple[str, ...] = (
 
 def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[str, str | None]:
     op = rng.choice(list(OP_WORDS))
-    if prev_val is not None and rng.random() < 0.72:
+    if prev_val is not None and rng.random() < 0.80:
         if len(prev_val) <= 12 and rng.random() < 0.24:
             ask, expr = rng.choice((
                 ("double that", f"{prev_val}*2"),
@@ -599,16 +647,16 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
                 (f"what is ({a_v} + {b_v}?", f"({a_v}+{b_v}"),
                 (f"solve {a_v} /* {b_v}", f"{a_v}/*{b_v}"),
             ))
-        elif style < 0.21:
+        elif style < 0.19:
             ask, expr = _make_multi_op_calc(rng)
         elif style < 0.28:
             ask, expr = _make_word_calc(rng, op)
-        elif style < 0.36:
+        elif style < 0.35:
             ask, expr = _make_scaled_calc(rng, op)
-        elif style < 0.56:
+        elif style < 0.60:
             ask, expr = _make_special_calc(rng)
         else:
-            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.74)
+            ask, expr = _make_binary_calc(rng, op, use_prefix=style < 0.78)
         if prev_val is not None and rng.random() < 0.30:
             ask = rng.choice(RESET_PREFIXES) + ask
 
@@ -643,7 +691,7 @@ def _compound_duration(rng: random.Random) -> tuple[str, str, int]:
         hu = "hour" if h == 1 else "hours"
         dur = rng.choice((
             f"{h} {hu} and {m} minutes", f"{h} {hu} {m} minutes",
-            f"{m} minutes and {h} {hu}",
+            f"{m} minutes and {h} {hu}", f"{m} min and {h} hr", f"{m} mins and {h} {hu}",
             f"{h} hr {m} min", f"{h}h{m}m",
         ))
         return dur, f"{h}h{m}m", h * 3600 + m * 60
@@ -847,38 +895,42 @@ def _make_hard_negative_turn(rng: random.Random) -> str:
         tmpl = rng.choice(banter.NUM_CHAT_TEMPLATES)
         ask = _numeric_chat_prompt(rng, tmpl)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NUM_CHAT_REPLIES)}"
-    if roll < 0.52:
-        if rng.random() < 0.55:
+    if roll < 0.54:
+        r_neg = rng.random()
+        if r_neg < 0.42:
             ask = rng.choice(banter.NEGATED_TIMER_TEMPLATES).format(n=rng.randint(2, 99))
+        elif r_neg < 0.72:
+            d = rng.choice((50, 100, 200, 400, 500, 800, 1500))
+            ask = rng.choice(banter.PAST_DURATION_TWO_NUM_TEMPLATES).format(d=d, n=rng.randint(2, 95))
         else:
             dur = (
                 _compound_duration(rng)[0] if rng.random() < 0.65 else _half_decimal_duration(rng)[0]
             )
             ask = rng.choice(banter.NEGATED_COMPOUND_TIMER_TEMPLATES).format(dur=dur)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NEGATED_TIMER_REPLIES)}"
-    if roll < 0.58:
+    if roll < 0.60:
         ask = rng.choice(banter.NEGATED_CANCEL_TEMPLATES).format(n=rng.randint(2, 90))
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.NEGATED_CANCEL_REPLIES)}"
-    if roll < 0.63:
+    if roll < 0.64:
         ask = rng.choice(banter.TIME_IDIOM_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.TIME_IDIOM_REPLIES)}"
     if roll < 0.70:
         h = rng.randint(1, 12)
         ask = rng.choice(banter.WALL_ALARM_TEMPLATES).format(h=h)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALL_ALARM_REPLIES)}"
-    if roll < 0.74:
+    if roll < 0.73:
         ask = rng.choice(banter.BARE_TIMER_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.BARE_TIMER_REPLIES)}"
-    if roll < 0.78:
+    if roll < 0.76:
         ask = rng.choice(banter.AMBIGUOUS_TIMER_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.AMBIGUOUS_TIMER_REPLIES)}"
-    if roll < 0.82:
+    if roll < 0.79:
         ask = rng.choice(banter.MANGLED_NUM_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.MANGLED_NUM_REPLIES)}"
-    if roll < 0.86:
+    if roll < 0.82:
         ask = rng.choice(banter.INCOMPLETE_MATH_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.INCOMPLETE_MATH_REPLIES)}"
-    if roll < 0.95:
+    if roll < 0.96:
         ask = rng.choice(banter.OOD_MATH_TEMPLATES).format(n=rng.randint(2, 200), m=rng.randint(2, 12))
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.OOD_MATH_REPLIES)}"
     if roll < 0.975:
@@ -995,8 +1047,10 @@ def make_conversation(rng: random.Random, n_turns: int | None = None,
         k = first_kind if i == 0 else None
         if i > 0 and prev_error and rng.random() < 0.55:
             k = rng.choice(("calc", "timer"))
-        elif i > 0 and prev_calc is not None and banter_since_calc == 1 and rng.random() < 0.65:
+        elif i > 0 and prev_calc is not None and banter_since_calc == 1 and rng.random() < 0.78:
             k = "calc"
+        elif i > 0 and prev_calc is not None and banter_since_calc == 0 and i + 1 < turns and rng.random() < 0.30:
+            k = "chat"
         elif i > 0 and prev_calc is not None and banter_since_calc == 0 and rng.random() < 0.45:
             k = "calc"
         elif i > 0 and active_timers and rng.random() < 0.35:

@@ -835,6 +835,9 @@ EXTRA_CANCEL_TIMER_ALL: tuple[str, ...] = (
     "stop every timer", "remove all timers", "cancel my timers",
     "can you cancel the timer", "please stop the timer",
     "shut off the timer", "end the countdown", "cancel the active timer",
+    "drop all active timers", "clear every active countdown",
+    "stop all running countdowns", "cancel any active timer",
+    "turn off every running alarm", "stop all active alarms",
 )
 
 EXTRA_CANCEL_TIMER_DUR: tuple[str, ...] = (
@@ -843,6 +846,8 @@ EXTRA_CANCEL_TIMER_DUR: tuple[str, ...] = (
     "end the {dur} countdown", "cancel countdown for {dur}",
     "please cancel the {dur} timer", "can you stop the {dur} timer",
     "never mind the timer for {dur}", "call off the {dur} timer",
+    "drop the {dur} countdown", "stop my {dur} alarm",
+    "clear the {dur} alarm", "cancel my {dur} alarm",
 )
 
 # Hard negatives: numbers, durations, time idioms, and wall-clock alarms that must NOT call tools.
@@ -874,6 +879,9 @@ NUM_CHAT_TEMPLATES: tuple[str, ...] = (
     "the shelf has {n} mugs and {m} bowls", "my cousin owns {n} rabbits and {m} ferrets",
     "the studio holds {n} synths and {m} mics", "booth {n} ordered {m} coffees",
     "the basket has {n} pears and {m} plums", "aisle {n} has {m} carts",
+    "desk {n} received {m} parcels", "van {n} delivered {m} crates",
+    "row {n} seats {m} guests", "counter {n} served {m} drinks",
+    "shelf {n} holds {m} binders",
     "only {n} percent left", "about {n} bucks", "i have {n} unread emails",
     "how many are in {n}",
     "my lucky number is {n}", "room {n} is freezing", "chapter {n} was boring",
@@ -981,6 +989,26 @@ NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
     "our workshop took {n} hours", "the interview lasted {n} hours",
     "the patch deployed in {n} minutes", "do not bother starting a {n} minute countdown",
     "forget about starting a {n} minute timer",
+    "cancel the idea of a {n} minute timer", "no countdown for {n} minutes",
+    "please do not start a {n} minute alarm", "skip the {n} minute alarm",
+    "never mind starting a {n} minute timer", "two weeks ago i jogged for {n} hours",
+    "yesterday my call ran {n} minutes long", "last night the stream lasted {n} minutes",
+)
+
+# Two-number past-tense distance/work + duration statements (must NOT trigger timer or calc).
+PAST_DURATION_TWO_NUM_TEMPLATES: tuple[str, ...] = (
+    "she swam {d} meters in {n} seconds",
+    "he jogged {d} meters in {n} seconds",
+    "they biked {d} miles in {n} minutes",
+    "we drove {d} kilometers in {n} minutes",
+    "the crew printed {d} pages in {n} seconds",
+    "it downloaded {d} megabytes in {n} seconds",
+    "the runner covered {d} yards in {n} seconds",
+    "the train traveled {d} miles in {n} hours",
+    "our hike was {d} miles over {n} hours",
+    "the car went {d} kilometers in {n} hours",
+    "she finished {d} laps in {n} minutes",
+    "he climbed {d} stairs in {n} seconds",
 )
 
 AMBIGUOUS_TIMER_ASKS: tuple[str, ...] = (
@@ -1013,6 +1041,12 @@ OOD_MATH_TEMPLATES: tuple[str, ...] = (
     "what is {n} in binary?", "what is {n} mod {m}?", "compute {n} modulo {m}",
     "remainder of {n} divided by {m}", "what is the remainder when {n} is divided by {m}?",
     "what is {n}^{m}?", "calculate {n}**{m}",
+    "{n} ^ {m}", "compute {n} ^ {m}", "calculate {n} ^ {m}",
+    "evaluate {n} ^ {m}", "what is {n} ^ {m}?", "solve {n} ^ {m}", "find {n} ^ {m}",
+    "{n} ** {m}", "compute {n} ** {m}", "evaluate {n} ** {m}", "what is {n} ** {m}?",
+    "{n} mod {m}", "compute {n} mod {m}", "calculate {n} mod {m}", "find {n} mod {m}",
+    "find the square root of {n}", "compute sqrt({n})", "sqrt of {n}",
+    "calculate {m}!", "compute {m} factorial", "what is {m}!?",
     "gcd of {n} and {m}", "lcm of {n} and {m}",
     "find the least common multiple of {n} and {m}",
     "what is the least common multiple of {n} and {m}?",
