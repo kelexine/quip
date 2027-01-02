@@ -31,3 +31,6 @@ quip-export = "quip.export_c:main"
 
 [tool.setuptools.packages.find]
 include = ["quip*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
