@@ -27,7 +27,9 @@ int quip_chat_open(QuipChat *c, const char *qbin_path, const QuipChatConfig *cfg
 
     int rc = quip_load(&c->model, qbin_path);
     if (rc != 0) return rc;
-    if (c->cfg.n_loops < 0 || (uint32_t)c->cfg.n_loops > c->model.h.n_loops) {
+    if (c->cfg.n_loops < 0 || (uint32_t)c->cfg.n_loops > c->model.h.n_loops ||
+        (c->cfg.n_loops > 0 && c->model.h.version != QUIP_VERSION_V2 &&
+         (uint32_t)c->cfg.n_loops != c->model.h.n_loops)) {
         quip_free(&c->model);
         return -101;
     }

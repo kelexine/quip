@@ -288,6 +288,10 @@ static void test_state_bounds_and_max_new_clamp(void) {
     assert(quip_state_init_ex(&st, &fake, 8192, 1, 32, 0) == -3);
     assert(st.gqa_k == NULL);
 
+    /* 2b. Legacy .qbin v1 models must reject loop truncation (-L < h.n_loops). */
+    fake.h.version = QUIP_VERSION;
+    assert(quip_state_init_ex(&st, &fake, 8192, 1, 1, 0) == -2);
+
     /* 3. Raising public cfg.max_new above QUIP_CHAT_MAX_NEW after open must clamp, never smash stack. */
     const char *path = "/tmp/quip_test_c_clamp.qbin";
     write_tiny_qbin(path);

@@ -779,6 +779,7 @@ int quip_state_init_ex(QuipState *st, const QuipModel *m, int max_seq, uint32_t 
     if (max_seq <= 0 || (uint32_t)max_seq > h->max_seq_len) max_seq = (int)h->max_seq_len;
     if (n_loops_run <= 0) n_loops_run = (int)h->n_loops;
     if ((uint32_t)n_loops_run > h->n_loops) return -2;
+    if (h->version != QUIP_VERSION_V2 && (uint32_t)n_loops_run != h->n_loops) return -2;
 
     st->m = m;
     st->max_seq = max_seq;
