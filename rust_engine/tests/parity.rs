@@ -426,12 +426,36 @@ fn ffi_round_trip_cancel_and_null_safety() {
         let full_state = quip_ffi_state_bytes(handle);
         assert!(full_state > 0);
 
-        // Verify n_loops override opens cleanly and last_loop_kv sharing shrinks KV state.
+        // Legacy v1 models must reject reduced n_loops overrides (< model.n_loops).
         let mut reduced_cfg = cfg;
         reduced_cfg.n_loops = 1;
-        let h_loop1 = quip_ffi_chat_open(path_c.as_ptr(), &reduced_cfg);
+        assert!(quip_ffi_chat_open(path_c.as_ptr(), &reduced_cfg).is_null());
+
+        // Adaptive v2 models must accept n_loops=1 override cleanly.
+        let v2_path = std::env::temp_dir().join("quip_rust_ffi_synth_v2.qbin");
+        std::fs::write(
+            &v2_path,
+            build_synthetic_qbin_with(SynthSpec {
+                version: QUIP_VERSION_V2,
+                d_model: 32,
+                d_ff: 32,
+                n_unique_layers: 2,
+                n_loops: 2,
+                n_q_heads: 2,
+                n_kv_heads: 2,
+                max_seq_len: 64,
+                kda_mask: 0b01,
+            }),
+        )
+        .unwrap();
+        let v2_path_c = CString::new(v2_path.to_str().unwrap()).unwrap();
+        let h_v2_full = quip_ffi_chat_open(v2_path_c.as_ptr(), &cfg);
+        assert!(!h_v2_full.is_null());
+        let v2_full_state = quip_ffi_state_bytes(h_v2_full);
+        quip_ffi_chat_close(h_v2_full);
+        let h_loop1 = quip_ffi_chat_open(v2_path_c.as_ptr(), &reduced_cfg);
         assert!(!h_loop1.is_null());
-        assert_eq!(quip_ffi_state_bytes(h_loop1), full_state);
+        assert_eq!(quip_ffi_state_bytes(h_loop1), v2_full_state);
         let mut loop1_stats = QuipTurnStats::default();
         assert_eq!(
             quip_ffi_chat_turn(h_loop1, c"hi there".as_ptr(), std::ptr::null(), &mut loop1_stats),
@@ -439,6 +463,7 @@ fn ffi_round_trip_cancel_and_null_safety() {
         );
         assert!(loop1_stats.prompt_tokens > 0);
         quip_ffi_chat_close(h_loop1);
+        let _ = std::fs::remove_file(&v2_path);
 
         let mut shared_kv_cfg = cfg;
         shared_kv_cfg.last_loop_kv = 1;

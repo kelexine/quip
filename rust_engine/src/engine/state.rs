@@ -84,7 +84,9 @@ impl QuipState {
         };
         let n_loops_run = if n_loops_run == 0 {
             h.n_loops as usize
-        } else if n_loops_run <= h.n_loops as usize {
+        } else if n_loops_run <= h.n_loops as usize
+            && (model.adaptive.is_some() || n_loops_run == h.n_loops as usize)
+        {
             n_loops_run
         } else {
             return Err(LoadError::InvalidHeader("n_loops"));

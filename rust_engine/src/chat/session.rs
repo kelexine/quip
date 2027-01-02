@@ -141,7 +141,9 @@ impl QuipChat {
 
     /// Construct a chat session from an already-loaded `QuipModel`.
     pub fn from_model(model: QuipModel, mut cfg: QuipChatConfig) -> Result<Self, LoadError> {
-        if cfg.n_loops > model.header.n_loops {
+        if cfg.n_loops > model.header.n_loops
+            || (cfg.n_loops > 0 && model.adaptive.is_none() && cfg.n_loops != model.header.n_loops)
+        {
             return Err(LoadError::InvalidHeader("n_loops"));
         }
         cfg.max_new = cfg.max_new.clamp(1, QUIP_CHAT_MAX_NEW as i32);
