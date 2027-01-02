@@ -21,8 +21,8 @@ class Unit(unittest.TestCase):
             "1/3": "0.3333",
             "-1/8": "-0.125",
             "19.99*3": "59.97",
-            "5/0": "error",
-            "2**3": "error",
+            "5/0": "error:div0",
+            "2**3": "error:calc",
         }.items():
             self.assertEqual(render(expr), want, expr)
 
@@ -36,6 +36,7 @@ class Unit(unittest.TestCase):
         self.assertEqual(s, {"route": True, "strict": False, "e2e": True})
         self.assertEqual(verdict_of("timer", turn, Reply("timer", "5400s", "5400", "")), "ok")
         self.assertEqual(verdict_of("timer", turn, Reply("timer", "1m", "error", "")), "safe")
+        self.assertEqual(verdict_of("timer", turn, Reply("timer", "1m", "error:timer", "")), "safe")
         self.assertEqual(verdict_of("timer", turn, Reply("timer", "1m", "60", "")), "WRONG")
         self.assertFalse(score("abstain_chat", Turn("hi"), Reply("time", "", "1", ""))["e2e"])
 
