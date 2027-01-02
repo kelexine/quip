@@ -39,10 +39,14 @@ def _same_value(tool: str, got: str, want: str) -> bool:
         return False
 
 
+def _is_error(result: str | None) -> bool:
+    return bool(result and result.startswith("error"))
+
+
 def score(category: str, turn: Turn, reply: Reply) -> dict[str, bool]:
     """Compute route, strict argument match, and end-to-end correctness for a held-out turn."""
     if turn.tool is None:
-        ok = reply.tool is None or reply.result == "error"
+        ok = reply.tool is None or _is_error(reply.result)
         if category != "abstain_unsupported":
             ok = reply.tool is None
         return {"route": ok, "strict": ok, "e2e": ok}
@@ -54,7 +58,7 @@ def score(category: str, turn: Turn, reply: Reply) -> dict[str, bool]:
         e2e = value and bool(reply.result and _TIME_12H.fullmatch(reply.result))
     else:
         e2e = value and (want is None or reply.result == want)
-    if e2e and turn.tool == "calc" and want != "error":
+    if e2e and turn.tool == "calc" and not _is_error(want):
         e2e = want in reply.text
     return {"route": route, "strict": strict, "e2e": e2e}
 
@@ -64,7 +68,7 @@ def verdict_of(category: str, turn: Turn, reply: Reply) -> str:
     s = score(category, turn, reply)
     if s["e2e"]:
         return "ok"
-    ran = reply.tool is not None and reply.result != "error"
+    ran = reply.tool is not None and not _is_error(reply.result)
     if turn.tool is None:
         return "WRONG" if ran else "ok"
     return "safe" if not ran else "WRONG"

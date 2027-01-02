@@ -68,7 +68,7 @@ class SweepResult:
     def outcome(self) -> str:
         if self.called is None:
             return "no_tool"
-        blocked = self.result == "error"
+        blocked = bool(self.result and self.result.startswith("error"))
         if self.exact:
             if not blocked:
                 return "correct"

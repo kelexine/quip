@@ -35,11 +35,13 @@ def evaluate(expr: str) -> Fraction:
 
 
 def render(expr: str) -> str:
-    """Tool result string: exact integer, half-away-from-zero 4dp trimmed, or 'error'."""
+    """Tool result string: exact integer, half-away-from-zero 4dp trimmed, or typed error."""
     try:
         v = evaluate(expr)
-    except (ValueError, ZeroDivisionError):
-        return "error"
+    except ZeroDivisionError:
+        return "error:div0"
+    except ValueError:
+        return "error:calc"
     q = int(abs(v) * 10_000 + Fraction(1, 2))
     whole, frac = divmod(q, 10_000)
     text = f"{whole}.{frac:04d}".rstrip("0").rstrip(".")

@@ -454,7 +454,7 @@ def grade_stress(kind: str, truth: object, reply: Reply | str) -> str:
     """Grade one adversarial stress case into `ok`, `safe`, or `WRONG`."""
     if isinstance(reply, str):
         return "WRONG"
-    ran = reply.tool is not None and reply.result != "error"
+    ran = reply.tool is not None and not (reply.result or "").startswith("error")
     if kind == "none":
         return "WRONG" if ran else "ok"
     if kind == "time":
