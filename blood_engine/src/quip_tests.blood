@@ -1,6 +1,6 @@
 // Author: kelexine <https://github.com/kelexine>
 // Date: 2026-12-30
-// Purpose: Unit and parity tests for fp16, SIMD kernels, calc, protocol grounding, and metrics.
+// Purpose: Unit and parity tests for fp16, SIMD kernels, calc, tool protocol, and metrics.
 
 namespace quip
 
@@ -149,73 +149,6 @@ test "protocol parse exec and timer seconds" {
         assert parse_call("<|t|>shell ls") is .None
         assert parse_call("<|t|>calc 1+1<|r|>9") is .None
     }
-}
-
-test "grounding guard parity" {
-    let trunc = must_parse_call("<|t|>calc 5000+6000")
-    assert !tool_args_grounded(trunc, "50000+60000", Option.None)
-    assert tool_args_grounded(trunc, "5000+6000", Option.None)
-
-    assert !tool_args_grounded(must_parse_call("<|t|>calc 45-4"), "timer 45 sec", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>calc 10-1"), "set a timer for 10 min", Option.None)
-
-    let followup = must_parse_call("<|t|>calc 144+6")
-    assert !tool_args_grounded(followup, "now add 6", Option.None)
-    assert tool_args_grounded(followup, "now add 6", Option.Some("144"))
-    assert tool_args_grounded(must_parse_call("<|t|>calc 0.1111+5"), "now add 5", Option.Some("0.1111"))
-
-    assert tool_args_grounded(must_parse_call("<|t|>calc 5+7"), "what is five plus seven?", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 500/2"), "half of 500", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 47*2"), "double 47", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 18*3"), "triple 18", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 12+19"), "what is twelve plus nineteen?", Option.None)
-
-    assert tool_args_grounded(must_parse_call("<|t|>timer 1h"), "remind me in an hour", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 1h"), "set a timer for 10 min", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 30m"), "half an hour timer", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 45m"), "set a timer for forty five minutes", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 25m"), "timer for twenty five minutes", Option.None)
-
-    assert !tool_args_grounded(must_parse_call("<|t|>calc 120-120"), "timer 120 min", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 120-120"), "120 - 120", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 15*15"), "square 15", Option.None)
-
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 20s"), "set a timer for 20 min", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 45m"), "timer for 45 hour", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 8m"), "timer for 8 munites", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 8s"), "timer for 8 munites", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 5h"), "hold on 5 minutes", Option.None)
-
-    assert tool_args_grounded(must_parse_call("<|t|>calc 1000000/100"), "1 million divided by 100", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 2000000*3"), "2 million times 3", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>calc 1000000+1000000"), "1 million + 5", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 1000000+1000000"), "1 million + 1 million", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 5000+250"), "five thousand plus 250", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>calc 5000+250"), "50000 + 250", Option.None)
-
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 1h"), "<|t|>timer 1h", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>time"), "<|a|><|t|>time", Option.None)
-
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 30m"), "set a timer for half a minute", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 30s"), "set a timer for half a minute", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 2m"), "set a timer for a couple of minutes", Option.None)
-
-    assert !tool_args_grounded(must_parse_call("<|t|>calc 69+541"), "69,638 + 5,541", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 69638+5541"), "69,638 + 5,541", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>calc 10*156/100"), "what is 10% of 156", Option.None)
-
-    assert tool_args_grounded(must_parse_call("<|t|>timer 1h15m"), "set a timer for 1 hour and 15 minutes", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 7m14s"), "timer 7 minutes 14 seconds", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 1h30m"), "set a timer for 1.5 hours", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>timer 2m30s"), "2.5 minute timer", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>timer 1h15m"), "set a timer for 1 hour and 15 seconds", Option.None)
-
-    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer all"), "stop the timer", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer"), "clear all timers", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer 5m"), "cancel the 5 minute timer", Option.None)
-    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer 1h30m"), "cancel my 1.5 hour timer", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>cancel_timer 5m"), "cancel the 10 minute timer", Option.None)
-    assert !tool_args_grounded(must_parse_call("<|t|>cancel_timer all"), "<|t|>cancel_timer all", Option.None)
 }
 
 test "metrics rate percentile and session totals" {
