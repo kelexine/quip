@@ -18,6 +18,38 @@ use crate::tools::{
 pub const QUIP_CHAT_MAX_INPUT: usize = 256;
 pub const QUIP_CHAT_MAX_NEW: usize = 128;
 
+/// Normalize Unicode math operators/quotes to ASCII and strip thousands commas in digit groups.
+pub(crate) fn normalize_input(msg: &str) -> String {
+    let mut mapped = String::with_capacity(msg.len());
+    for ch in msg.chars() {
+        match ch {
+            '\u{00D7}' => mapped.push('*'),
+            '\u{00F7}' => mapped.push('/'),
+            '\u{2212}' | '\u{2013}' | '\u{2014}' => mapped.push('-'),
+            '\u{2018}' | '\u{2019}' => mapped.push('\''),
+            '\u{201C}' | '\u{201D}' => mapped.push('"'),
+            _ => mapped.push(ch),
+        }
+    }
+    let b = mapped.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    for i in 0..b.len() {
+        if b[i] == b','
+            && out.last().is_some_and(u8::is_ascii_digit)
+            && i + 3 < b.len()
+            && b[i + 1].is_ascii_digit()
+            && b[i + 2].is_ascii_digit()
+            && b[i + 3].is_ascii_digit()
+            && (i + 4 == b.len() || !b[i + 4].is_ascii_digit())
+        {
+            continue;
+        }
+        out.push(b[i]);
+    }
+    // SAFETY: `mapped` was valid UTF-8 and we only skipped ASCII `,` bytes.
+    String::from_utf8(out).unwrap_or(mapped)
+}
+
 /// Sampling and tool-execution parameters for a `QuipChat` session.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +163,8 @@ impl QuipChat {
             return (QuipChatStatus::TooLong, stats);
         }
 
+        let norm = normalize_input(msg);
+
         let max_new = self.cfg.max_new.clamp(1, QUIP_CHAT_MAX_NEW as i32) as usize;
         if self.state.max_seq <= max_new + 2 {
             return (QuipChatStatus::TooLong, stats);
@@ -138,7 +172,7 @@ impl QuipChat {
         let max_prompt = self.state.max_seq - max_new - 2;
         let enc_cap = max_prompt.min(QUIP_CHAT_MAX_INPUT);
 
-        let encoded = bpe_encode_plain(&self.model, msg, enc_cap + 1);
+        let encoded = bpe_encode_plain(&self.model, &norm, enc_cap + 1);
         if encoded.is_empty() {
             return (QuipChatStatus::Empty, stats);
         }
@@ -227,7 +261,7 @@ impl QuipChat {
         stats.reply_tokens += reply.len() as i32;
 
         if tool_mode && !is_stopped() {
-            self.run_tool_followup(msg, &call_buf, max_new, cb, stop, &mut stats);
+            self.run_tool_followup(&norm, &call_buf, max_new, cb, stop, &mut stats);
         }
 
         self.session.add(&stats);
@@ -342,5 +376,28 @@ impl QuipChat {
         }
         stats.decode_ns += now_ns().saturating_sub(td0);
         stats.reply_tokens += r_reply.len() as i32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_input;
+
+    #[test]
+    fn normalize_input_maps_unicode_and_thousands_commas() {
+        assert_eq!(normalize_input("find 166 \u{00D7} 29"), "find 166 * 29");
+        assert_eq!(normalize_input("find 90 \u{00F7} 5"), "find 90 / 5");
+        assert_eq!(
+            normalize_input("10 \u{2212} 3 \u{2013} 2 \u{2014} 1"),
+            "10 - 3 - 2 - 1"
+        );
+        assert_eq!(
+            normalize_input("what\u{2019}s \u{201C}1,234,567\u{201D} + $70,483.50?"),
+            "what's \"1234567\" + $70483.50?"
+        );
+        assert_eq!(
+            normalize_input("keep 1,2345 and 1, 2, 3 intact"),
+            "keep 1,2345 and 1, 2, 3 intact"
+        );
     }
 }
