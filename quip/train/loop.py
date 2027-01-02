@@ -183,6 +183,17 @@ def _ce_loss(logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     ) / valid
 
 
+def _reverse_kl_loss(
+    student_logits: torch.Tensor, teacher_logits: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """Mean token-level reverse KL D_KL(p_student || p_teacher) over supervised positions."""
+    mask = (y != IGNORE).flatten().float()
+    log_ps = F.log_softmax(student_logits.float().flatten(0, 1), dim=-1)
+    log_pt = F.log_softmax(teacher_logits.detach().float().flatten(0, 1), dim=-1)
+    kl_tok = (log_ps.exp() * (log_ps - log_pt)).sum(dim=-1)
+    return (kl_tok * mask).sum() / mask.sum().clamp_min(1.0)
+
+
 class _AmpModule(torch.nn.Module):
     """Runs the model and its loss inside one torch.compile region, so Inductor fuses the fp32
     cross-entropy into the LM-head epilogue instead of materializing a separate eager fp32 copy
@@ -201,17 +212,25 @@ class _AmpModule(torch.nn.Module):
         x: torch.Tensor,
         y: torch.Tensor | None = None,
         n_loops: int | None = None,
+        use_loop_cond: bool = True,
+        teacher_logits: torch.Tensor | None = None,
+        distill_kl: float = 0.0,
     ):
         if self.dtype is None:
-            logits, loss = (
-                self.module(x) if n_loops is None else self.module(x, n_loops_override=n_loops)
+            logits, loss = self.module(
+                x, n_loops_override=n_loops, use_loop_cond=use_loop_cond
             )
         else:
             with torch.amp.autocast(device_type=self.device_type, dtype=self.dtype):
-                logits, loss = (
-                    self.module(x) if n_loops is None else self.module(x, n_loops_override=n_loops)
+                logits, loss = self.module(
+                    x, n_loops_override=n_loops, use_loop_cond=use_loop_cond
                 )
-        return (logits, loss) if y is None else _ce_loss(logits, y)
+        if y is None:
+            return logits, loss
+        ce = _ce_loss(logits, y)
+        if teacher_logits is not None and distill_kl > 0.0:
+            return ce + distill_kl * _reverse_kl_loss(logits, teacher_logits, y)
+        return ce
 
 
 def _compile(module: torch.nn.Module, mode: str) -> torch.nn.Module:
@@ -247,6 +266,7 @@ class TrainArgs:
     mixed_depth: bool = True
     loop_mix_start: int = -1
     one_loop_prob: float = 0.1
+    distill_kl: float = 0.0
     init: Path | None = None
     resume_from: Path | None = None
 
@@ -263,6 +283,8 @@ class TrainArgs:
             raise ValueError("n_loops must be 0 (config default) or in 1..32")
         if not 0.0 <= self.one_loop_prob <= 1.0:
             raise ValueError("one_loop_prob must be in [0.0, 1.0]")
+        if self.distill_kl < 0.0:
+            raise ValueError("distill_kl must be non-negative")
         if self.lr_schedule not in LR_SCHEDULES:
             raise ValueError(f"lr_schedule must be one of {LR_SCHEDULES}")
         if not 0.0 <= self.decay_frac <= 1.0:
@@ -287,33 +309,57 @@ def learning_rate(step: int, args: TrainArgs) -> float:
     return args.lr * lr_multiplier(step, args)
 
 
+def _mix_start_step(args: TrainArgs) -> int:
+    if args.loop_mix_start >= 0:
+        return args.loop_mix_start
+    return 0 if args.sft else (2 * args.steps) // 5
+
+
 def _sample_step_loops(
     step: int, args: TrainArgs, cfg: QuipConfig, rank: int, world: int
-) -> int | None:
-    """Dory2.0 delayed mixed-depth loop schedule with 1-loop anchor override."""
+) -> tuple[int | None, bool]:
+    """Dory2.0 delayed mixed-depth loop schedule with 1-loop anchor override.
+    Returns (n_loops, use_loop_cond). Phase 1 (step < mix_start) returns (1, False) so
+    conditioning heads remain exact zero for a shock-free Phase-1 -> Phase-2 switch."""
     if not args.mixed_depth or cfg.n_loops <= 1:
-        return None
-    mix_start = (
-        (0 if args.sft else (2 * args.steps) // 5)
-        if args.loop_mix_start < 0
-        else args.loop_mix_start
-    )
-    if step < mix_start:
-        return 1
+        return None, True
+    if step < _mix_start_step(args):
+        return 1, False
     rng = np.random.default_rng((args.seed, step, 0xD027))
     k = int(rng.integers(1, cfg.n_loops + 1))
-    if world > 1:
-        n_override = round(args.one_loop_prob * world)
+    if args.one_loop_prob > 0.0:
+        expected = args.one_loop_prob * world
+        n_base = int(math.floor(expected))
+        rem = expected - n_base
+        n_override = min(
+            world, n_base + (1 if rem > 1e-12 and float(rng.random()) < rem else 0)
+        )
         if n_override > 0:
-            start = (step * n_override) % world
+            start = (step * max(1, n_base)) % world
             if ((rank - start) % world) < n_override:
-                return 1
-    elif args.one_loop_prob > 0.0 and float(rng.random()) < args.one_loop_prob:
-        return 1
-    return k
+                return 1, True
+    return k, True
 
 
-def _loss(model, batch, device, n_loops: int | None = None) -> torch.Tensor:
+@torch.no_grad()
+def _warm_start_deeper_passes(raw_model: torch.nn.Module, cfg: QuipConfig) -> None:
+    """Clone converged loop-0 PassAdapter weights into loops 1..K-1 at the Phase-1 -> Phase-2
+    boundary so deeper loops start with trained norms/mHC/AttnRes instead of cold init."""
+    n_u = cfg.n_unique_layers
+    for lp in range(1, cfg.n_loops):
+        for li in range(n_u):
+            raw_model.passes[lp * n_u + li].load_state_dict(raw_model.passes[li].state_dict())
+
+
+def _loss(
+    model,
+    batch,
+    device,
+    n_loops: int | None = None,
+    use_loop_cond: bool = True,
+    teacher_logits: torch.Tensor | None = None,
+    distill_kl: float = 0.0,
+) -> torch.Tensor:
     """Loss for one batch from the wrapped model (`_AmpModule` or its DDP wrapper)."""
     x, y = batch
     if not isinstance(x, torch.Tensor):
@@ -321,6 +367,10 @@ def _loss(model, batch, device, n_loops: int | None = None) -> torch.Tensor:
     nb = device.type == "cuda"
     x = x.to(device, non_blocking=nb)
     y = y.to(device, non_blocking=nb)
+    if teacher_logits is not None and distill_kl > 0.0:
+        return model(x, y, n_loops, use_loop_cond, teacher_logits, distill_kl)
+    if not use_loop_cond:
+        return model(x, y, n_loops, False)
     return model(x, y) if n_loops is None else model(x, y, n_loops)
 
 
@@ -331,13 +381,15 @@ def _mark_cudagraph_step(enabled: bool) -> None:
 
 def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
                    ddp: bool, world: int, cudagraphs: bool = False,
-                   n_loops: int | None = None) -> float:
+                   n_loops: int | None = None, use_loop_cond: bool = True) -> float:
     model.eval()
     with torch.no_grad():
         total = 0.0
         for i in range(eval_batches):
             _mark_cudagraph_step(cudagraphs)
-            total += _loss(model, val.get(i), device, n_loops=n_loops).item()
+            total += _loss(
+                model, val.get(i), device, n_loops=n_loops, use_loop_cond=use_loop_cond
+            ).item()
     if ddp:
         t = torch.tensor(total, device=device)
         dist.all_reduce(t, op=dist.ReduceOp.SUM)
@@ -390,8 +442,10 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     ckpt = _Checkpointer(args.out, args.ckpt_stage if is_main else None)
     last = args.out / "last.pt"
     source = last if last.exists() else args.resume_from
+    resumed_state: dict | None = None
     if source:
         state = checkpoint.load(source, vars(cfg))
+        resumed_state = state
         if not isinstance(state.get("opt"), list):
             raise ValueError(
                 f"{source} uses an incompatible optimizer format; start a fresh run"
@@ -408,6 +462,23 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                 ckpt.save("best.pt", checkpoint.load(sibling, vars(cfg)))
     elif args.init:
         raw_model.load_state_dict(checkpoint.load(args.init, vars(cfg))["model"])
+
+    use_distill = args.distill_kl > 0.0 and args.mixed_depth and cfg.n_loops > 1
+    anchor_model: torch.nn.Module | None = None
+    anchor_wrapped: _AmpModule | None = None
+    if use_distill:
+        anchor_model = build_model(cfg).to(device)
+        if resumed_state is not None and "anchor" in resumed_state:
+            anchor_model.load_state_dict(resumed_state["anchor"])
+        elif args.init:
+            anchor_model.load_state_dict(checkpoint.load(args.init, vars(cfg))["model"])
+        else:
+            anchor_model.load_state_dict(raw_model.state_dict())
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad_(False)
+        anchor_wrapped = _AmpModule(anchor_model, device.type, amp_dtype)
+    del resumed_state
 
     local_batch = max(1, args.batch_size // world)
     amp_label = "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32")
@@ -441,10 +512,14 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         args.data / "val.bin", args.seq_len, local_batch, args.seed + 1, args.sft, rank, world
     )
     prefetch = _Prefetcher(batches, step, args.steps, pin=cuda)
+    mix_start = _mix_start_step(args)
 
     def snapshot() -> dict:
-        return {"model": raw_model.state_dict(), "opt": opt.state_dict(), "step": step,
+        snap = {"model": raw_model.state_dict(), "opt": opt.state_dict(), "step": step,
                 "scaler": scaler.state_dict(), "best": best, "config": vars(cfg)}
+        if anchor_model is not None and args.init is None:
+            snap["anchor"] = anchor_model.state_dict()
+        return snap
 
     use_cudagraphs = bool(args.compile and cuda and args.compile_mode in CUDAGRAPH_MODES)
     started = mark = time.monotonic()
@@ -469,19 +544,54 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             quantized = step >= args.qat_start
             if prev_quantized is not None and quantized != prev_quantized:
                 set_qat_enabled(raw_model, quantized)
+                if anchor_model is not None:
+                    set_qat_enabled(anchor_model, quantized)
                 if args.compile and cuda:
                     torch._dynamo.reset()
                     model = _compile(base_mod, args.compile_mode)
             elif prev_quantized is None:
                 set_qat_enabled(raw_model, quantized)
+                if anchor_model is not None:
+                    set_qat_enabled(anchor_model, quantized)
             prev_quantized = quantized
+
+            if args.mixed_depth and cfg.n_loops > 1 and mix_start > 0 and step == mix_start:
+                _warm_start_deeper_passes(raw_model, cfg)
 
             model.train()
             opt.set_lr_mult(lr_multiplier(step, args))
             opt.zero_grad()
             _mark_cudagraph_step(use_cudagraphs)
-            step_loops = _sample_step_loops(step, args, cfg, rank, world)
-            loss = _loss(model, prefetch.get(step), device, n_loops=step_loops)
+            step_loops, use_loop_cond = _sample_step_loops(step, args, cfg, rank, world)
+            batch = prefetch.get(step)
+            teacher_logits: torch.Tensor | None = None
+            if (
+                use_distill
+                and use_loop_cond
+                and step_loops is not None
+                and step_loops < cfg.n_loops
+            ):
+                teacher_loops = step_loops + 1
+                teacher_mod = (
+                    anchor_wrapped
+                    if (teacher_loops == cfg.n_loops and anchor_wrapped is not None)
+                    else wrapped
+                )
+                x_t = batch[0]
+                if not isinstance(x_t, torch.Tensor):
+                    x_t = torch.from_numpy(x_t)
+                x_t = x_t.to(device, non_blocking=cuda)
+                with torch.no_grad():
+                    teacher_logits = teacher_mod(x_t, None, teacher_loops, True)[0]
+            loss = _loss(
+                model,
+                batch,
+                device,
+                n_loops=step_loops,
+                use_loop_cond=use_loop_cond,
+                teacher_logits=teacher_logits,
+                distill_kl=args.distill_kl,
+            )
             total_norm: torch.Tensor | None = None
             if use_fp16:
                 stepped_t = _step_fp16(raw_model, opt, scaler, loss)
@@ -548,23 +658,35 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                         flush=True,
                     )
                 mark, since, skipped = now, 0, 0
-            del loss, total_norm  # release CUDAGraph output tensor before next step or eval replay
+            del loss, total_norm, teacher_logits  # release CUDAGraph output tensor before next step or eval replay
             if step % args.eval_every == 0 or step == args.steps:
-                eval_loops = cfg.n_loops if (args.mixed_depth and cfg.n_loops > 1) else None
-                val_loss = _eval_val_loss(
-                    model, val, args.eval_batches, device, ddp, world,
-                    cudagraphs=use_cudagraphs, n_loops=eval_loops,
-                )
-                val_k1: float | None = None
-                if args.mixed_depth and cfg.n_loops > 1:
-                    val_k1 = _eval_val_loss(
+                in_phase1 = args.mixed_depth and cfg.n_loops > 1 and step <= mix_start
+                if in_phase1:
+                    val_loss = _eval_val_loss(
                         model, val, args.eval_batches, device, ddp, world,
-                        cudagraphs=use_cudagraphs, n_loops=1,
+                        cudagraphs=use_cudagraphs, n_loops=1, use_loop_cond=False,
                     )
+                    val_k1: float | None = None
+                else:
+                    eval_loops = cfg.n_loops if (args.mixed_depth and cfg.n_loops > 1) else None
+                    val_loss = _eval_val_loss(
+                        model, val, args.eval_batches, device, ddp, world,
+                        cudagraphs=use_cudagraphs, n_loops=eval_loops, use_loop_cond=True,
+                    )
+                    val_k1 = None
+                    if args.mixed_depth and cfg.n_loops > 1:
+                        val_k1 = _eval_val_loss(
+                            model, val, args.eval_batches, device, ddp, world,
+                            cudagraphs=use_cudagraphs, n_loops=1, use_loop_cond=True,
+                        )
                 if not math.isfinite(val_loss):
                     raise RuntimeError(f"val loss became non-finite ({val_loss}) at step {step}")
                 if is_main:
-                    depth_tag = f" (k1={val_k1:.4f} k{cfg.n_loops}={val_loss:.4f})" if val_k1 is not None else ""
+                    depth_tag = (
+                        f" (k1={val_k1:.4f} k{cfg.n_loops}={val_loss:.4f})"
+                        if val_k1 is not None
+                        else (" (phase1 k1)" if in_phase1 else "")
+                    )
                     print(f"step {step} val {val_loss:.4f}{depth_tag} qat={quantized}", flush=True)
                     if quantized and val_loss < best:  # only deployable weights can be "best"
                         best = val_loss
