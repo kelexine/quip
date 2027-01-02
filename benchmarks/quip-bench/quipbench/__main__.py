@@ -127,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--turns", type=int, default=150)
     p_tp.add_argument("--max-new", type=int, default=32)
     p_tp.add_argument("--core", type=int, default=0)
+    p_tp.add_argument("--loops", "-L", type=int, default=None, help="override inference loop depth (-L)")
     p_tp.add_argument("--json", type=Path)
 
     p_tr = sub.add_parser("train", help="steady-state PyTorch training-step throughput & profiler")
@@ -168,7 +169,9 @@ def main(argv: list[str] | None = None) -> int:
         engs = args.engines or available_default_engines()
         if not engs:
             raise SystemExit("error: no built native engine binaries found")
-        return run_throughput(engs, args.model, args.rounds, args.turns, args.max_new, args.core, args.json)
+        return run_throughput(
+            engs, args.model, args.rounds, args.turns, args.max_new, args.core, args.loops, args.json
+        )
     if args.cmd == "train":
         return run_train_bench(
             args.batch, args.seq, args.steps, args.warmup, args.amp,

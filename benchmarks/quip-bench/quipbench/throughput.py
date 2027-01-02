@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import shutil
 import statistics
 import subprocess
@@ -16,10 +17,39 @@ _PARITY_PROMPTS = (
     "<|u|>do you ever get existential dread?<|a|>",
 )
 
+_INTERESTING_CPU_FLAGS = ("avx2", "fma", "avx512f", "sse4_2", "asimd", "neon")
 
-def _bench_one(prefix: list[str], binary: Path, model: Path, turns: int, max_new: int) -> dict[str, float]:
+
+def _host_cpu_info() -> dict[str, object]:
+    """Read CPU model and relevant SIMD flags on Linux, with portable fallback."""
+    model = platform.processor() or platform.machine()
+    flags: list[str] = []
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("model name") and ":" in line:
+                model = line.split(":", 1)[1].strip()
+            elif (line.startswith("flags") or line.startswith("Features")) and ":" in line:
+                raw = set(line.split(":", 1)[1].split())
+                flags = [f for f in _INTERESTING_CPU_FLAGS if f in raw]
+            if model and flags:
+                break
+    return {"cpu_model": model, "arch": platform.machine(), "cpu_flags": flags}
+
+
+def _bench_one(
+    prefix: list[str],
+    binary: Path,
+    model: Path,
+    turns: int,
+    max_new: int,
+    loops: int | None = None,
+) -> dict[str, float]:
+    cmd = [*prefix, str(binary), "-m", str(model), "-b", str(turns), "-n", str(max_new), "-j"]
+    if loops is not None:
+        cmd.extend(["-L", str(loops)])
     proc = subprocess.run(
-        [*prefix, str(binary), "-m", str(model), "-b", str(turns), "-n", str(max_new), "-j"],
+        cmd,
         capture_output=True,
         text=True,
         check=True,
@@ -34,9 +64,14 @@ def _bench_one(prefix: list[str], binary: Path, model: Path, turns: int, max_new
     return merged
 
 
-def _dump_parity(binary: Path, model: Path, prompt: str, steps: int = 16) -> dict[str, str]:
+def _dump_parity(
+    binary: Path, model: Path, prompt: str, steps: int = 16, loops: int | None = None
+) -> dict[str, str]:
+    cmd = [str(binary), "-m", str(model), "-P", prompt, "-n", str(steps)]
+    if loops is not None:
+        cmd.extend(["-L", str(loops)])
     proc = subprocess.run(
-        [str(binary), "-m", str(model), "-P", prompt, "-n", str(steps)],
+        cmd,
         capture_output=True,
         text=True,
         check=True,
@@ -57,6 +92,7 @@ def run_throughput(
     turns: int = 150,
     max_new: int = 32,
     core: int | None = 0,
+    loops: int | None = None,
     json_out: Path | None = None,
 ) -> int:
     """Run alternating core-pinned throughput rounds and multi-engine `-P` parity checks."""
@@ -67,14 +103,19 @@ def run_throughput(
             raise FileNotFoundError(f"engine binary not found: {spec} -> {p}")
         resolved[spec] = p
 
+    host = _host_cpu_info()
     prefix = ["taskset", "-c", str(core)] if (core is not None and shutil.which("taskset")) else []
+    cli_flags = f"-b {turns} -n {max_new}" + (f" -L {loops}" if loops is not None else "")
+    pin_str = f"taskset -c {core}" if prefix else "unpinned"
     samples: dict[str, list[dict[str, float]]] = {name: [] for name in resolved}
     for _ in range(rounds):
         for name, binary in resolved.items():
-            samples[name].append(_bench_one(prefix, binary, model, turns, max_new))
+            samples[name].append(_bench_one(prefix, binary, model, turns, max_new, loops))
 
     medians: dict[str, dict[str, float]] = {}
-    print(f"=== throughput medians ({rounds} rounds, -b {turns} -n {max_new}) ===")
+    flags_str = ",".join(host["cpu_flags"]) or "none"
+    print(f"host: {host['cpu_model']} ({host['arch']}, flags={flags_str})")
+    print(f"=== throughput p50 medians ({rounds} pinned rounds | {pin_str} | {cli_flags}) ===")
     print(f"{'engine':10s} {'prefill':>10s} {'decode':>10s} {'p50':>10s} {'p95':>10s} {'ttft_ms':>9s} {'rss_kib':>9s}")
     for name, rows in samples.items():
         keys = sorted({k for r in rows for k in r})
@@ -92,7 +133,7 @@ def run_throughput(
         ref = names[0]
         print(f"\n=== -P parity vs {ref} ===")
         for prompt in _PARITY_PROMPTS:
-            dumps = {n: _dump_parity(b, model, prompt) for n, b in resolved.items()}
+            dumps = {n: _dump_parity(b, model, prompt, loops=loops) for n, b in resolved.items()}
             ref_logits = [float(x) for x in dumps[ref]["LOGITS"].split()]
             row_rep: dict[str, object] = {}
             for other in names[1:]:
@@ -108,7 +149,13 @@ def run_throughput(
 
     if json_out:
         json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps({"medians": medians, "parity": parity}, indent=2), encoding="utf-8")
+        payload = {
+            "host": host,
+            "run": {"rounds": rounds, "turns": turns, "max_new": max_new, "core": core, "loops": loops},
+            "medians": medians,
+            "parity": parity,
+        }
+        json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return 0
 
 
