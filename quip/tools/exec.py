@@ -38,6 +38,13 @@ def parse_timer_seconds(arg: str) -> int | None:
     return secs
 
 
+def tool_error_for(name: str | None) -> str:
+    """Return canonical typed error string (`error:<kind>`) for a failed or ungrounded tool."""
+    if name in ("calc", "timer", "cancel_timer"):
+        return f"error:{name}"
+    return "error:tool"
+
+
 def execute_call(
     call: Call,
     now: dt.datetime | None = None,
@@ -47,17 +54,17 @@ def execute_call(
     if call.name == "calc":
         try:
             return calculate(call.arg)
-        except CalcError:
-            return "error"
+        except CalcError as exc:
+            return f"error:{exc.code}"
     if call.name == "time":
         t = now or dt.datetime.now()
         return format_time_12h(t.hour, t.minute)
     if call.name == "timer":
         secs = parse_timer_seconds(call.arg)
         if secs is None:
-            return "error"
+            return "error:timer"
         if on_timer is not None and on_timer(secs) is False:
-            return "error"
+            return "error:timer"
         return str(secs)
     if call.name == "cancel_timer":
         if call.arg in ("", "all"):
@@ -65,11 +72,11 @@ def execute_call(
         else:
             target = parse_timer_seconds(call.arg)
             if target is None:
-                return "error"
+                return "error:cancel_timer"
         if on_cancel_timer is None:
             return "0"
         removed = on_cancel_timer(target)
         if removed is None or removed < 0:
-            return "error"
+            return "error:cancel_timer"
         return str(removed)
-    return "error"
+    return "error:tool"

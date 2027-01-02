@@ -19,19 +19,23 @@ DECIMAL_PLACES = 4
 class CalcError(ValueError):
     """Malformed expression, division by zero, or int64/denominator overflow."""
 
+    def __init__(self, message: str, code: str = "calc") -> None:
+        super().__init__(message)
+        self.code = code
+
 
 def _check_i64(val: int) -> int:
     if val < LIMIT_MIN or val > LIMIT_MAX:
-        raise CalcError("overflow")
+        raise CalcError("overflow", code="overflow")
     return val
 
 
 def _norm(num: int, den: int) -> tuple[int, int]:
     if den == 0:
-        raise CalcError("division by zero")
+        raise CalcError("division by zero", code="div0")
     if den < 0:
         if num == LIMIT_MIN or den == LIMIT_MIN:
-            raise CalcError("overflow")
+            raise CalcError("overflow", code="overflow")
         num, den = -num, -den
     if num == 0:
         return 0, 1
@@ -40,7 +44,7 @@ def _norm(num: int, den: int) -> tuple[int, int]:
     den //= g
     _check_i64(num)
     if den > MAX_DEN:
-        raise CalcError("denominator overflow")
+        raise CalcError("denominator overflow", code="overflow")
     return num, den
 
 
@@ -69,9 +73,9 @@ def _rat_mul(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int]:
 def _rat_div(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int]:
     bn, bd = b
     if bn == 0:
-        raise CalcError("division by zero")
+        raise CalcError("division by zero", code="div0")
     if bn == LIMIT_MIN:
-        raise CalcError("overflow")
+        raise CalcError("overflow", code="overflow")
     if bn < 0:
         return _rat_mul(a, (-bd, -bn))
     return _rat_mul(a, (bd, bn))

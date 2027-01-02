@@ -14,7 +14,7 @@ from tokenizers import Tokenizer
 
 from quip.config import QuipConfig
 from quip.model import build_model, set_qat_enabled
-from quip.tools import SPECIALS, Call, execute_call, parse_call, tool_args_grounded
+from quip.tools import SPECIALS, Call, execute_call, parse_call, tool_args_grounded, tool_error_for
 
 _PAD, _BOS, _END, _USER, _ASST, _TOOL, _RES = range(len(SPECIALS))
 
@@ -155,7 +155,7 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
                 call, now=now, on_timer=on_timer, on_cancel_timer=on_cancel_timer
             )
         else:
-            result = "error"
+            result = tool_error_for(call.name if call else None)
         history.append(_RES)
         history.extend(tok.encode(result).ids)
         history.append(_ASST)
@@ -176,7 +176,7 @@ def run_suite(model: torch.nn.Module, tok: Tokenizer, cfg: QuipConfig,
         call, result, reply = run_turn(model, tok, [], prompt, max_seq=cfg.max_seq_len,
                                        temp=0.0, device=device, now=fixed_now)
         ok = (call == expected)
-        if ok and result is not None and result != "error":
+        if ok and result is not None and not result.startswith("error"):
             ok = result in reply
         passed += int(ok)
         tag = "PASS" if ok else "FAIL"
@@ -206,9 +206,10 @@ def run_suite(model: torch.nn.Module, tok: Tokenizer, cfg: QuipConfig,
                                            temp=0.0, device=device, now=fixed_now,
                                            on_timer=_add_timer, on_cancel_timer=_cancel_timer,
                                            prev_result=last_calc)
-            last_calc = result if (call and call.name == "calc" and result and result != "error") else None
+            if call is not None:
+                last_calc = result if (call.name == "calc" and result and not result.startswith("error")) else None
             ok = (call == expected)
-            if ok and result is not None and result != "error":
+            if ok and result is not None and not result.startswith("error"):
                 ok = result in reply
             passed += int(ok)
             tag = "PASS" if ok else "FAIL"
@@ -278,7 +279,8 @@ def main() -> None:
             call, res, reply = run_turn(model, tok, history, line, max_seq=cfg.max_seq_len,
                                         temp=args.temp, device=device, on_timer=schedule_timer,
                                         on_cancel_timer=cancel_timer, prev_result=last_calc)
-            last_calc = res if (call and call.name == "calc" and res and res != "error") else None
+            if call is not None:
+                last_calc = res if (call.name == "calc" and res and not res.startswith("error")) else None
             if call:
                 print(f"[tool: {call.name}({call.arg}) -> {res}]")
             print(f"Quip: {reply}")
