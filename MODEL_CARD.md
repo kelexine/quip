@@ -177,7 +177,7 @@ Quip: Not my department. Ask me for a sum or the time.
 ## Training Details
 
 - **Pretraining (`v0.6.0`):** `25,000` steps (`batch_size = 128`, `seq_len = 256`) on `800,000` [SODA](https://huggingface.co/datasets/allenai/soda) dialogues + `200,000` repeat-capped (`MAX_PROMPT_REPEATS = 20`) expanded OOD synthetic tool/chat conversations + `4,000` curated exchanges (`curated_repeat = 2`), with the `1,536`-token BPE tokenizer trained on this mix (`122.9M` train tokens), using `HybridMuonAdamW` with MXFP4 W4A8 QAT enabled after `2,500` float warmup steps (`~198k tok/s` on Kaggle `T4 x2` DDP, `0` skipped steps).
-- **Fine-tuning (SFT, `v0.6.0`):** `5,000` steps (best val `0.1724` at step `5,000`; `17.6M` train tokens) with assistant-only loss masking (`ignore_index = -100` on user prompts and tool results) on `200,000` synthetic conversations + `4,000` curated exchanges (`curated_repeat = 5`, `SFT_SODA = 0`) with MXFP4 QAT active from step 0 (`lr = 5e-4`, `muon_lr = 2e-3`, `warmup = 150`). *(Note: `main` now ships `8,977` cleaned curated rows with `CURATED_REPEAT = 3` for the next training run.)*
+- **Fine-tuning (SFT, `v0.6.0`):** `5,000` steps (best val `0.1724` at step `5,000`; `17.6M` train tokens) with assistant-only loss masking (`ignore_index = -100` on user prompts and tool results) on `200,000` synthetic conversations + `4,000` curated exchanges (`curated_repeat = 5`, `SFT_SODA = 0`) with MXFP4 QAT active from step 0 (`lr = 5e-4`, `muon_lr = 2e-3`, `warmup = 150`). *(Note: `main` now ships `20,096` cleaned curated rows + `5,000` pretrain math rows with `CURATED_REPEAT = 2` and Dory2.0 4-loop / `1,036,336` params for the next training run.)*
 - **Hardware:** Kaggle `T4 x2` DDP (`fp16` AMP + `torch.compile`, `1h 55m` end-to-end).
 
 ---
@@ -235,15 +235,15 @@ Supported tools:
 - `time` — local 12-hour `h:MM AM/PM` wall clock (e.g. `2:30 PM`, `12:05 AM`)
 - `timer <N><s|m|h>` — duration in seconds returned to the model, including compound two-unit forms such as `1h30m` (hookable to host schedulers / Android `AlarmManager`)
 - `cancel_timer [all|<dur>]` — cancels all active timers (`all`) or timers matching `<dur>` (e.g. `5m`, `1h30m`) and returns the number canceled (`"0"`, `"1"`, `"2"`, ...)
-- **Engine-side grounding guard:** Native Rust, C11, Blood, and PyTorch chat drivers verify every numeric literal and duration unit in `calc`/`timer`/`cancel_timer` tool calls against the user's message, previous tool result, or known word-number phrases, rejecting truncated/hallucinated arguments as `"error"` before execution.
+- **Protocol validation & input normalization (`main`):** Native Rust, C11, Blood, and PyTorch chat drivers normalize Unicode math operators/quotes and thousands-grouped numbers, escape `<|` control tokens against prompt injection, and validate tool syntax and numeric bounds (returning typed errors: `error:calc`, `error:div0`, `error:overflow`, `error:timer`, `error:cancel_timer`, `error:tool`). Parsed tool calls execute directly without a runtime grounding guard (`tool_args_grounded` is retained only as an offline dataset validator); earlier `v0.6.0` evaluations used the legacy runtime grounding guard.
 
 ---
 
 ## Limitations & Intended Use
 
 - **Scope:** Designed for deterministic local tool routing (`calc`, `time`, `timer`, `cancel_timer`) and brief banter on constrained hardware—not general factual knowledge, coding, or long-form reasoning.
-- **Known `v0.6.0` weight edge cases:** Unicode math operators (`×`, `÷`) are not in the ASCII training alphabet; multistep word problems (`0/6`), verbal two-step chains (`0/60`), distractor-separated multi-turn follow-ups (`0/30`), and some unseen timer-negation verbs (`25/45`) remain open headroom for the next dataset/model iteration. `v0.6.0` resolved `v0.5.0`'s hyphenated `N-second timer` and `whats the tim` misses.
-- **Out-of-distribution phrasing:** The held-out probe above shows compound/two-step word problems, percentages, scale words, and some multi-turn follow-ups still misroute or return a confident wrong tool call; the engine grounding guard validates numeric literals and timer units against the prompt, but not operator semantics or multi-step intent.
+- **Known `v0.6.0` weight edge cases:** Unicode math operators (`×`, `÷`) are not in the ASCII training alphabet (normalized to ASCII on `main`); multistep word problems (`0/6`), verbal two-step chains (`0/60`), distractor-separated multi-turn follow-ups (`0/30`), and some unseen timer-negation verbs (`25/45`) remain open headroom for the next dataset/model iteration. `v0.6.0` resolved `v0.5.0`'s hyphenated `N-second timer` and `whats the tim` misses.
+- **Out-of-distribution phrasing:** The held-out probe above shows compound/two-step word problems, percentages, scale words, and some multi-turn follow-ups can still misroute or emit wrong tool arguments; engines enforce tool syntax, calculator overflow/div-by-zero bounds, and `<|` injection safety while relying on richer training data rather than harness heuristics for semantic boundaries.
 - **ASCII focus:** The 1,536-token BPE vocabulary is English/ASCII-oriented; non-ASCII text may drop bytes in the compact native tokenizer.
 - **Short context:** Fixed `256`-token context window in published `v0.6.0` weights (raised to `512` tokens on `main`); the native chat session automatically resets context when headroom runs low.
 

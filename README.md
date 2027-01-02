@@ -1,7 +1,7 @@
 <!-- Author: kelexine <https://github.com/kelexine> -->
 # Quip-1M
 
-A ~1M-parameter (`1,008,116` params, `~571 KiB` packed MXFP4+FP16+BPE) sarcastic tool-calling language model with standalone Rust, C11, and Blood inference engines.
+A ~1M-parameter (`1,036,336` params / `~626 KiB` on `main` Dory2.0 4-loop; `1,008,116` params / `~571 KiB` on `v0.6.0`, packed MXFP4+FP16+BPE) sarcastic tool-calling language model with standalone Rust, C11, and Blood inference engines.
 
 ## What is this?
 
@@ -9,12 +9,12 @@ Quip-1M is an edge-sized conversational model (`calc`, `time`, `timer`, and `can
 
 ## Features
 
-- **Compact W4A8 footprint:** `1,008,116` parameters packed as MXFP4 (E2M1 + E8M0 block-32) weights, FP16 adapters/norms, and an embedded byte-level BPE tokenizer (`~571 KiB` total, `658 KiB` runtime state).
-- **Built-in tool calling & safety:** Pure 64-bit exact-rational calculator (operator precedence, parentheses, unary negation, decimal literals, overflow checks, 4-decimal rounding, 32-bit ARM safe), 12-hour local wall-clock `time` (`h:MM AM/PM`), `s`/`m`/`h` and compound `timer` hooks, `cancel_timer [all|<dur>]` timer-cancellation hooks returning the count canceled, and an engine-side number-and-unit grounding guard that rejects ungrounded/truncated tool arguments before execution.
+- **Compact W4A8 footprint:** `1,036,336` parameters on `main` (Dory2.0 4-loop `.qbin` v2, `~626 KiB` packed, `2,334 KiB` state at `max_seq_len = 512`; `v0.6.0` 2-loop `.qbin` v1: `1,008,116` params, `~571 KiB` packed, `658 KiB` state at `256`) packed as MXFP4 (E2M1 + E8M0 block-32) weights, FP16 adapters/norms, and an embedded byte-level BPE tokenizer.
+- **Built-in tool calling & safety:** Pure 64-bit exact-rational calculator (operator precedence, parentheses, unary negation, decimal literals, overflow checks, 4-decimal rounding, 32-bit ARM safe), 12-hour local wall-clock `time` (`h:MM AM/PM`), `s`/`m`/`h` and compound `timer` hooks, `cancel_timer [all|<dur>]` timer-cancellation hooks returning the count canceled, typed protocol errors (`error:calc`, `error:div0`, `error:overflow`, `error:timer`, `error:cancel_timer`, `error:tool`), input normalization (Unicode math operators/quotes and thousands commas), and `<|` control-token escaping against prompt injection (tool boundaries are learned directly from training data without a runtime grounding guard).
 - **Native Rust engine (`rust_engine/`):** Standalone pure-Rust crate (`rlib`, `cdylib`, `staticlib`, and `quip` CLI) with AVX2+FMA, AArch64 NEON, scalar fallback, and a panic-safe C-ABI ([`rust_engine/include/quip_ffi.h`](rust_engine/include/quip_ffi.h)).
 - **Native C11 engine (`c_engine/`):** Zero-dependency C11 static library (`libquip.a`, [`c_engine/quip_chat.h`](c_engine/quip_chat.h)) and CLI runner with AVX2, NEON, and 32-bit ARM support.
 - **Native Blood engine (`blood_engine/`):** Standalone native Blood implementation ([`blood_engine/package.blood`](blood_engine/package.blood)) with portable SIMD W4A8 MXFP4 kernels and matching CLI flags.
-- **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora (1–10 digit, scale-word, & decimal calc operands, nested/chained multi-op parens, `cancel_timer` single/multi-turn flows, hard negatives, repeat-capped prompts, typos, abbreviations) and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (17,596 validated exchanges) and [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0).
+- **Curated & synthetic data pipeline:** Generates synthetic tool/chat corpora (1–10 digit, scale-word, & decimal calc operands, nested/chained multi-op parens, `cancel_timer` single/multi-turn flows, hard negatives, repeat-capped prompts, typos, abbreviations) and combines them with [`curated/quip_curated.jsonl`](curated/quip_curated.jsonl) (20,096 validated exchanges) and [SODA](https://huggingface.co/datasets/allenai/soda) (CC BY 4.0).
 - **v0.6.0 evaluation:** `24/24 (100%)` on the 22 single-turn + 2 multi-turn eval suite; `100.0%` exact `calc` args on 2–8 digits (`672/672`, `99.6%` overall across 1–8d) and `100.0%` exact `timer` args (`96/96`) on `quipbench sweep`; zero-overlap `benchmarks/quip-bench` baselines: `89%` route / `74%` e2e (`38` safe, `32` WRONG) across the expanded `278`-turn `heldout` suite (`calc_9d_10d` `85%`, `timer` `100%`, `abstain_*` `92%`) and `65.9%` ok (`947/1,438`, `250` safe, `241` WRONG) across the expanded `1,438`-case adversarial `stress` suite (`68.0%` on the original `1,198`-case suite, up from `57.8%` in `v0.5.0`).
 
 ## Installation
@@ -97,11 +97,11 @@ PYTHONPATH=benchmarks/quip-bench python3 -m quipbench throughput -m quip-1m.qbin
 
 ## Architecture
 
-- **Backbone:** Hybrid looped transformer (`4 KDA + 2 GQA`, looped passes with AttnRes depth attention and mHC residual stream mixing), factorized tied MXFP4 embeddings, and `HybridMuonAdamW` + BF16/FP16 AMP + MXFP4 QAT training.
+- **Backbone:** Hybrid looped transformer (`4 KDA + 2 GQA`, 4 loops = 24 effective layers on `main` with Dory2.0 adaptive-loop entry/exit gating and `-L <1..K>` depth override; AttnRes depth attention and mHC residual stream mixing), factorized tied MXFP4 embeddings, and `HybridMuonAdamW` + BF16/FP16 AMP + MXFP4 QAT training.
 - **Kernels:** Unpacks FP16 adapters/norms to FP32 at load, stores GQA KV caches head-major in contiguous FP32, and executes W4A8 MXFP4 matvecs and DeltaNet recurrences with AVX2+FMA (4-row fused kernel in Rust), AArch64 NEON, or portable scalar fallback.
 - **Repository layout:**
   - `quip/` — PyTorch training, data generation, evaluation, and `.qbin` exporter (`quip/model/vendor/` from USTM-1).
-  - `curated/` — Curated JSONL dialogue and tool-calling examples (`quip_curated.jsonl`, 17,596 rows, expanded via `python -m quip.data.curated_expand`) plus pretrain-only basic math reasoning (`pretrain_math.jsonl`, 5,000 rows).
+  - `curated/` — Curated JSONL dialogue and tool-calling examples (`quip_curated.jsonl`, 20,096 rows, expanded via `python -m quip.data.curated_expand`) plus pretrain-only basic math reasoning (`pretrain_math.jsonl`, 5,000 rows).
   - `rust_engine/` — Standalone Rust inference crate, C-ABI facade, and CLI.
   - `c_engine/` — Standalone C11 inference library and CLI.
   - `blood_engine/` — Standalone native Blood inference engine and CLI.
@@ -111,10 +111,11 @@ PYTHONPATH=benchmarks/quip-bench python3 -m quipbench throughput -m quip-1m.qbin
 
 ## Contributing
 
-Run the Python, Rust, and C11 test suites before opening a PR:
+Run the Python, `quip-bench`, Rust, and C11 test suites before opening a PR:
 
 ```bash
 python -m pytest
+PYTHONPATH=benchmarks/quip-bench python -m unittest discover -s benchmarks/quip-bench/tests
 (cd rust_engine && cargo clippy --all-targets -- -D warnings && cargo test --release)
 (cd c_engine && make test)
 ```
