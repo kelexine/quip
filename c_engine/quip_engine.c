@@ -74,6 +74,12 @@ static inline float fast_silu(float x) {
     return x * fast_sigmoid(x);
 }
 
+static inline float fast_softplus(float x) {
+    if (x >  20.0f) return x;
+    if (x < -20.0f) return expf(x);
+    return log1pf(expf(x));
+}
+
 static uint32_t xorshift32(uint32_t *state) {
     uint32_t x = *state;
     x ^= x << 13;
@@ -514,9 +520,11 @@ static void compute_layout(QuipModel *m, uint64_t *out_blks, uint64_t *out_fp16)
     blk += ((uint64_t)h->d_model * h->d_emb) >> 5;
 
     uint64_t fp16 = 0;
+    int gqa_unique = 0;
     for (uint32_t i = 0; i < h->n_unique_layers; i++) {
         QuipLayerLayout *l = &m->layers[i];
         l->is_kda = (int)((h->kda_mask >> i) & 1u);
+        l->gqa_unique_slot = l->is_kda ? -1 : gqa_unique++;
         l->wq_blk = (size_t)blk; blk += ((uint64_t)h->d_model * h->d_model) >> 5;
         l->wk_blk = (size_t)blk; blk += ((uint64_t)h->d_kv    * h->d_model) >> 5;
         l->wv_blk = (size_t)blk; blk += ((uint64_t)h->d_kv    * h->d_model) >> 5;
@@ -561,6 +569,22 @@ static void compute_layout(QuipModel *m, uint64_t *out_blks, uint64_t *out_fp16)
     m->final_norm_off = (size_t)fp16;
     fp16 += h->d_model;
 
+    if (h->version == QUIP_VERSION_V2) {
+        uint64_t K = h->n_loops;
+        uint64_t n_slots = (K * (K + 1ull)) / 2ull;
+        uint64_t n_entry = (K * (K - 1ull)) / 2ull;
+        uint64_t d = h->d_model;
+        m->adaptive.gate_w_off      = (size_t)fp16; fp16 += d * d;
+        m->adaptive.gate_b_off      = (size_t)fp16; fp16 += d;
+        m->adaptive.gamma_off       = (size_t)fp16; fp16 += d;
+        m->adaptive.entry_scale_off = (size_t)fp16; fp16 += n_entry * d;
+        m->adaptive.entry_shift_off = (size_t)fp16; fp16 += n_entry * d;
+        m->adaptive.entry_hin_off   = (size_t)fp16; fp16 += n_entry * d;
+        m->adaptive.exit_gate_off   = (size_t)fp16; fp16 += n_slots * d;
+        m->adaptive.final_scale_off = (size_t)fp16; fp16 += K * d;
+        m->adaptive.final_shift_off = (size_t)fp16; fp16 += K * d;
+    }
+
     *out_blks = blk;
     *out_fp16 = fp16;
 }
@@ -576,12 +600,13 @@ int quip_load(QuipModel *m, const char *path) {
         fclose(f);
         return -2;
     }
-    if (raw[0] != QUIP_MAGIC || raw[1] != QUIP_VERSION) {
+    if (raw[0] != QUIP_MAGIC || (raw[1] != QUIP_VERSION && raw[1] != QUIP_VERSION_V2)) {
         fclose(f);
         return -3;
     }
 
     QuipHeader *h = &m->h;
+    h->version          = raw[1];
     h->vocab_size       = raw[2];
     h->d_emb            = raw[3];
     h->d_model          = raw[4];
@@ -620,9 +645,14 @@ int quip_load(QuipModel *m, const char *path) {
     h->n_eff_layers = h->n_unique_layers * h->n_loops;
     h->n_kda_eff    = 0;
     h->n_gqa_eff    = 0;
+    h->n_gqa_unique = 0;
     for (uint32_t i = 0; i < h->n_unique_layers; i++) {
-        if ((kda_mask >> i) & 1u) h->n_kda_eff += h->n_loops;
-        else                      h->n_gqa_eff += h->n_loops;
+        if ((kda_mask >> i) & 1u) {
+            h->n_kda_eff += h->n_loops;
+        } else {
+            h->n_gqa_eff += h->n_loops;
+            h->n_gqa_unique += 1u;
+        }
     }
 
     m->layers = calloc(h->n_unique_layers, sizeof(QuipLayerLayout));
@@ -715,19 +745,26 @@ void quip_free(QuipModel *m) {
     memset(m, 0, sizeof(*m));
 }
 
-int quip_state_init(QuipState *st, const QuipModel *m, int max_seq, uint32_t seed) {
+int quip_state_init_ex(QuipState *st, const QuipModel *m, int max_seq, uint32_t seed,
+                       int n_loops_run, int last_loop_kv) {
     memset(st, 0, sizeof(*st));
     const QuipHeader *h = &m->h;
     if (max_seq <= 0 || (uint32_t)max_seq > h->max_seq_len) max_seq = (int)h->max_seq_len;
+    if (n_loops_run <= 0) n_loops_run = (int)h->n_loops;
+    if ((uint32_t)n_loops_run > h->n_loops) return -2;
+
     st->m = m;
     st->max_seq = max_seq;
+    st->n_loops_run = n_loops_run;
+    st->last_loop_kv = last_loop_kv ? 1 : 0;
+    st->gqa_slots = st->last_loop_kv ? h->n_gqa_unique : h->n_gqa_eff;
 
     size_t max_dim = h->d_ff > h->d_model ? h->d_ff : h->d_model;
     if (h->d_emb > max_dim) max_dim = h->d_emb;
 
     size_t kda_s_n = (size_t)h->n_kda_eff * h->n_q_heads * h->d_head * h->d_head;
     size_t kda_c_n = (size_t)h->n_kda_eff * 3u * h->d_model;
-    size_t gqa_n   = (size_t)h->n_gqa_eff * h->n_kv_heads * (size_t)max_seq * h->d_head;
+    size_t gqa_n   = (size_t)st->gqa_slots * h->n_kv_heads * (size_t)max_seq * h->d_head;
 
     st->kda_s         = calloc(kda_s_n ? kda_s_n : 1, sizeof(float));
     st->kda_conv      = calloc(kda_c_n ? kda_c_n : 1, sizeof(float));
@@ -741,6 +778,11 @@ int quip_state_init(QuipState *st, const QuipModel *m, int max_seq, uint32_t see
     st->h_mid         = calloc(h->d_model, sizeof(float));
     st->h_norm        = calloc(h->d_model, sizeof(float));
     st->h_conv        = calloc(h->d_model, sizeof(float));
+    st->h_in_emb      = calloc(h->d_model, sizeof(float));
+    st->s0_prev       = calloc(h->d_model, sizeof(float));
+    st->s1_prev       = calloc(h->d_model, sizeof(float));
+    st->s_tilde       = calloc(h->d_model, sizeof(float));
+    st->loop_beta     = calloc(h->d_model, sizeof(float));
     st->q             = calloc(h->d_model, sizeof(float));
     st->k             = calloc(h->d_kv, sizeof(float));
     st->v             = calloc(h->d_kv, sizeof(float));
@@ -760,6 +802,7 @@ int quip_state_init(QuipState *st, const QuipModel *m, int max_seq, uint32_t see
 
     if (!st->kda_s || !st->kda_conv || !st->gqa_k || !st->gqa_v || !st->logits || !st->s0 ||
         !st->s1 || !st->history || !st->h_in || !st->h_mid || !st->h_norm || !st->h_conv ||
+        !st->h_in_emb || !st->s0_prev || !st->s1_prev || !st->s_tilde || !st->loop_beta ||
         !st->q || !st->k || !st->v || !st->abg || !st->attn_out || !st->ffn_g || !st->ffn_u ||
         !st->ffn_out || !st->attn_scores || !st->ar_scores || !st->kda_pred || !st->kda_delta ||
         !st->h_emb || !st->sample_logits || !st->xq || !st->sample_seen) {
@@ -770,13 +813,17 @@ int quip_state_init(QuipState *st, const QuipModel *m, int max_seq, uint32_t see
     return 0;
 }
 
+int quip_state_init(QuipState *st, const QuipModel *m, int max_seq, uint32_t seed) {
+    return quip_state_init_ex(st, m, max_seq, seed, (int)m->h.n_loops, 0);
+}
+
 void quip_state_reset(QuipState *st, uint32_t seed) {
     const QuipHeader *h = &st->m->h;
     st->pos = 0;
     st->rng_state = seed ? seed : 0x12345678u;
     size_t kda_s_n = (size_t)h->n_kda_eff * h->n_q_heads * h->d_head * h->d_head;
     size_t kda_c_n = (size_t)h->n_kda_eff * 3u * h->d_model;
-    size_t gqa_n   = (size_t)h->n_gqa_eff * h->n_kv_heads * (size_t)st->max_seq * h->d_head;
+    size_t gqa_n   = (size_t)st->gqa_slots * h->n_kv_heads * (size_t)st->max_seq * h->d_head;
     if (kda_s_n) memset(st->kda_s, 0, kda_s_n * sizeof(float));
     if (kda_c_n) memset(st->kda_conv, 0, kda_c_n * sizeof(float));
     if (gqa_n) {
@@ -799,6 +846,11 @@ void quip_state_free(QuipState *st) {
     free(st->h_mid);
     free(st->h_norm);
     free(st->h_conv);
+    free(st->h_in_emb);
+    free(st->s0_prev);
+    free(st->s1_prev);
+    free(st->s_tilde);
+    free(st->loop_beta);
     free(st->q);
     free(st->k);
     free(st->v);
@@ -822,7 +874,7 @@ size_t quip_state_bytes(const QuipState *st) {
     const QuipHeader *h = &st->m->h;
     size_t kda_s = (size_t)h->n_kda_eff * h->n_q_heads * h->d_head * h->d_head * sizeof(float);
     size_t kda_c = (size_t)h->n_kda_eff * 3u * h->d_model * sizeof(float);
-    size_t gqa   = 2u * (size_t)h->n_gqa_eff * h->n_kv_heads * (size_t)st->max_seq * h->d_head * sizeof(float);
+    size_t gqa   = 2u * (size_t)st->gqa_slots * h->n_kv_heads * (size_t)st->max_seq * h->d_head * sizeof(float);
     size_t logs  = (size_t)h->vocab_size * sizeof(float);
     return kda_s + kda_c + gqa + logs;
 }
@@ -859,6 +911,11 @@ void quip_step(QuipState *st, int tok_id) {
         }
     }
     mxfp4_matvec(m, st->xq, st->s0, st->h_emb, m->emb_proj_blk, d_model, d_emb);
+    const int adaptive = (h->version == QUIP_VERSION_V2);
+    const uint32_t n_loops_run = (uint32_t)st->n_loops_run;
+    if (adaptive) {
+        memcpy(st->h_in_emb, st->s0, (size_t)d_model * sizeof(float));
+    }
     memcpy(st->s1, st->s0, (size_t)d_model * sizeof(float));
     memcpy(st->history, st->s0, (size_t)d_model * sizeof(float));
 
@@ -867,7 +924,7 @@ void quip_step(QuipState *st, int tok_id) {
     if (kv_pos >= st->max_seq) {
         size_t head_stride = (size_t)st->max_seq * (size_t)d_head;
         size_t shift_bytes = (size_t)(st->max_seq - 1) * (size_t)d_head * sizeof(float);
-        for (uint32_t g = 0; g < h->n_gqa_eff; g++) {
+        for (uint32_t g = 0; g < st->gqa_slots; g++) {
             for (int kh = 0; kh < n_kv; kh++) {
                 size_t base = ((size_t)g * (size_t)n_kv + (size_t)kh) * head_stride;
                 memmove(st->gqa_k + base, st->gqa_k + base + d_head, shift_bytes);
@@ -879,205 +936,263 @@ void quip_step(QuipState *st, int tok_id) {
     }
 
     /* 2. Looped passes */
-    for (uint32_t p = 0; p < h->n_eff_layers; p++) {
-        const QuipPassLayout  *pl = &m->passes[p];
-        const QuipLayerLayout *ll = &m->layers[p % h->n_unique_layers];
-
-        /* mHC doubly-stochastic stream mixing */
-        float mp = fast_sigmoid(fp[pl->mhc_p_off]);
-        float qmp = 1.0f - mp;
-        float w0 = fp[pl->mhc_in_off];
-        float w1 = fp[pl->mhc_in_off + 1];
-        float wm = w0 > w1 ? w0 : w1;
-        float e0 = expf(w0 - wm), e1 = expf(w1 - wm);
-        float inv_e = 1.0f / (e0 + e1);
-        float wi0 = e0 * inv_e, wi1 = e1 * inv_e;
-
-        for (int i = 0; i < d_model; i++) {
-            float ns0 = mp * st->s0[i] + qmp * st->s1[i];
-            float ns1 = qmp * st->s0[i] + mp * st->s1[i];
-            st->s0[i] = ns0;
-            st->s1[i] = ns1;
-            st->h_in[i] = 0.5f * (wi0 * ns0 + wi1 * ns1);
-        }
-
-        /* AttnRes depth history attention (SIMD dot + axpy) */
-        const float *arq = fp + pl->attn_res_q_off;
-        float max_s = -1e30f;
-        float *scs = st->ar_scores;
-        for (int k = 0; k < hist_len; k++) {
-            const float *hk = st->history + (size_t)k * (size_t)d_model;
-            float s = dot_f32(hk, arq, d_model) * inv_sqrt_d;
-            scs[k] = s;
-            if (s > max_s) max_s = s;
-        }
-        float sum_e = 0.0f;
-        for (int k = 0; k < hist_len; k++) {
-            scs[k] = expf(scs[k] - max_s);
-            sum_e += scs[k];
-        }
-        float half_inv_se = 0.5f / sum_e;
-        for (int k = 0; k < hist_len; k++) {
-            axpy_f32(st->h_in, st->history + (size_t)k * (size_t)d_model,
-                     scs[k] * half_inv_se, d_model);
-        }
-        if (pl->loop_bias_off != SIZE_MAX) {
-            const float *lb = fp + pl->loop_bias_off;
-            for (int i = 0; i < d_model; i++) st->h_in[i] += lb[i];
-        }
-
-        rmsnorm_fp32(m, st->h_norm, st->h_in, pl->norm1_off, d_model);
-
-        if (ll->is_kda) {
-            const float *cw0 = fp + ll->extra_fp16_off;
-            const float *cw1 = cw0 + d_model;
-            const float *cw2 = cw1 + d_model;
-            const float *cw3 = cw2 + d_model;
-            const float *cb  = cw3 + d_model;
-            size_t abg_w = ll->extra_fp16_off + (size_t)5 * (size_t)d_model;
-            size_t abg_b = abg_w + (size_t)(3 * n_q * d_model);
-
-            float *c1 = st->kda_conv + (size_t)pl->kda_slot * 3u * (size_t)d_model;
-            float *c2 = c1 + d_model;
-            float *c3 = c2 + d_model;
+    for (uint32_t loop_idx = 0; loop_idx < n_loops_run; loop_idx++) {
+        if (adaptive) {
+            memcpy(st->s0_prev, st->s0, (size_t)d_model * sizeof(float));
+            memcpy(st->s1_prev, st->s1, (size_t)d_model * sizeof(float));
             for (int i = 0; i < d_model; i++) {
-                float v0 = st->h_norm[i];
-                float acc = cw0[i] * v0 + cw1[i] * c1[i] + cw2[i] * c2[i] + cw3[i] * c3[i] + cb[i];
-                st->h_conv[i] = fast_silu(acc);
-                c3[i] = c2[i];
-                c2[i] = c1[i];
-                c1[i] = v0;
+                st->s_tilde[i] = 0.5f * (st->s0_prev[i] + st->s1_prev[i]) + st->h_in_emb[i];
             }
-
-            mxfp4_matvec(m, st->xq, st->q, st->h_conv, ll->wq_blk, d_model, d_model);
-            mxfp4_matvec(m, st->xq, st->k, st->h_conv, ll->wk_blk, d_kv,    d_model);
-            mxfp4_matvec(m, st->xq, st->v, st->h_norm, ll->wv_blk, d_kv,    d_model);
-            fp32_matvec_bias(m, st->abg, st->h_norm, abg_w, abg_b, 3 * n_q, d_model);
-
-            for (int qh = 0; qh < n_q; qh++) {
-                float *qh_ptr = st->q + qh * d_head;
-                rmsnorm_fp32(m, qh_ptr, qh_ptr, pl->q_norm_off, d_head);
-                l2_normalize(qh_ptr, d_head);
-            }
-            for (int kh = 0; kh < n_kv; kh++) {
-                float *kh_ptr = st->k + kh * d_head;
-                rmsnorm_fp32(m, kh_ptr, kh_ptr, pl->k_norm_off, d_head);
-                l2_normalize(kh_ptr, d_head);
-            }
-
-            /* SIMD-vectorized 1-step DeltaNet recurrence */
-            float *S_layer = st->kda_s + (size_t)pl->kda_slot * (size_t)n_q * (size_t)d_head * (size_t)d_head;
-            float *pred  = st->kda_pred;
-            float *delta = st->kda_delta;
-            for (int qh = 0; qh < n_q; qh++) {
-                int kh = qh / gqa_rep;
-                const float *qp = st->q + qh * d_head;
-                const float *kp = st->k + kh * d_head;
-                const float *vp = st->v + kh * d_head;
-                float alpha = fast_sigmoid(st->abg[qh * 3 + 0]);
-                float beta  = fast_sigmoid(st->abg[qh * 3 + 1]);
-                float gate  = fast_sigmoid(st->abg[qh * 3 + 2]);
-                float *S = S_layer + (size_t)qh * (size_t)d_head * (size_t)d_head;
-
-                memset(pred, 0, (size_t)d_head * sizeof(float));
-                for (int r = 0; r < d_head; r++) {
-                    kda_decay_pred_row(S + (size_t)r * (size_t)d_head, pred, alpha, kp[r], d_head);
+            if (loop_idx == 0) {
+                for (int i = 0; i < d_model; i++) {
+                    st->s0[i] = st->s0_prev[i] + st->h_in_emb[i];
+                    st->s1[i] = st->s1_prev[i] + st->h_in_emb[i];
                 }
-                for (int j = 0; j < d_head; j++) delta[j] = beta * (vp[j] - pred[j]);
-
-                float *out_h = st->h_mid + qh * d_head;
-                memset(out_h, 0, (size_t)d_head * sizeof(float));
-                for (int r = 0; r < d_head; r++) {
-                    kda_update_read_row(S + (size_t)r * (size_t)d_head, delta, out_h,
-                                        kp[r], qp[r], d_head);
-                }
-                for (int j = 0; j < d_head; j++) out_h[j] *= gate;
-            }
-            mxfp4_matvec(m, st->xq, st->attn_out, st->h_mid, ll->wo_blk, d_model, d_model);
-        } else {
-            /* SIMD-vectorized Gated GQA with head-major contiguous FP32 KV cache */
-            size_t gw_off = ll->extra_fp16_off;
-            size_t gb_off = gw_off + (size_t)(n_q * d_model);
-
-            mxfp4_matvec(m, st->xq, st->q, st->h_norm, ll->wq_blk, d_model, d_model);
-            mxfp4_matvec(m, st->xq, st->k, st->h_norm, ll->wk_blk, d_kv,    d_model);
-            mxfp4_matvec(m, st->xq, st->v, st->h_norm, ll->wv_blk, d_kv,    d_model);
-            fp32_matvec_bias(m, st->abg, st->h_norm, gw_off, gb_off, n_q, d_model);
-
-            for (int qh = 0; qh < n_q; qh++) {
-                float *qp = st->q + qh * d_head;
-                rmsnorm_fp32(m, qp, qp, pl->q_norm_off, d_head);
-            }
-            size_t head_stride = (size_t)st->max_seq * (size_t)d_head;
-            for (int kh = 0; kh < n_kv; kh++) {
-                float *kp = st->k + kh * d_head;
-                rmsnorm_fp32(m, kp, kp, pl->k_norm_off, d_head);
-                size_t off = ((size_t)pl->gqa_slot * (size_t)n_kv + (size_t)kh) * head_stride
-                           + (size_t)kv_pos * (size_t)d_head;
-                memcpy(st->gqa_k + off, kp, (size_t)d_head * sizeof(float));
-                memcpy(st->gqa_v + off, st->v + kh * d_head, (size_t)d_head * sizeof(float));
-            }
-
-            int seq_n = kv_pos + 1;
-            for (int qh = 0; qh < n_q; qh++) {
-                int kh = qh / gqa_rep;
-                const float *qp = st->q + qh * d_head;
-                size_t hbase = ((size_t)pl->gqa_slot * (size_t)n_kv + (size_t)kh) * head_stride;
-                const float *k_base = st->gqa_k + hbase;
-                const float *v_base = st->gqa_v + hbase;
-
-                float max_a = -1e30f;
-                for (int t = 0; t < seq_n; t++) {
-                    float sc = dot_f32(qp, k_base + (size_t)t * (size_t)d_head, d_head) * inv_sqrt_head;
-                    st->attn_scores[t] = sc;
-                    if (sc > max_a) max_a = sc;
-                }
-                float sum_a = 0.0f;
-                for (int t = 0; t < seq_n; t++) {
-                    float e = expf(st->attn_scores[t] - max_a);
-                    st->attn_scores[t] = e;
-                    sum_a += e;
-                }
-                float gate_inv_sa = fast_sigmoid(st->abg[qh]) / sum_a;
-                float *out_h = st->h_mid + qh * d_head;
-                memset(out_h, 0, (size_t)d_head * sizeof(float));
-                for (int t = 0; t < seq_n; t++) {
-                    axpy_f32(out_h, v_base + (size_t)t * (size_t)d_head,
-                             st->attn_scores[t] * gate_inv_sa, d_head);
+            } else {
+                size_t es = ((size_t)(n_loops_run - 1u) * (size_t)(n_loops_run - 2u) / 2u)
+                          + (size_t)(loop_idx - 1u);
+                float ss = dot_f32(st->s_tilde, st->s_tilde, d_model);
+                float inv = 1.0f / sqrtf(ss / (float)d_model + 1e-6f);
+                const float *escale = fp + m->adaptive.entry_scale_off + es * (size_t)d_model;
+                const float *eshift = fp + m->adaptive.entry_shift_off + es * (size_t)d_model;
+                const float *ehin   = fp + m->adaptive.entry_hin_off   + es * (size_t)d_model;
+                for (int i = 0; i < d_model; i++) {
+                    float z = (1.0f + escale[i]) * (st->s_tilde[i] * inv)
+                            + eshift[i] + ehin[i] * st->h_in_emb[i];
+                    st->s0[i] = z;
+                    st->s1[i] = z;
                 }
             }
-            mxfp4_matvec(m, st->xq, st->attn_out, st->h_mid, ll->wo_blk, d_model, d_model);
         }
 
-        for (int i = 0; i < d_model; i++) st->h_mid[i] = st->h_in[i] + st->attn_out[i];
-        rmsnorm_fp32(m, st->h_norm, st->h_mid, pl->norm2_off, d_model);
-        mxfp4_matvec(m, st->xq, st->ffn_g, st->h_norm, ll->wg_blk, d_ff, d_model);
-        mxfp4_matvec(m, st->xq, st->ffn_u, st->h_norm, ll->wu_blk, d_ff, d_model);
-        for (int i = 0; i < d_ff; i++) {
-            float g = st->ffn_g[i];
-            float u = st->ffn_u[i];
-            if (g >  6.0f) g =  6.0f;
-            if (g < -6.0f) g = -6.0f;
-            if (u >  6.0f) u =  6.0f;
-            if (u < -6.0f) u = -6.0f;
-            st->ffn_g[i] = fast_silu(g) * u;
-        }
-        mxfp4_matvec(m, st->xq, st->ffn_out, st->ffn_g, ll->wd_blk, d_model, d_ff);
+        for (uint32_t li = 0; li < h->n_unique_layers; li++) {
+            uint32_t p = loop_idx * h->n_unique_layers + li;
+            const QuipPassLayout  *pl = &m->passes[p];
+            const QuipLayerLayout *ll = &m->layers[li];
 
-        float wo0 = fast_sigmoid(fp[pl->mhc_out_off])     * 2.0f;
-        float wo1 = fast_sigmoid(fp[pl->mhc_out_off + 1]) * 2.0f;
-        float *hdst = st->history + (size_t)hist_len * (size_t)d_model;
-        for (int i = 0; i < d_model; i++) {
-            float delta_v = st->attn_out[i] + st->ffn_out[i];
-            st->s0[i] += wo0 * delta_v;
-            st->s1[i] += wo1 * delta_v;
-            hdst[i] = 0.5f * (st->s0[i] + st->s1[i]);
+            /* mHC doubly-stochastic stream mixing */
+            float mp = fast_sigmoid(fp[pl->mhc_p_off]);
+            float qmp = 1.0f - mp;
+            float w0 = fp[pl->mhc_in_off];
+            float w1 = fp[pl->mhc_in_off + 1];
+            float wm = w0 > w1 ? w0 : w1;
+            float e0 = expf(w0 - wm), e1 = expf(w1 - wm);
+            float inv_e = 1.0f / (e0 + e1);
+            float wi0 = e0 * inv_e, wi1 = e1 * inv_e;
+
+            for (int i = 0; i < d_model; i++) {
+                float ns0 = mp * st->s0[i] + qmp * st->s1[i];
+                float ns1 = qmp * st->s0[i] + mp * st->s1[i];
+                st->s0[i] = ns0;
+                st->s1[i] = ns1;
+                st->h_in[i] = 0.5f * (wi0 * ns0 + wi1 * ns1);
+            }
+
+            /* AttnRes depth history attention (SIMD dot + axpy) */
+            const float *arq = fp + pl->attn_res_q_off;
+            float max_s = -1e30f;
+            float *scs = st->ar_scores;
+            for (int k = 0; k < hist_len; k++) {
+                const float *hk = st->history + (size_t)k * (size_t)d_model;
+                float s = dot_f32(hk, arq, d_model) * inv_sqrt_d;
+                scs[k] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum_e = 0.0f;
+            for (int k = 0; k < hist_len; k++) {
+                scs[k] = expf(scs[k] - max_s);
+                sum_e += scs[k];
+            }
+            float half_inv_se = 0.5f / sum_e;
+            for (int k = 0; k < hist_len; k++) {
+                axpy_f32(st->h_in, st->history + (size_t)k * (size_t)d_model,
+                         scs[k] * half_inv_se, d_model);
+            }
+            if (pl->loop_bias_off != SIZE_MAX) {
+                const float *lb = fp + pl->loop_bias_off;
+                for (int i = 0; i < d_model; i++) st->h_in[i] += lb[i];
+            }
+
+            rmsnorm_fp32(m, st->h_norm, st->h_in, pl->norm1_off, d_model);
+
+            if (ll->is_kda) {
+                const float *cw0 = fp + ll->extra_fp16_off;
+                const float *cw1 = cw0 + d_model;
+                const float *cw2 = cw1 + d_model;
+                const float *cw3 = cw2 + d_model;
+                const float *cb  = cw3 + d_model;
+                size_t abg_w = ll->extra_fp16_off + (size_t)5 * (size_t)d_model;
+                size_t abg_b = abg_w + (size_t)(3 * n_q * d_model);
+
+                float *c1 = st->kda_conv + (size_t)pl->kda_slot * 3u * (size_t)d_model;
+                float *c2 = c1 + d_model;
+                float *c3 = c2 + d_model;
+                for (int i = 0; i < d_model; i++) {
+                    float v0 = st->h_norm[i];
+                    float acc = cw0[i] * v0 + cw1[i] * c1[i] + cw2[i] * c2[i] + cw3[i] * c3[i] + cb[i];
+                    st->h_conv[i] = fast_silu(acc);
+                    c3[i] = c2[i];
+                    c2[i] = c1[i];
+                    c1[i] = v0;
+                }
+
+                mxfp4_matvec(m, st->xq, st->q, st->h_conv, ll->wq_blk, d_model, d_model);
+                mxfp4_matvec(m, st->xq, st->k, st->h_conv, ll->wk_blk, d_kv,    d_model);
+                mxfp4_matvec(m, st->xq, st->v, st->h_norm, ll->wv_blk, d_kv,    d_model);
+                fp32_matvec_bias(m, st->abg, st->h_norm, abg_w, abg_b, 3 * n_q, d_model);
+
+                for (int qh = 0; qh < n_q; qh++) {
+                    float *qh_ptr = st->q + qh * d_head;
+                    rmsnorm_fp32(m, qh_ptr, qh_ptr, pl->q_norm_off, d_head);
+                    l2_normalize(qh_ptr, d_head);
+                }
+                for (int kh = 0; kh < n_kv; kh++) {
+                    float *kh_ptr = st->k + kh * d_head;
+                    rmsnorm_fp32(m, kh_ptr, kh_ptr, pl->k_norm_off, d_head);
+                    l2_normalize(kh_ptr, d_head);
+                }
+
+                /* SIMD-vectorized 1-step DeltaNet recurrence */
+                float *S_layer = st->kda_s + (size_t)pl->kda_slot * (size_t)n_q * (size_t)d_head * (size_t)d_head;
+                float *pred  = st->kda_pred;
+                float *delta = st->kda_delta;
+                for (int qh = 0; qh < n_q; qh++) {
+                    int kh = qh / gqa_rep;
+                    const float *qp = st->q + qh * d_head;
+                    const float *kp = st->k + kh * d_head;
+                    const float *vp = st->v + kh * d_head;
+                    float alpha = fast_sigmoid(st->abg[qh * 3 + 0]);
+                    float beta  = fast_sigmoid(st->abg[qh * 3 + 1]);
+                    float gate  = fast_sigmoid(st->abg[qh * 3 + 2]);
+                    float *S = S_layer + (size_t)qh * (size_t)d_head * (size_t)d_head;
+
+                    memset(pred, 0, (size_t)d_head * sizeof(float));
+                    for (int r = 0; r < d_head; r++) {
+                        kda_decay_pred_row(S + (size_t)r * (size_t)d_head, pred, alpha, kp[r], d_head);
+                    }
+                    for (int j = 0; j < d_head; j++) delta[j] = beta * (vp[j] - pred[j]);
+
+                    float *out_h = st->h_mid + qh * d_head;
+                    memset(out_h, 0, (size_t)d_head * sizeof(float));
+                    for (int r = 0; r < d_head; r++) {
+                        kda_update_read_row(S + (size_t)r * (size_t)d_head, delta, out_h,
+                                            kp[r], qp[r], d_head);
+                    }
+                    for (int j = 0; j < d_head; j++) out_h[j] *= gate;
+                }
+                mxfp4_matvec(m, st->xq, st->attn_out, st->h_mid, ll->wo_blk, d_model, d_model);
+            } else {
+                /* SIMD-vectorized Gated GQA with head-major contiguous FP32 KV cache */
+                size_t gw_off = ll->extra_fp16_off;
+                size_t gb_off = gw_off + (size_t)(n_q * d_model);
+                size_t gqa_slot = (size_t)(st->last_loop_kv ? ll->gqa_unique_slot : pl->gqa_slot);
+
+                mxfp4_matvec(m, st->xq, st->q, st->h_norm, ll->wq_blk, d_model, d_model);
+                mxfp4_matvec(m, st->xq, st->k, st->h_norm, ll->wk_blk, d_kv,    d_model);
+                mxfp4_matvec(m, st->xq, st->v, st->h_norm, ll->wv_blk, d_kv,    d_model);
+                fp32_matvec_bias(m, st->abg, st->h_norm, gw_off, gb_off, n_q, d_model);
+
+                for (int qh = 0; qh < n_q; qh++) {
+                    float *qp = st->q + qh * d_head;
+                    rmsnorm_fp32(m, qp, qp, pl->q_norm_off, d_head);
+                }
+                size_t head_stride = (size_t)st->max_seq * (size_t)d_head;
+                for (int kh = 0; kh < n_kv; kh++) {
+                    float *kp = st->k + kh * d_head;
+                    rmsnorm_fp32(m, kp, kp, pl->k_norm_off, d_head);
+                    size_t off = (gqa_slot * (size_t)n_kv + (size_t)kh) * head_stride
+                               + (size_t)kv_pos * (size_t)d_head;
+                    memcpy(st->gqa_k + off, kp, (size_t)d_head * sizeof(float));
+                    memcpy(st->gqa_v + off, st->v + kh * d_head, (size_t)d_head * sizeof(float));
+                }
+
+                int seq_n = kv_pos + 1;
+                for (int qh = 0; qh < n_q; qh++) {
+                    int kh = qh / gqa_rep;
+                    const float *qp = st->q + qh * d_head;
+                    size_t hbase = (gqa_slot * (size_t)n_kv + (size_t)kh) * head_stride;
+                    const float *k_base = st->gqa_k + hbase;
+                    const float *v_base = st->gqa_v + hbase;
+
+                    float max_a = -1e30f;
+                    for (int t = 0; t < seq_n; t++) {
+                        float sc = dot_f32(qp, k_base + (size_t)t * (size_t)d_head, d_head) * inv_sqrt_head;
+                        st->attn_scores[t] = sc;
+                        if (sc > max_a) max_a = sc;
+                    }
+                    float sum_a = 0.0f;
+                    for (int t = 0; t < seq_n; t++) {
+                        float e = expf(st->attn_scores[t] - max_a);
+                        st->attn_scores[t] = e;
+                        sum_a += e;
+                    }
+                    float gate_inv_sa = fast_sigmoid(st->abg[qh]) / sum_a;
+                    float *out_h = st->h_mid + qh * d_head;
+                    memset(out_h, 0, (size_t)d_head * sizeof(float));
+                    for (int t = 0; t < seq_n; t++) {
+                        axpy_f32(out_h, v_base + (size_t)t * (size_t)d_head,
+                                 st->attn_scores[t] * gate_inv_sa, d_head);
+                    }
+                }
+                mxfp4_matvec(m, st->xq, st->attn_out, st->h_mid, ll->wo_blk, d_model, d_model);
+            }
+
+            for (int i = 0; i < d_model; i++) st->h_mid[i] = st->h_in[i] + st->attn_out[i];
+            rmsnorm_fp32(m, st->h_norm, st->h_mid, pl->norm2_off, d_model);
+            mxfp4_matvec(m, st->xq, st->ffn_g, st->h_norm, ll->wg_blk, d_ff, d_model);
+            mxfp4_matvec(m, st->xq, st->ffn_u, st->h_norm, ll->wu_blk, d_ff, d_model);
+            for (int i = 0; i < d_ff; i++) {
+                float g = st->ffn_g[i];
+                float u = st->ffn_u[i];
+                if (g >  6.0f) g =  6.0f;
+                if (g < -6.0f) g = -6.0f;
+                if (u >  6.0f) u =  6.0f;
+                if (u < -6.0f) u = -6.0f;
+                st->ffn_g[i] = fast_silu(g) * u;
+            }
+            mxfp4_matvec(m, st->xq, st->ffn_out, st->ffn_g, ll->wd_blk, d_model, d_ff);
+
+            float wo0 = fast_sigmoid(fp[pl->mhc_out_off])     * 2.0f;
+            float wo1 = fast_sigmoid(fp[pl->mhc_out_off + 1]) * 2.0f;
+            float *hdst = st->history + (size_t)hist_len * (size_t)d_model;
+            for (int i = 0; i < d_model; i++) {
+                float delta_v = st->attn_out[i] + st->ffn_out[i];
+                st->s0[i] += wo0 * delta_v;
+                st->s1[i] += wo1 * delta_v;
+                hdst[i] = 0.5f * (st->s0[i] + st->s1[i]);
+            }
+            hist_len++;
         }
-        hist_len++;
+
+        if (adaptive) {
+            fp32_matvec_bias(m, st->loop_beta, st->s_tilde,
+                             m->adaptive.gate_w_off, m->adaptive.gate_b_off, d_model, d_model);
+            size_t slot = ((size_t)n_loops_run * (size_t)(n_loops_run - 1u) / 2u) + (size_t)loop_idx;
+            float pi = (loop_idx == 0) ? 1.0f : 0.0f;
+            const float *gamma = fp + m->adaptive.gamma_off;
+            const float *egate = fp + m->adaptive.exit_gate_off + slot * (size_t)d_model;
+            float *hlast = st->history + (size_t)(hist_len - 1) * (size_t)d_model;
+            for (int i = 0; i < d_model; i++) {
+                float beta_i = fast_sigmoid(st->loop_beta[i]) * fast_softplus(gamma[i]);
+                float step_i = (pi + egate[i]) * beta_i;
+                st->s0[i] = st->s0_prev[i] + step_i * (st->s0[i] - st->s0_prev[i]);
+                st->s1[i] = st->s1_prev[i] + step_i * (st->s1[i] - st->s1_prev[i]);
+                hlast[i] = 0.5f * (st->s0[i] + st->s1[i]);
+            }
+        }
     }
 
     for (int i = 0; i < d_model; i++) st->h_in[i] = 0.5f * (st->s0[i] + st->s1[i]);
     rmsnorm_fp32(m, st->h_norm, st->h_in, m->final_norm_off, d_model);
+    if (adaptive) {
+        const float *fscale = fp + m->adaptive.final_scale_off
+                            + (size_t)(n_loops_run - 1u) * (size_t)d_model;
+        const float *fshift = fp + m->adaptive.final_shift_off
+                            + (size_t)(n_loops_run - 1u) * (size_t)d_model;
+        for (int i = 0; i < d_model; i++) {
+            st->h_norm[i] = (1.0f + fscale[i]) * st->h_norm[i] + fshift[i];
+        }
+    }
     mxfp4_matvec_t(m, st->xq, st->h_emb, st->h_norm, m->emb_proj_blk, d_model, d_emb);
     mxfp4_matvec(m, st->xq, st->logits, st->h_emb, m->emb_blk, (int)h->vocab_size, d_emb);
     st->pos++;

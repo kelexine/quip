@@ -60,6 +60,8 @@ static int usage(const char *prog, int code) {
         "  -r PENALTY    repetition penalty 1-2 (default 1.12)\n"
         "  -n TOKENS     max reply tokens 1-%d (default 48)\n"
         "  -s SEED       RNG seed (integer)\n"
+        "  -L LOOPS      inference loop count 1..model_loops (default model max)\n"
+        "  -K            enable last-loop KV caching (1-loop GQA KV footprint)\n"
         "  -T            disable automatic tool execution\n"
         "  -j            output metrics as JSON\n"
         "  -q            hide per-turn metrics\n"
@@ -280,11 +282,12 @@ int main(int argc, char **argv) {
     double dv;
     long long iv;
 
-    while ((opt = getopt(argc, argv, "m:p:b:t:k:r:n:s:P:Tjqh")) != -1) {
+    while ((opt = getopt(argc, argv, "m:p:b:t:k:r:n:s:L:P:KTjqh")) != -1) {
         switch (opt) {
         case 'm': model_path = optarg; break;
         case 'p': prompt = optarg; break;
         case 'P': parity_text = optarg; break;
+        case 'K': cfg.last_loop_kv = 1; break;
         case 'T': cfg.enable_tools = 0; break;
         case 'j': ctx.json_mode = 1; break;
         case 'q': ctx.quiet = 1; break;
@@ -295,6 +298,7 @@ int main(int argc, char **argv) {
         case 'r': if (!parse_double(optarg, 1.0, 2.0, &dv)) return usage(argv[0], 2); cfg.rep_penalty = (float)dv; break;
         case 'n': if (!parse_int(optarg, 1, QUIP_CHAT_MAX_NEW, &iv)) return usage(argv[0], 2); cfg.max_new = (int)iv; break;
         case 's': if (!parse_int(optarg, 0, 4294967295LL, &iv)) return usage(argv[0], 2); cfg.seed = (uint32_t)iv; break;
+        case 'L': if (!parse_int(optarg, 1, QUIP_MAX_LOOPS, &iv)) return usage(argv[0], 2); cfg.n_loops = (int)iv; break;
         default:  return usage(argv[0], 2);
         }
     }

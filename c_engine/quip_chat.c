@@ -11,7 +11,9 @@ QuipChatConfig quip_chat_default_config(uint32_t seed) {
         .rep_penalty  = 1.12f,
         .max_new      = 48,
         .enable_tools = 1,
-        .seed         = seed
+        .seed         = seed,
+        .n_loops      = 0,
+        .last_loop_kv = 0
     };
     return cfg;
 }
@@ -24,7 +26,12 @@ int quip_chat_open(QuipChat *c, const char *qbin_path, const QuipChatConfig *cfg
 
     int rc = quip_load(&c->model, qbin_path);
     if (rc != 0) return rc;
-    if (quip_state_init(&c->state, &c->model, (int)c->model.h.max_seq_len, c->cfg.seed) != 0) {
+    if (c->cfg.n_loops < 0 || (uint32_t)c->cfg.n_loops > c->model.h.n_loops) {
+        quip_free(&c->model);
+        return -101;
+    }
+    if (quip_state_init_ex(&c->state, &c->model, (int)c->model.h.max_seq_len, c->cfg.seed,
+                           c->cfg.n_loops, c->cfg.last_loop_kv) != 0) {
         quip_free(&c->model);
         return -100;
     }

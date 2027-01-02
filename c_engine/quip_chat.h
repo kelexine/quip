@@ -21,6 +21,8 @@ typedef struct {
     int max_new;
     int enable_tools;
     uint32_t seed;
+    int n_loops;      /* 0 = model default, else 1..header.n_loops */
+    int last_loop_kv; /* non-zero = Dory2.0 last-loop KV cache sharing */
 } QuipChatConfig;
 
 typedef struct {

@@ -7,6 +7,7 @@
 
 #define QUIP_MAGIC          0x50495551u /* "QUIP" LE */
 #define QUIP_VERSION        1u
+#define QUIP_VERSION_V2     2u
 
 #define QUIP_MAX_VOCAB      65536u
 #define QUIP_MAX_DIM        4096u
@@ -26,6 +27,7 @@
 #define QUIP_TOK_RES  6
 
 typedef struct {
+    uint32_t version;
     uint32_t vocab_size;
     uint32_t d_emb;
     uint32_t d_model;
@@ -46,6 +48,7 @@ typedef struct {
     uint32_t n_eff_layers;
     uint32_t n_kda_eff;
     uint32_t n_gqa_eff;
+    uint32_t n_gqa_unique;
 } QuipHeader;
 
 typedef struct {
@@ -53,7 +56,20 @@ typedef struct {
     size_t wg_blk, wu_blk, wd_blk;
     size_t extra_fp16_off;
     int is_kda;
+    int gqa_unique_slot; /* -1 if KDA */
 } QuipLayerLayout;
+
+typedef struct {
+    size_t gate_w_off;
+    size_t gate_b_off;
+    size_t gamma_off;
+    size_t entry_scale_off;
+    size_t entry_shift_off;
+    size_t entry_hin_off;
+    size_t exit_gate_off;
+    size_t final_scale_off;
+    size_t final_shift_off;
+} QuipAdaptiveLayout;
 
 typedef struct {
     size_t norm1_off, norm2_off, q_norm_off, k_norm_off;
@@ -77,6 +93,7 @@ typedef struct {
     size_t emb_blk;
     size_t emb_proj_blk;
     size_t final_norm_off;
+    QuipAdaptiveLayout adaptive;
     QuipLayerLayout *layers;
     QuipPassLayout  *passes;
 } QuipModel;
@@ -85,19 +102,23 @@ typedef struct {
     const QuipModel *m;
     int pos;
     int max_seq;
+    int n_loops_run;
+    int last_loop_kv;
+    uint32_t gqa_slots;
     uint32_t rng_state;
 
     /* Recurrent & head-major contiguous FP32 KV caches */
     float *kda_s;    /* [n_kda_eff * n_q_heads * d_head * d_head] */
     float *kda_conv; /* [n_kda_eff * 3 * d_model] */
-    float *gqa_k;    /* [n_gqa_eff * n_kv_heads * max_seq * d_head] */
-    float *gqa_v;    /* [n_gqa_eff * n_kv_heads * max_seq * d_head] */
+    float *gqa_k;    /* [gqa_slots * n_kv_heads * max_seq * d_head] */
+    float *gqa_v;    /* [gqa_slots * n_kv_heads * max_seq * d_head] */
 
     /* Output logits */
     float *logits;   /* [vocab_size] */
 
     /* Preallocated step scratch (zero heap allocations and no variable-bound stack buffers) */
     float  *s0, *s1, *history, *h_in, *h_mid, *h_norm, *h_conv;
+    float  *h_in_emb, *s0_prev, *s1_prev, *s_tilde, *loop_beta;
     float  *q, *k, *v, *abg, *attn_out, *ffn_g, *ffn_u, *ffn_out;
     float  *attn_scores, *ar_scores, *kda_pred, *kda_delta, *h_emb, *sample_logits;
     int8_t *xq;
@@ -110,6 +131,8 @@ int  quip_load(QuipModel *m, const char *path);
 void quip_free(QuipModel *m);
 
 int  quip_state_init(QuipState *st, const QuipModel *m, int max_seq, uint32_t seed);
+int  quip_state_init_ex(QuipState *st, const QuipModel *m, int max_seq, uint32_t seed,
+                        int n_loops_run, int last_loop_kv);
 void quip_state_reset(QuipState *st, uint32_t seed);
 void quip_state_free(QuipState *st);
 
