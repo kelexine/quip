@@ -11,9 +11,7 @@ use crate::metrics::{QuipSessionStats, QuipTurnStats, now_ns};
 use crate::model::{
     QUIP_TOK_ASST, QUIP_TOK_END, QUIP_TOK_RES, QUIP_TOK_TOOL, QUIP_TOK_USER, QuipModel,
 };
-use crate::tools::{
-    QuipToolKind, ToolHooks, exec_call, parse_call, tool_args_grounded, tool_error_for,
-};
+use crate::tools::{QuipToolKind, ToolHooks, exec_call, parse_call};
 
 pub const QUIP_CHAT_MAX_INPUT: usize = 256;
 pub const QUIP_CHAT_MAX_NEW: usize = 128;
@@ -111,7 +109,6 @@ pub struct QuipChat {
     pub state: QuipState,
     pub cfg: QuipChatConfig,
     pub session: QuipSessionStats,
-    pub last_tool_result: String,
 }
 
 impl QuipChat {
@@ -139,7 +136,6 @@ impl QuipChat {
             state,
             cfg,
             session: QuipSessionStats::default(),
-            last_tool_result: String::new(),
         })
     }
 
@@ -147,7 +143,6 @@ impl QuipChat {
     pub fn reset(&mut self) {
         let rng = self.state.rng_state;
         self.state.reset(rng);
-        self.last_tool_result.clear();
     }
 
     /// Execute one user turn with optional streaming callbacks, tool execution, and cancellation.
@@ -261,7 +256,7 @@ impl QuipChat {
         stats.reply_tokens += reply.len() as i32;
 
         if tool_mode && !is_stopped() {
-            self.run_tool_followup(&norm, &call_buf, max_new, cb, stop, &mut stats);
+            self.run_tool_followup(&call_buf, max_new, cb, stop, &mut stats);
         }
 
         self.session.add(&stats);
@@ -270,7 +265,6 @@ impl QuipChat {
 
     fn run_tool_followup(
         &mut self,
-        user_msg: &str,
         call_buf: &str,
         max_new: usize,
         mut cb: Option<&mut ChatCallbacks<'_>>,
@@ -281,45 +275,35 @@ impl QuipChat {
 
         let tt0 = now_ns();
         let parsed = parse_call(call_buf);
-        let prev = std::mem::take(&mut self.last_tool_result);
-        let prev_ref = (!prev.is_empty()).then_some(prev.as_str());
         let (kind, arg, result) = if let Some(call) = parsed {
-            if !tool_args_grounded(&call, user_msg, prev_ref) {
-                let err = tool_error_for(call.kind).to_string();
-                (call.kind, call.arg, err)
-            } else {
-                let res = if let Some(cbs) = cb.as_deref_mut() {
-                    let fixed_now = cbs.fixed_now;
-                    let on_timer_ref = cbs.on_timer.as_deref_mut();
-                    let on_cancel_ref = cbs.on_cancel_timer.as_deref_mut();
-                    let mut fwd_timer;
-                    let mut fwd_cancel;
-                    let mut hooks = ToolHooks {
-                        on_timer: match on_timer_ref {
-                            Some(f) => {
-                                fwd_timer = |secs: i64| f(secs);
-                                Some(&mut fwd_timer)
-                            }
-                            None => None,
-                        },
-                        on_cancel_timer: match on_cancel_ref {
-                            Some(f) => {
-                                fwd_cancel = |target: Option<i64>| f(target);
-                                Some(&mut fwd_cancel)
-                            }
-                            None => None,
-                        },
-                        fixed_now,
-                    };
-                    exec_call(&call, Some(&mut hooks))
-                } else {
-                    exec_call(&call, None)
+            let res = if let Some(cbs) = cb.as_deref_mut() {
+                let fixed_now = cbs.fixed_now;
+                let on_timer_ref = cbs.on_timer.as_deref_mut();
+                let on_cancel_ref = cbs.on_cancel_timer.as_deref_mut();
+                let mut fwd_timer;
+                let mut fwd_cancel;
+                let mut hooks = ToolHooks {
+                    on_timer: match on_timer_ref {
+                        Some(f) => {
+                            fwd_timer = |secs: i64| f(secs);
+                            Some(&mut fwd_timer)
+                        }
+                        None => None,
+                    },
+                    on_cancel_timer: match on_cancel_ref {
+                        Some(f) => {
+                            fwd_cancel = |target: Option<i64>| f(target);
+                            Some(&mut fwd_cancel)
+                        }
+                        None => None,
+                    },
+                    fixed_now,
                 };
-                if call.kind == QuipToolKind::Calc && !res.starts_with("error") {
-                    self.last_tool_result.clone_from(&res);
-                }
-                (call.kind, call.arg, res)
-            }
+                exec_call(&call, Some(&mut hooks))
+            } else {
+                exec_call(&call, None)
+            };
+            (call.kind, call.arg, res)
         } else {
             (QuipToolKind::None, String::new(), "error:tool".to_string())
         };

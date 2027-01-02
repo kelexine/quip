@@ -22,6 +22,4 @@ pub use model::{
     QUIP_MAGIC, QUIP_TOK_ASST, QUIP_TOK_BOS, QUIP_TOK_END, QUIP_TOK_PAD, QUIP_TOK_RES,
     QUIP_TOK_TOOL, QUIP_TOK_USER, QUIP_VERSION, QuipHeader, QuipModel,
 };
-pub use tools::{
-    QuipCall, QuipToolKind, ToolHooks, calc, calc_fmt, exec_call, parse_call, tool_args_grounded,
-};
+pub use tools::{QuipCall, QuipToolKind, ToolHooks, calc, calc_fmt, exec_call, parse_call};
