@@ -29,7 +29,7 @@ class CalcSeekConfig:
     d_emb: int = 32
     d_model: int = 64
     n_unique_layers: int = 4
-    n_loops: int = 2
+    n_loops: int = 4
     n_q_heads: int = 4
     n_kv_heads: int = 2
     d_ff: int = 96
@@ -526,6 +526,21 @@ class CalcSeekModel(nn.Module):
         )
         self.final_norm = RMSNorm(cfg.d_model)
 
+        # Dory2.0 adaptive-delta update (W_beta, b_beta, gamma) + zero-init per-(i, k) conditioning.
+        # All heads are zero-initialized so every k in 1..K starts as an exact 1-loop identity.
+        n_slots = cfg.n_loops * (cfg.n_loops + 1) // 2
+        n_entry = cfg.n_loops * (cfg.n_loops - 1) // 2
+        self.loop_gate = nn.Linear(cfg.d_model, cfg.d_model, bias=True)
+        nn.init.zeros_(self.loop_gate.weight)
+        nn.init.zeros_(self.loop_gate.bias)
+        self.loop_gamma = nn.Parameter(torch.zeros(cfg.d_model))
+        self.loop_entry_scale = nn.Parameter(torch.zeros(n_entry, cfg.d_model))
+        self.loop_entry_shift = nn.Parameter(torch.zeros(n_entry, cfg.d_model))
+        self.loop_entry_hin = nn.Parameter(torch.zeros(n_entry, cfg.d_model))
+        self.loop_exit_gate = nn.Parameter(torch.zeros(n_slots, cfg.d_model))
+        self.loop_final_scale = nn.Parameter(torch.zeros(cfg.n_loops, cfg.d_model))
+        self.loop_final_shift = nn.Parameter(torch.zeros(cfg.n_loops, cfg.d_model))
+
         if cfg.use_rope:
             cos, sin = precompute_rope(cfg.d_model // cfg.n_q_heads, cfg.max_seq_len)
             self.register_buffer("rope_cos", cos, persistent=False)
@@ -576,7 +591,16 @@ class CalcSeekModel(nn.Module):
             h_emb = act_int8_ste(h_emb)
         return F.linear(h_emb, w_emb)
 
-    def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None):
+    def forward(
+        self,
+        idx: torch.Tensor,
+        targets: torch.Tensor | None = None,
+        n_loops_override: int | None = None,
+    ):
+        n_loops_run = self.cfg.n_loops if n_loops_override is None else n_loops_override
+        if not 1 <= n_loops_run <= self.cfg.n_loops:
+            raise ValueError(f"n_loops_override must be in 1..{self.cfg.n_loops}, got {n_loops_run}")
+
         w_emb = self._quant_emb()  # shared by the embedding lookup and the tied LM head
         w_emb_proj = self.emb_proj.quant_weight()
         x = self._embed(idx, w_emb, w_emb_proj)
@@ -612,7 +636,23 @@ class CalcSeekModel(nn.Module):
         v_first = None
 
         pass_idx = 0
-        for _ in range(self.cfg.n_loops):
+        for loop_idx in range(n_loops_run):
+            s0_prev, s1_prev = s0, s1
+            s_prev = 0.5 * (s0_prev + s1_prev) if self.cfg.use_mhc else s0_prev
+            s_tilde = s_prev + x_f
+            if loop_idx == 0:
+                s0 = s0_prev + x_f
+                s1 = s1_prev + x_f
+            else:
+                es = (n_loops_run - 1) * (n_loops_run - 2) // 2 + (loop_idx - 1)
+                s_norm = s_tilde * torch.rsqrt(s_tilde.pow(2).mean(-1, keepdim=True) + 1e-6)
+                z_i = (
+                    (1.0 + self.loop_entry_scale[es].float()) * s_norm
+                    + self.loop_entry_shift[es].float()
+                    + self.loop_entry_hin[es].float() * x_f
+                )
+                s0, s1 = z_i, z_i
+
             for body, (attn_w, ffn_w) in zip(self.layers, layer_weights):
                 adp = self.passes[pass_idx]
                 cur_pass = pass_idx
@@ -677,10 +717,31 @@ class CalcSeekModel(nn.Module):
                 if adp.use_attn_res:
                     history.append(layer_out)
 
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                beta_i = (
+                    torch.sigmoid(
+                        F.linear(s_tilde, self.loop_gate.weight.float(), self.loop_gate.bias.float())
+                    )
+                    * F.softplus(self.loop_gamma.float())
+                )
+                slot = n_loops_run * (n_loops_run - 1) // 2 + loop_idx
+                pi_i = 1.0 if loop_idx == 0 else 0.0
+                step_i = (pi_i + self.loop_exit_gate[slot].float()) * beta_i
+                s0 = s0_prev + step_i * (s0 - s0_prev)
+                if self.cfg.use_mhc:
+                    s1 = s1_prev + step_i * (s1 - s1_prev)
+                if self.cfg.use_attn_res:
+                    history[-1] = 0.5 * (s0 + s1) if self.cfg.use_mhc else s0
+
         out = 0.5 * (s0 + s1) if self.cfg.use_mhc else s0
         if e_late is not None and self.cfg.engram_inject in ("output", "dual"):
             out = self.engram.inject_late(out, e_late)
-        logits = self._lm_head(self.final_norm(out).to(act_dtype), w_emb, w_emb_proj)
+        h_final = self.final_norm(out).float()
+        h_final = (
+            (1.0 + self.loop_final_scale[n_loops_run - 1].float()) * h_final
+            + self.loop_final_shift[n_loops_run - 1].float()
+        )
+        logits = self._lm_head(h_final.to(act_dtype), w_emb, w_emb_proj)
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))

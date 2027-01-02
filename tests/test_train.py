@@ -12,8 +12,111 @@ TINY = QuipConfig(vocab_size=64, d_emb=32, d_model=32, n_unique_layers=2, n_loop
 
 
 def test_formula_matches_torch():
-    for cfg in (QuipConfig(), TINY):
+    two_loop = QuipConfig(n_loops=2)
+    ustm = QuipConfig(vocab_size=768, d_emb=32, d_model=64, n_unique_layers=4, n_loops=2, d_ff=96)
+    for cfg in (QuipConfig(), two_loop, ustm, TINY):
         assert sum(p.numel() for p in build_model(cfg).parameters()) == cfg.num_parameters()
+
+
+def test_adaptive_loop_zero_init_identity_and_bptt():
+    """Zero-initialized Dory2.0 adaptive-loop heads must give bit-exact identical logits
+    across all k in 1..K at init, route all loop heads to AdamW (not Muon), and propagate
+    finite full-BPTT gradients to every executed parameter once non-zero."""
+    from quip.model import HybridMuonAdamW
+
+    cfg = QuipConfig(vocab_size=64, d_emb=32, d_model=32, n_unique_layers=2, n_loops=4, d_ff=32)
+    torch.manual_seed(0)
+    model = build_model(cfg)
+    model.eval()
+    x = torch.randint(0, cfg.vocab_size, (2, 32))
+
+    with torch.no_grad():
+        base_logits, _ = model(x, n_loops_override=1)
+        for k in (2, 3, 4):
+            lk, _ = model(x, n_loops_override=k)
+            assert torch.equal(lk, base_logits), f"k={k} diverged from k=1 at zero-init"
+
+    with pytest.raises(ValueError, match="n_loops_override"):
+        model(x, n_loops_override=0)
+    with pytest.raises(ValueError, match="n_loops_override"):
+        model(x, n_loops_override=5)
+
+    # All adaptive-loop parameters (loop_gate + loop_gamma/entry/exit/final) stay in AdamW
+    opt = HybridMuonAdamW(model, adam_lr=1e-3, muon_lr=5e-3, weight_decay=0.01, use_muon=True)
+    muon_ids = {id(p) for pg in opt.optimizers[1].param_groups for p in pg["params"]}
+    for name, p in model.named_parameters():
+        if name.startswith("loop_"):
+            assert id(p) not in muon_ids, f"{name} must not be routed to Muon"
+
+    # Perturb conditioning heads and verify full-BPTT gradients flow through all 4 loops
+    model.train()
+    with torch.no_grad():
+        model.loop_gate.weight.normal_(0.0, 0.05)
+        model.loop_gate.bias.normal_(0.0, 0.05)
+        model.loop_gamma.fill_(0.25)
+        model.loop_entry_scale.normal_(0.0, 0.05)
+        model.loop_entry_shift.normal_(0.0, 0.05)
+        model.loop_entry_hin.normal_(0.0, 0.05)
+        model.loop_exit_gate.normal_(0.0, 0.1)
+        model.loop_final_scale.normal_(0.0, 0.05)
+        model.loop_final_shift.normal_(0.0, 0.05)
+
+    logits4, _ = model(x, n_loops_override=4)
+    logits1, _ = model(x, n_loops_override=1)
+    assert not torch.allclose(logits4, logits1), "perturbed k=4 should differ from k=1"
+
+    logits4.float().square().mean().backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None, f"missing grad on {name}"
+        assert torch.isfinite(p.grad).all(), f"non-finite grad on {name}"
+    assert model.loop_gate.weight.grad.abs().sum() > 0
+    assert model.loop_gamma.grad.abs().sum() > 0
+    # Slots 6..9 (k=4, loop 0..3) and entry slots 3..5 (k=4, loop 1..3) must receive grads
+    assert model.loop_exit_gate.grad[6:10].abs().sum() > 0
+    assert model.loop_exit_gate.grad[:6].abs().sum() == 0
+    assert model.loop_entry_scale.grad[3:6].abs().sum() > 0
+    assert model.loop_entry_scale.grad[:3].abs().sum() == 0
+    assert model.loop_final_scale.grad[3].abs().sum() > 0
+    assert model.loop_final_scale.grad[:3].abs().sum() == 0
+
+
+def test_delayed_mixed_depth_training_and_resume(tmp_path, monkeypatch):
+    """Default delayed mixed-depth training (Phase 1 k=1, Phase 2 k in 1..K) must resume
+    bit-exact and keep unused Phase-1 conditioning rows at exact zero."""
+    import quip.train.loop as loop
+
+    cfg = QuipConfig(vocab_size=64, d_emb=32, d_model=32, n_unique_layers=2, n_loops=3, d_ff=32)
+    # Phase 1 only (steps < loop_mix_start): unused conditioning rows stay exactly zero
+    p1_args = make_args(
+        tmp_path, "p1", steps=4, qat_start=2, eval_every=4, log_every=4,
+        loop_mix_start=4, one_loop_prob=0.1,
+    )
+    assert p1_args.mixed_depth is True
+    train(p1_args, cfg)
+    p1_w = weights(tmp_path / "p1")
+    assert torch.equal(p1_w["loop_exit_gate"][1:], torch.zeros_like(p1_w["loop_exit_gate"][1:]))
+    assert torch.equal(p1_w["loop_entry_scale"], torch.zeros_like(p1_w["loop_entry_scale"]))
+    assert torch.equal(p1_w["loop_final_scale"][1:], torch.zeros_like(p1_w["loop_final_scale"][1:]))
+
+    # Full mixed-depth run vs interrupted+resumed run across Phase 1 -> Phase 2 boundary
+    md_kw = dict(
+        steps=10, qat_start=4, eval_every=5, log_every=5,
+        loop_mix_start=4, one_loop_prob=0.2,
+    )
+    train(make_args(tmp_path, "md_full", **md_kw), cfg)
+    real = loop.time.monotonic
+    clock = {"n": 0}
+
+    def fake():
+        clock["n"] += 1
+        return 0.0 if clock["n"] <= 6 else 1e9
+
+    monkeypatch.setattr(loop.time, "monotonic", fake)
+    assert train(make_args(tmp_path, "md_part", **md_kw), cfg)["step"] == 5
+    monkeypatch.setattr(loop.time, "monotonic", real)
+    assert train(make_args(tmp_path, "md_part", **md_kw), cfg)["step"] == 10
+    full, part = weights(tmp_path / "md_full"), weights(tmp_path / "md_part")
+    assert all(torch.allclose(full[k], part[k]) for k in full)
 
 
 def test_sft_mask():
@@ -325,6 +428,16 @@ def test_parallel_kda_and_cached_qat_match_sequential_reference():
             use_rope=False, max_seq_len=seq_len, kda_chunk_size=32,
         )
         m_opt = CalcSeekModel(cfg)
+        with torch.no_grad():
+            m_opt.loop_gate.weight.normal_(0.0, 0.05)
+            m_opt.loop_gate.bias.normal_(0.0, 0.05)
+            m_opt.loop_gamma.fill_(0.2)
+            m_opt.loop_entry_scale.normal_(0.0, 0.05)
+            m_opt.loop_entry_shift.normal_(0.0, 0.05)
+            m_opt.loop_entry_hin.normal_(0.0, 0.05)
+            m_opt.loop_exit_gate.normal_(0.0, 0.1)
+            m_opt.loop_final_scale.normal_(0.0, 0.05)
+            m_opt.loop_final_shift.normal_(0.0, 0.05)
         m_ref = CalcSeekModel(cfg)
         m_ref.load_state_dict(m_opt.state_dict())
         set_qat_enabled(m_opt, qat)
@@ -334,13 +447,25 @@ def test_parallel_kda_and_cached_qat_match_sequential_reference():
         logits_opt, _ = m_opt(x)
         logits_opt.float().square().mean().backward()
 
-        # Independent reference: sequential chunk loop + uncached MXFP4Linear + stacked AttnRes
+        # Independent reference: sequential chunk loop + uncached MXFP4Linear + stacked AttnRes + Dory2.0 loop update
         w_emb = m_ref._quant_emb()
         h0 = m_ref.emb_proj(F.embedding(x, w_emb)).float()
         s0, s1, history = h0, h0, [h0]
         inv_sqrt_d = 1.0 / (cfg.d_model ** 0.5)
         pass_idx = 0
-        for _ in range(cfg.n_loops):
+        k_run = cfg.n_loops
+        for loop_idx in range(k_run):
+            s0_prev, s1_prev = s0, s1
+            s_tilde = 0.5 * (s0_prev + s1_prev) + h0
+            if loop_idx == 0:
+                s0, s1 = s0_prev + h0, s1_prev + h0
+            else:
+                es = (k_run - 1) * (k_run - 2) // 2 + (loop_idx - 1)
+                s_norm = s_tilde * torch.rsqrt(s_tilde.pow(2).mean(-1, keepdim=True) + 1e-6)
+                z = ((1.0 + m_ref.loop_entry_scale[es].float()) * s_norm
+                     + m_ref.loop_entry_shift[es].float()
+                     + m_ref.loop_entry_hin[es].float() * h0)
+                s0, s1 = z, z
             for body in m_ref.layers:
                 adp = m_ref.passes[pass_idx]
                 pass_idx += 1
@@ -416,7 +541,15 @@ def test_parallel_kda_and_cached_qat_match_sequential_reference():
                 wout = torch.sigmoid(adp.mhc_out.float()) * 2.0
                 s0, s1 = s0 + wout[0] * delta, s1 + wout[1] * delta
                 history.append(0.5 * (s0 + s1))
-        logits_ref = m_ref._lm_head(m_ref.final_norm(0.5 * (s0 + s1)))
+            beta_i = torch.sigmoid(F.linear(s_tilde, m_ref.loop_gate.weight.float(), m_ref.loop_gate.bias.float())) * F.softplus(m_ref.loop_gamma.float())
+            slot = k_run * (k_run - 1) // 2 + loop_idx
+            step_i = ((1.0 if loop_idx == 0 else 0.0) + m_ref.loop_exit_gate[slot].float()) * beta_i
+            s0 = s0_prev + step_i * (s0 - s0_prev)
+            s1 = s1_prev + step_i * (s1 - s1_prev)
+            history[-1] = 0.5 * (s0 + s1)
+        h_final = m_ref.final_norm(0.5 * (s0 + s1)).float()
+        h_final = (1.0 + m_ref.loop_final_scale[k_run - 1].float()) * h_final + m_ref.loop_final_shift[k_run - 1].float()
+        logits_ref = m_ref._lm_head(h_final)
         logits_ref.float().square().mean().backward()
 
         assert torch.allclose(logits_opt, logits_ref, atol=1e-5, rtol=1e-4)

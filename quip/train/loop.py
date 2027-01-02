@@ -11,6 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -193,12 +194,21 @@ class _AmpModule(torch.nn.Module):
         self.device_type = device_type
         self.dtype = dtype
 
-    def forward(self, x: torch.Tensor, y: torch.Tensor | None = None):
+    def forward(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor | None = None,
+        n_loops: int | None = None,
+    ):
         if self.dtype is None:
-            logits, loss = self.module(x)
+            logits, loss = (
+                self.module(x) if n_loops is None else self.module(x, n_loops_override=n_loops)
+            )
         else:
             with torch.amp.autocast(device_type=self.device_type, dtype=self.dtype):
-                logits, loss = self.module(x)
+                logits, loss = (
+                    self.module(x) if n_loops is None else self.module(x, n_loops_override=n_loops)
+                )
         return (logits, loss) if y is None else _ce_loss(logits, y)
 
 
@@ -229,6 +239,10 @@ class TrainArgs:
     compile_mode: str = "default"
     ckpt_stage: Path | None = None
     fp32: bool = False
+    n_loops: int = 0
+    mixed_depth: bool = True
+    loop_mix_start: int = -1
+    one_loop_prob: float = 0.1
     init: Path | None = None
     resume_from: Path | None = None
 
@@ -241,6 +255,10 @@ class TrainArgs:
             raise ValueError(f"seq_len must be a multiple of 32, at most {max_seq}")
         if self.compile_mode not in COMPILE_MODES:
             raise ValueError(f"compile_mode must be one of {COMPILE_MODES}")
+        if self.n_loops < 0 or self.n_loops > 32:
+            raise ValueError("n_loops must be 0 (config default) or in 1..32")
+        if not 0.0 <= self.one_loop_prob <= 1.0:
+            raise ValueError("one_loop_prob must be in [0.0, 1.0]")
 
 
 def lr_multiplier(step: int, args: TrainArgs) -> float:
@@ -254,7 +272,29 @@ def learning_rate(step: int, args: TrainArgs) -> float:
     return args.lr * lr_multiplier(step, args)
 
 
-def _loss(model, batch, device) -> torch.Tensor:
+def _sample_step_loops(
+    step: int, args: TrainArgs, cfg: QuipConfig, rank: int, world: int
+) -> int | None:
+    """Dory2.0 delayed mixed-depth loop schedule with 1-loop anchor override."""
+    if not args.mixed_depth or cfg.n_loops <= 1:
+        return None
+    mix_start = (0 if args.sft else args.steps // 2) if args.loop_mix_start < 0 else args.loop_mix_start
+    if step < mix_start:
+        return 1
+    rng = np.random.default_rng((args.seed, step, 0xD027))
+    k = int(rng.integers(1, cfg.n_loops + 1))
+    if world > 1:
+        n_override = round(args.one_loop_prob * world)
+        if n_override > 0:
+            start = (step * n_override) % world
+            if ((rank - start) % world) < n_override:
+                return 1
+    elif args.one_loop_prob > 0.0 and float(rng.random()) < args.one_loop_prob:
+        return 1
+    return k
+
+
+def _loss(model, batch, device, n_loops: int | None = None) -> torch.Tensor:
     """Loss for one batch from the wrapped model (`_AmpModule` or its DDP wrapper)."""
     x, y = batch
     if not isinstance(x, torch.Tensor):
@@ -262,7 +302,7 @@ def _loss(model, batch, device) -> torch.Tensor:
     nb = device.type == "cuda"
     x = x.to(device, non_blocking=nb)
     y = y.to(device, non_blocking=nb)
-    return model(x, y)
+    return model(x, y) if n_loops is None else model(x, y, n_loops)
 
 
 def _mark_cudagraph_step(enabled: bool) -> None:
@@ -271,13 +311,14 @@ def _mark_cudagraph_step(enabled: bool) -> None:
 
 
 def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
-                   ddp: bool, world: int, cudagraphs: bool = False) -> float:
+                   ddp: bool, world: int, cudagraphs: bool = False,
+                   n_loops: int | None = None) -> float:
     model.eval()
     with torch.no_grad():
         total = 0.0
         for i in range(eval_batches):
             _mark_cudagraph_step(cudagraphs)
-            total += _loss(model, val.get(i), device).item()
+            total += _loss(model, val.get(i), device, n_loops=n_loops).item()
     if ddp:
         t = torch.tensor(total, device=device)
         dist.all_reduce(t, op=dist.ReduceOp.SUM)
@@ -287,7 +328,9 @@ def _eval_val_loss(model, val: Batcher, eval_batches: int, device: torch.device,
 
 def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     args.validate()
-    cfg = cfg or QuipConfig()
+    if cfg is None:
+        base_cfg = QuipConfig()
+        cfg = QuipConfig(n_loops=args.n_loops if args.n_loops > 0 else base_cfg.n_loops)
     if (int(os.environ.get("WORLD_SIZE", "1")) > 1 and args.compile
             and args.compile_mode in CUDAGRAPH_MODES):
         raise ValueError(
@@ -358,7 +401,11 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
         )
 
     wrapped = _AmpModule(raw_model, device.type, amp_dtype)
-    base_mod: torch.nn.Module = DDP(wrapped, device_ids=[local_rank]) if ddp else wrapped
+    base_mod: torch.nn.Module = (
+        DDP(wrapped, device_ids=[local_rank], find_unused_parameters=args.mixed_depth)
+        if ddp
+        else wrapped
+    )
     if args.compile and cuda:
         # MXFP4 QAT invokes mxfp4_quantize_ste on >8 distinct weight shapes; raise the
         # dynamo cache limit so later layers stay compiled instead of falling back to eager.
@@ -413,7 +460,8 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
             opt.set_lr_mult(lr_multiplier(step, args))
             opt.zero_grad()
             _mark_cudagraph_step(use_cudagraphs)
-            loss = _loss(model, prefetch.get(step), device)
+            step_loops = _sample_step_loops(step, args, cfg, rank, world)
+            loss = _loss(model, prefetch.get(step), device, n_loops=step_loops)
             total_norm: torch.Tensor | None = None
             if use_fp16:
                 stepped_t = _step_fp16(raw_model, opt, scaler, loss)
@@ -482,13 +530,22 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
                 mark, since, skipped = now, 0, 0
             del loss, total_norm  # release CUDAGraph output tensor before next step or eval replay
             if step % args.eval_every == 0 or step == args.steps:
+                eval_loops = cfg.n_loops if (args.mixed_depth and cfg.n_loops > 1) else None
                 val_loss = _eval_val_loss(
-                    model, val, args.eval_batches, device, ddp, world, cudagraphs=use_cudagraphs
+                    model, val, args.eval_batches, device, ddp, world,
+                    cudagraphs=use_cudagraphs, n_loops=eval_loops,
                 )
+                val_k1: float | None = None
+                if args.mixed_depth and cfg.n_loops > 1:
+                    val_k1 = _eval_val_loss(
+                        model, val, args.eval_batches, device, ddp, world,
+                        cudagraphs=use_cudagraphs, n_loops=1,
+                    )
                 if not math.isfinite(val_loss):
                     raise RuntimeError(f"val loss became non-finite ({val_loss}) at step {step}")
                 if is_main:
-                    print(f"step {step} val {val_loss:.4f} qat={quantized}", flush=True)
+                    depth_tag = f" (k1={val_k1:.4f} k{cfg.n_loops}={val_loss:.4f})" if val_k1 is not None else ""
+                    print(f"step {step} val {val_loss:.4f}{depth_tag} qat={quantized}", flush=True)
                     if quantized and val_loss < best:  # only deployable weights can be "best"
                         best = val_loss
                         ckpt.save("best.pt", snapshot())

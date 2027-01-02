@@ -15,13 +15,13 @@ from quip.tools import (
 
 
 def test_size_is_about_one_million():
-    # 6 unique layers with %3 GQA cadence = 4 KDA + 2 GQA (8 KDA + 4 GQA effective)
-    assert QuipConfig().num_parameters() == 1_008_116
+    # 6 unique layers x 4 loops (16 KDA + 8 GQA effective) + Dory2.0 adaptive-loop heads
+    assert QuipConfig().num_parameters() == 1_036_336
 
 
 def test_formula_matches_ustm1():
-    ustm = QuipConfig(vocab_size=768, d_emb=32, d_model=64, n_unique_layers=4, d_ff=96)
-    assert ustm.num_parameters() == 155_472
+    ustm = QuipConfig(vocab_size=768, d_emb=32, d_model=64, n_unique_layers=4, n_loops=2, d_ff=96)
+    assert ustm.num_parameters() == 160_336
 
 
 def test_bad_config():

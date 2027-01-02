@@ -168,16 +168,19 @@ class HybridMuonAdamW:
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
+            is_loop_cond = name.startswith(("loop_entry_", "loop_exit_", "loop_final_"))
             is_hidden_2d = (
                 use_muon
                 and p.ndim == 2
                 and "emb" not in name
+                and "loop_gate" not in name
+                and not is_loop_cond
                 and p.size(0) >= 16
                 and p.size(1) >= 16
             )
             if is_hidden_2d:
                 muon_params.append(p)
-            elif p.ndim >= 2:
+            elif p.ndim >= 2 and not is_loop_cond:
                 adam_decay.append(p)
             else:
                 adam_nodecay.append(p)

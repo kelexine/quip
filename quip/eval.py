@@ -76,7 +76,7 @@ def load_checkpoint(ckpt: Path, device: torch.device) -> tuple[torch.nn.Module, 
 
 @torch.no_grad()
 def _next_logits(model: torch.nn.Module, ids: list[int], max_seq: int,
-                 device: torch.device) -> torch.Tensor:
+                 device: torch.device, n_loops: int | None = None) -> torch.Tensor:
     cur = ids[-max_seq:]
     pad_len = ((len(cur) + 31) // 32) * 32
     if pad_len > max_seq:
@@ -84,7 +84,7 @@ def _next_logits(model: torch.nn.Module, ids: list[int], max_seq: int,
         pad_len = max_seq
     inp = cur + [_PAD] * (pad_len - len(cur))
     x = torch.tensor([inp], dtype=torch.long, device=device)
-    logits, _ = model(x)
+    logits, _ = model(x) if n_loops is None else model(x, n_loops_override=n_loops)
     return logits[0, len(cur) - 1].float()
 
 
@@ -111,14 +111,14 @@ def _sample(logits: torch.Tensor, history: list[int], temp: float, top_p: float,
 
 def _generate_until(model: torch.nn.Module, ids: list[int], stops: set[int], max_new: int,
                     max_seq: int, temp: float, top_p: float, rep_penalty: float,
-                    device: torch.device) -> list[int]:
+                    device: torch.device, n_loops: int | None = None) -> list[int]:
     out: list[int] = []
     for _ in range(max_new):
         if len(ids) >= max_seq:
             break
         # Tool-call args must be copied verbatim; a penalty on repeated digits drops zeros.
         eff_rep = 1.0 if (out and out[0] == _TOOL) else rep_penalty
-        nxt = _sample(_next_logits(model, ids, max_seq, device), out, temp, top_p, eff_rep)
+        nxt = _sample(_next_logits(model, ids, max_seq, device, n_loops=n_loops), out, temp, top_p, eff_rep)
         if nxt in stops:
             break
         out.append(nxt)
@@ -132,7 +132,8 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
              now: dt.datetime | None = None,
              on_timer: Callable[[int], bool | None] | None = None,
              on_cancel_timer: Callable[[int | None], int | None] | None = None,
-             prev_result: str | None = None) -> tuple[Call | None, str | None, str]:
+             prev_result: str | None = None,
+             n_loops: int | None = None) -> tuple[Call | None, str | None, str]:
     """Run one turn with automatic single-step tool execution.
     Does NOT append <|e|> between turns so multi-turn history matches training format."""
     # Break any `<|` control-token prefix so user prompts cannot inject special token IDs.
@@ -144,7 +145,7 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
     history.append(_ASST)
 
     first = _generate_until(model, history, {_END, _USER, _RES}, max_new, max_seq,
-                            temp, top_p, rep_penalty, device)
+                            temp, top_p, rep_penalty, device, n_loops=n_loops)
     call: Call | None = None
     result: str | None = None
     if first and first[0] == _TOOL:
@@ -160,7 +161,7 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
         history.extend(tok.encode(result).ids)
         history.append(_ASST)
         reply_ids = _generate_until(model, history, {_END, _USER}, max_new, max_seq,
-                                    temp, top_p, rep_penalty, device)
+                                    temp, top_p, rep_penalty, device, n_loops=n_loops)
         reply = tok.decode(reply_ids, skip_special_tokens=True).strip()
     else:
         reply = tok.decode(first, skip_special_tokens=True).strip()
@@ -168,13 +169,13 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
 
 
 def run_suite(model: torch.nn.Module, tok: Tokenizer, cfg: QuipConfig,
-              device: torch.device) -> dict[str, int]:
+              device: torch.device, n_loops: int | None = None) -> dict[str, int]:
     fixed_now = dt.datetime(2026, 12, 26, 14, 30)
     passed = 0
     total = len(EVAL_SUITE)
     for prompt, expected in EVAL_SUITE:
         call, result, reply = run_turn(model, tok, [], prompt, max_seq=cfg.max_seq_len,
-                                       temp=0.0, device=device, now=fixed_now)
+                                       temp=0.0, device=device, now=fixed_now, n_loops=n_loops)
         ok = (call == expected)
         if ok and result is not None and not result.startswith("error"):
             ok = result in reply
@@ -205,7 +206,7 @@ def run_suite(model: torch.nn.Module, tok: Tokenizer, cfg: QuipConfig,
             call, result, reply = run_turn(model, tok, history, prompt, max_seq=cfg.max_seq_len,
                                            temp=0.0, device=device, now=fixed_now,
                                            on_timer=_add_timer, on_cancel_timer=_cancel_timer,
-                                           prev_result=last_calc)
+                                           prev_result=last_calc, n_loops=n_loops)
             if call is not None:
                 last_calc = result if (call.name == "calc" and result and not result.startswith("error")) else None
             ok = (call == expected)
@@ -224,13 +225,16 @@ def main() -> None:
     ap.add_argument("--tokenizer", type=Path, required=True)
     ap.add_argument("--chat", action="store_true", help="interactive chat REPL instead of eval suite")
     ap.add_argument("--temp", type=float, default=0.5)
+    ap.add_argument("--loops", type=int, default=None, help="override inference loop count (1..n_loops)")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, cfg = load_checkpoint(args.ckpt, device)
+    if args.loops is not None and not 1 <= args.loops <= cfg.n_loops:
+        ap.error(f"--loops must be in 1..{cfg.n_loops}")
     tok = Tokenizer.from_file(str(args.tokenizer))
     if not args.chat:
-        run_suite(model, tok, cfg, device)
+        run_suite(model, tok, cfg, device, n_loops=args.loops)
         return
 
     active_timers: list[tuple[int, threading.Timer]] = []
@@ -278,7 +282,8 @@ def main() -> None:
                 continue
             call, res, reply = run_turn(model, tok, history, line, max_seq=cfg.max_seq_len,
                                         temp=args.temp, device=device, on_timer=schedule_timer,
-                                        on_cancel_timer=cancel_timer, prev_result=last_calc)
+                                        on_cancel_timer=cancel_timer, prev_result=last_calc,
+                                        n_loops=args.loops)
             if call is not None:
                 last_calc = res if (call.name == "calc" and res and not res.startswith("error")) else None
             if call:

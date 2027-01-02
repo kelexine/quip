@@ -13,7 +13,7 @@ class QuipConfig:
     d_emb: int = 64
     d_model: int = 128
     n_unique_layers: int = 6
-    n_loops: int = 2
+    n_loops: int = 4
     n_q_heads: int = 4
     n_kv_heads: int = 2
     d_ff: int = 256
@@ -46,5 +46,8 @@ class QuipConfig:
         per_pass = 2 * d + 2 * d_head + d + 5  # norms, AttnRes query, mHC
         if self.n_loops > 1:
             per_pass += d  # loop bias
+        n_slots = self.n_loops * (self.n_loops + 1) // 2
+        n_entry = self.n_loops * (self.n_loops - 1) // 2
+        adaptive = d * d + 2 * d + (3 * n_entry + n_slots + 2 * self.n_loops) * d
         return (self.vocab_size * self.d_emb + self.d_emb * d + shared + kda + gqa
-                + n * self.n_loops * per_pass + d)
+                + n * self.n_loops * per_pass + d + adaptive)
