@@ -430,7 +430,7 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
     if roll < 0.26:
         a, b, c = rng.randint(2, 99), rng.randint(2, 99), rng.randint(2, 12)
         conn = rng.choice(("then", "next", "after that", "and then"))
-        mode = rng.randrange(13)
+        mode = rng.randrange(15)
         if mode == 0:
             ask = rng.choice((
                 f"add {a} and {b} {conn} multiply by {c}",
@@ -470,6 +470,21 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
             return _wrap_calc(rng, f"take {a} minus {b}, {conn} multiply by {c}"), f"({a}-{b})*{c}"
         if mode == 11:
             return _wrap_calc(rng, f"add {a} and {b}, {conn} divide by {c}"), f"({a}+{b})/{c}"
+        if mode == 12:
+            ask = rng.choice((
+                f"{a} plus {b} minus {c}",
+                f"what is {a} plus {b} minus {c}?",
+                f"{a} plus {b}, {conn} minus {c}",
+            ))
+            return _wrap_calc(rng, ask), f"{a}+{b}-{c}"
+        if mode == 13:
+            ask = rng.choice((
+                f"{a} minus {b} plus {c}",
+                f"{a} plus {b} plus {c}",
+                f"{a} plus {b}, {conn} add {c}",
+            ))
+            expr = f"{a}-{b}+{c}" if "minus" in ask else f"{a}+{b}+{c}"
+            return _wrap_calc(rng, ask), expr
         return _wrap_calc(rng, f"half of {a}, {conn} add {b}"), f"{a}/2+{b}"
     if roll < 0.37:
         p = rng.choice(("2.5", "5", "7.5", "10", "12.5", "15", "20", "25", "50", "75"))
@@ -571,6 +586,8 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
         (f"budget was {big} dollars, paid {b} for tools and {c} for tape, left?", f"{big}-{b}-{c}"),
         (f"{a} cartons of {b} cans divided across {c} coolers, cans per cooler?", f"{a}*{b}/{c}"),
         (f"picked up {a} trays of {b} muffins and ate {c}, how many left?", f"{a}*{b}-{c}"),
+        (f"bought {a} boxes of {b} bulbs and tossed {c} broken ones, usable count?", f"{a}*{b}-{c}"),
+        (f"opened {a} sleeves of {b} screws and discarded {c} bent ones, good count?", f"{a}*{b}-{c}"),
         (f"{a} members pitched in {b} dollars each then paid a {c} dollar hall fee, remaining?", f"{a}*{b}-{c}"),
         (f"drove {big} miles in {a} hours then {c} bonus miles, average per hour plus {c}?", f"{big}/{a}+{c}"),
     ))
@@ -578,12 +595,16 @@ def _make_special_calc(rng: random.Random) -> tuple[str, str]:
 
 def _make_binary_calc(rng: random.Random, op: str, use_prefix: bool) -> tuple[str, str]:
     """Generate a single binary calc prompt (integer or decimal operands, optional op typo)."""
-    # Explicit share of bare 1-2 digit expressions so short forms ('2+9', '1-4') stay sharp
-    if not use_prefix and rng.random() < 0.08:
-        a_v = rng.randint(1, 99) if rng.random() < 0.45 else rng.randint(1, 9)
-        b_v = rng.randint(1, 99) if rng.random() < 0.45 else rng.randint(1, 9)
-        ask = f"{a_v}{op}{b_v}" if rng.random() < 0.6 else f"{a_v} {op} {b_v}"
-        return ask, f"{a_v}{op}{b_v}"
+    # Explicit share of bare and worded 1-2 digit expressions so short forms ('2+9', '5 times 6') stay sharp
+    if not use_prefix and rng.random() < 0.14:
+        a_v = rng.randint(1, 99) if rng.random() < 0.35 else rng.randint(1, 9)
+        b_v = rng.randint(1, 99) if rng.random() < 0.35 else rng.randint(1, 9)
+        if rng.random() < 0.50:
+            ask = f"{a_v}{op}{b_v}" if rng.random() < 0.6 else f"{a_v} {op} {b_v}"
+            return ask, f"{a_v}{op}{b_v}"
+        word = rng.choice(OP_WORDS[op])
+        ask = rng.choice(persona.CALC_INFIX).format(a=a_v, b=b_v, op=op, w=word)
+        return _wrap_calc(rng, ask), f"{a_v}{op}{b_v}"
     if rng.random() < DECIMAL_OPERAND_P:
         a_s = _pick_decimal_operand(rng)
         b_s = _pick_decimal_operand(rng) if rng.random() < 0.5 else str(_pick_operand(rng, 3))
@@ -617,12 +638,19 @@ def _make_calc_turn(rng: random.Random, prev_val: str | None = None) -> tuple[st
                 ("double that", f"{prev_val}*2"),
                 ("now double that", f"{prev_val}*2"),
                 ("double it", f"{prev_val}*2"),
+                ("now double it", f"{prev_val}*2"),
                 ("twice that", f"{prev_val}*2"),
+                ("ok twice that", f"{prev_val}*2"),
+                ("and twice that", f"{prev_val}*2"),
                 ("triple that", f"{prev_val}*3"),
+                ("now triple that", f"{prev_val}*3"),
                 ("half of that", f"{prev_val}/2"),
+                ("now half of that", f"{prev_val}/2"),
                 ("split it in half", f"{prev_val}/2"),
                 ("a quarter of that", f"{prev_val}/4"),
+                ("now a quarter of that", f"{prev_val}/4"),
                 ("square that", f"{prev_val}*{prev_val}"),
+                ("now square that", f"{prev_val}*{prev_val}"),
             ))
         else:
             b_s = _pick_decimal_operand(rng) if rng.random() < 0.15 else str(
@@ -692,6 +720,7 @@ def _compound_duration(rng: random.Random) -> tuple[str, str, int]:
         dur = rng.choice((
             f"{h} {hu} and {m} minutes", f"{h} {hu} {m} minutes",
             f"{m} minutes and {h} {hu}", f"{m} min and {h} hr", f"{m} mins and {h} {hu}",
+            f"{m} mins and {h} hr", f"{m} min and {h} {hu}",
             f"{h} hr {m} min", f"{h}h{m}m",
         ))
         return dur, f"{h}h{m}m", h * 3600 + m * 60
@@ -699,7 +728,7 @@ def _compound_duration(rng: random.Random) -> tuple[str, str, int]:
         m, s = rng.randint(2, 30), rng.randint(5, 55)
         dur = rng.choice((
             f"{m} minutes {s} seconds", f"{m} minutes and {s} seconds",
-            f"{s} seconds and {m} minutes",
+            f"{s} seconds and {m} minutes", f"{s} secs and {m} min", f"{s} secs and {m} mins",
             f"{m} min {s} sec", f"{m} mins {s} secs", f"{m}m{s}s",
         ))
         return dur, f"{m}m{s}s", m * 60 + s
@@ -708,7 +737,8 @@ def _compound_duration(rng: random.Random) -> tuple[str, str, int]:
     hu = "hour" if h == 1 else "hours"
     dur = rng.choice((
         f"{h} {hu} and {s} seconds", f"{h} {hu} {s} seconds",
-        f"{h} hr {s} sec", f"{h}h{s}s",
+        f"{s} seconds and {h} {hu}", f"{s} secs and {h} hr",
+        f"{h} hr {s} sec", f"{h} hr and {s} secs", f"{h}h{s}s",
     ))
     return dur, f"{h}h{s}s", h * 3600 + s
 
@@ -777,7 +807,7 @@ def _make_timer_turn(rng: random.Random) -> tuple[str, tuple[str, str, int] | No
         return f"<|u|>{_ask(rng, ask)}<|a|>{format_call(call)}<|r|>error:timer<|a|>{reply_text}", None
     dur, arg, secs, used_unit_typo, is_hyphen = _pick_timer_spec(rng)
     if is_hyphen:
-        template = rng.choice(("i need a {dur} timer", "set a {dur} timer", "pop a {dur} timer on", "need a {dur} countdown"))
+        template = rng.choice(banter.HYPHEN_TIMER_REQUESTS)
     else:
         template = rng.choice(TIMER_TEMPLATES)
     ask = template.format(dur=dur)
@@ -821,9 +851,11 @@ def _make_cancel_timer_turn(
             if rng.random() < 0.85:
                 dur, arg, target_secs = rng.choice(active_timers)
                 used_typo = any(w in dur for ws in TIMER_UNIT_TYPOS.values() for w in ws)
+                is_hyphen = "-" in dur
             else:
-                dur, arg, target_secs, used_typo, _ = _pick_timer_spec(rng)
-            ask = rng.choice(CANCEL_TIMER_DUR_TEMPLATES).format(dur=dur)
+                dur, arg, target_secs, used_typo, is_hyphen = _pick_timer_spec(rng)
+            pool = banter.HYPHEN_CANCEL_TIMER_DUR if is_hyphen else CANCEL_TIMER_DUR_TEMPLATES
+            ask = rng.choice(pool).format(dur=dur)
             prompt = _noisy(rng, _wrap(rng, ask)) if used_typo else _ask(rng, ask)
             call = Call("cancel_timer", arg)
             kept = [t for t in active_timers if t[2] != target_secs]
@@ -835,8 +867,9 @@ def _make_cancel_timer_turn(
         call = Call("cancel_timer", "all")
         removed = rng.choices((0, 1, 2), (0.45, 0.40, 0.15))[0]
     else:
-        dur, arg, _, used_typo, _ = _pick_timer_spec(rng)
-        ask = rng.choice(CANCEL_TIMER_DUR_TEMPLATES).format(dur=dur)
+        dur, arg, _, used_typo, is_hyphen = _pick_timer_spec(rng)
+        pool = banter.HYPHEN_CANCEL_TIMER_DUR if is_hyphen else CANCEL_TIMER_DUR_TEMPLATES
+        ask = rng.choice(pool).format(dur=dur)
         prompt = _noisy(rng, _wrap(rng, ask)) if used_typo else _ask(rng, ask)
         call = Call("cancel_timer", arg)
         removed = rng.choices((0, 1), (0.50, 0.50))[0]
@@ -918,22 +951,36 @@ def _make_hard_negative_turn(rng: random.Random) -> str:
         h = rng.randint(1, 12)
         ask = rng.choice(banter.WALL_ALARM_TEMPLATES).format(h=h)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALL_ALARM_REPLIES)}"
-    if roll < 0.73:
+    if roll < 0.72:
         ask = rng.choice(banter.BARE_TIMER_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.BARE_TIMER_REPLIES)}"
     if roll < 0.76:
-        ask = rng.choice(banter.AMBIGUOUS_TIMER_ASKS)
+        if rng.random() < 0.35:
+            ask = rng.choice(banter.AMBIGUOUS_TIMER_ASKS)
+        else:
+            u1, u2 = rng.choice((
+                ("mins", "secs"), ("minutes", "seconds"), ("hrs", "mins"),
+                ("hours", "minutes"), ("secs", "mins"), ("hours", "seconds"),
+            ))
+            a, b = rng.randint(2, 20), rng.randint(5, 55)
+            ask = rng.choice(banter.AMBIGUOUS_TIMER_TEMPLATES).format(a=a, b=b, u1=u1, u2=u2)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.AMBIGUOUS_TIMER_REPLIES)}"
     if roll < 0.79:
         ask = rng.choice(banter.MANGLED_NUM_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.MANGLED_NUM_REPLIES)}"
-    if roll < 0.82:
+    if roll < 0.84:
+        hx = rng.choice(("1A", "2B", "3C", "4F", "7E", "A0", "C4", "10", "20", "AB"))
+        ask = rng.choice(banter.ADVERSARIAL_CODE_TEMPLATES).format(
+            hx=hx, n=rng.randint(1, 20), m=rng.randint(2, 9), k=rng.randint(1, 15),
+        )
+        return f"<|u|>{ask}<|a|>{_reply(rng, banter.ADVERSARIAL_CODE_REPLIES)}"
+    if roll < 0.87:
         ask = rng.choice(banter.INCOMPLETE_MATH_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.INCOMPLETE_MATH_REPLIES)}"
-    if roll < 0.96:
+    if roll < 0.965:
         ask = rng.choice(banter.OOD_MATH_TEMPLATES).format(n=rng.randint(2, 200), m=rng.randint(2, 12))
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.OOD_MATH_REPLIES)}"
-    if roll < 0.975:
+    if roll < 0.98:
         ask = rng.choice(banter.WALLET_ASKS)
         return f"<|u|>{_ask(rng, ask, allow_punct=True)}<|a|>{_reply(rng, banter.WALLET_REPLIES)}"
     ask = rng.choice(banter.ANSI_ESCAPE_ASKS)
