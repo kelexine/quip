@@ -195,15 +195,23 @@ static void test_protocol_and_exec(void) {
 
     assert(quip_parse_call("<|t|>timer 15m1h", &c));
     quip_exec_call(&c, out, sizeof(out), NULL);
-    assert(strcmp(out, "error") == 0);
+    assert(strcmp(out, "error:timer") == 0);
 
     assert(quip_parse_call("<|t|>timer 5m5m", &c));
     quip_exec_call(&c, out, sizeof(out), NULL);
-    assert(strcmp(out, "error") == 0);
+    assert(strcmp(out, "error:timer") == 0);
 
     assert(quip_parse_call("<|t|>calc 10/0", &c));
     quip_exec_call(&c, out, sizeof(out), NULL);
-    assert(strcmp(out, "error") == 0);
+    assert(strcmp(out, "error:div0") == 0);
+
+    assert(quip_parse_call("<|t|>calc 9999999999*9999999999", &c));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "error:overflow") == 0);
+
+    assert(quip_parse_call("<|t|>calc 42", &c));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "error:calc") == 0);
 
     static const struct { int h, m; const char *want; } kTimeCases[] = {
         {0, 0, "12:00 AM"}, {0, 5, "12:05 AM"}, {9, 5, "9:05 AM"},
@@ -231,7 +239,7 @@ static void test_protocol_and_exec(void) {
 
     QuipToolHooks fail_hooks = {.on_timer = mock_timer_fail};
     quip_exec_call(&c, out, sizeof(out), &fail_hooks);
-    assert(strcmp(out, "error") == 0);
+    assert(strcmp(out, "error:timer") == 0);
 
     /* cancel_timer parse, grounding, and exec */
     int64_t canceled_arg = -1;
@@ -252,12 +260,12 @@ static void test_protocol_and_exec(void) {
 
     assert(quip_parse_call("<|t|>cancel_timer 0m", &c));
     quip_exec_call(&c, out, sizeof(out), &cancel_hooks);
-    assert(strcmp(out, "error") == 0);
+    assert(strcmp(out, "error:cancel_timer") == 0);
 
     QuipToolHooks cancel_err_hooks = {.on_cancel_timer = mock_cancel_fail};
     assert(quip_parse_call("<|t|>cancel_timer all", &c));
     quip_exec_call(&c, out, sizeof(out), &cancel_err_hooks);
-    assert(strcmp(out, "error") == 0);
+    assert(strcmp(out, "error:cancel_timer") == 0);
 
     assert(!quip_parse_call("<|t|>shell ls", &c));
     assert(!quip_parse_call("<|t|>calc 1+1<|r|>9", &c));

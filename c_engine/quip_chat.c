@@ -131,7 +131,7 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
         uint64_t tt0 = quip_now_ns();
         QuipCall call;
         memset(&call, 0, sizeof(call));
-        char result[64] = "error";
+        char result[64] = "error:tool";
         QuipToolHooks hooks = {
             .on_timer        = cb ? cb->on_timer        : NULL,
             .on_cancel_timer = cb ? cb->on_cancel_timer : NULL,
@@ -145,9 +145,11 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
             const char *prev = prev_buf[0] ? prev_buf : NULL;
             if (quip_tool_args_grounded(&call, msg, prev)) {
                 quip_exec_call(&call, result, sizeof(result), &hooks);
-                if (call.kind == QUIP_TOOL_CALC && strcmp(result, "error") != 0) {
+                if (call.kind == QUIP_TOOL_CALC && strncmp(result, "error", 5) != 0) {
                     snprintf(c->last_tool_result, sizeof(c->last_tool_result), "%s", result);
                 }
+            } else {
+                snprintf(result, sizeof(result), "%s", quip_tool_error(call.kind));
             }
         }
         t->tool_ns += quip_now_ns() - tt0;
@@ -186,8 +188,6 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
         }
         t->decode_ns += quip_now_ns() - td0;
         t->reply_tokens += r_count;
-    } else {
-        c->last_tool_result[0] = '\0';
     }
 
     /* Deliberately omit <|e|> between turns so multi-turn context stays intact. */

@@ -35,5 +35,6 @@ int  quip_parse_call(const char *text, QuipCall *out);
 int  quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const char *prev_result);
 void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolHooks *hooks);
 const char *quip_tool_name(QuipToolKind kind);
+const char *quip_tool_error(QuipToolKind kind);
 
 #endif

@@ -18,6 +18,22 @@ const char *quip_tool_name(QuipToolKind kind) {
     }
 }
 
+const char *quip_tool_error(QuipToolKind kind) {
+    switch (kind) {
+    case QUIP_TOOL_CALC:         return "error:calc";
+    case QUIP_TOOL_TIMER:        return "error:timer";
+    case QUIP_TOOL_CANCEL_TIMER: return "error:cancel_timer";
+    default:                     return "error:tool";
+    }
+}
+
+typedef enum {
+    CALC_OK = 0,
+    CALC_ERR_SYNTAX = 1,
+    CALC_ERR_DIV0 = 2,
+    CALC_ERR_OVERFLOW = 3
+} CalcStatus;
+
 #define CALC_MAX_EXPR_LEN    64
 #define CALC_MAX_DEPTH       16
 #define CALC_MAX_OPS         16
@@ -33,6 +49,7 @@ typedef struct {
 typedef struct {
     const char *p;
     int ops;
+    CalcStatus err;
 } CalcParser;
 
 static uint64_t abs_u64(int64_t v) {
@@ -79,53 +96,56 @@ static int mul_i64_checked(int64_t a, int64_t b, int64_t *out) {
     return 1;
 }
 
-static int rat_norm(int64_t num, int64_t den, Rat *out) {
-    if (den == 0) return 0;
+static CalcStatus rat_norm(int64_t num, int64_t den, Rat *out) {
+    if (den == 0) return CALC_ERR_DIV0;
     if (den < 0) {
-        if (num == INT64_MIN || den == INT64_MIN) return 0;
+        if (num == INT64_MIN || den == INT64_MIN) return CALC_ERR_OVERFLOW;
         num = -num;
         den = -den;
     }
     if (num == 0) {
         out->num = 0;
         out->den = 1;
-        return 1;
+        return CALC_OK;
     }
     uint64_t g = gcd_u64(abs_u64(num), (uint64_t)den);
-    if (g > (uint64_t)INT64_MAX) return 0;
+    if (g > (uint64_t)INT64_MAX) return CALC_ERR_OVERFLOW;
     int64_t gi = (int64_t)g;
     num /= gi;
     den /= gi;
-    if (den > CALC_MAX_DEN) return 0;
+    if (den > CALC_MAX_DEN) return CALC_ERR_OVERFLOW;
     out->num = num;
     out->den = den;
-    return 1;
+    return CALC_OK;
 }
 
-static int rat_add(Rat a, Rat b, int sub, Rat *out) {
+static CalcStatus rat_add(Rat a, Rat b, int sub, Rat *out) {
     int64_t g = (int64_t)gcd_u64((uint64_t)a.den, (uint64_t)b.den);
     int64_t ad_g = a.den / g;
     int64_t bd_g = b.den / g;
     int64_t lhs = 0, rhs = 0, num = 0, den = 0;
-    if (!mul_i64_checked(a.num, bd_g, &lhs)) return 0;
-    if (!mul_i64_checked(b.num, ad_g, &rhs)) return 0;
-    if (sub ? !sub_i64_checked(lhs, rhs, &num) : !add_i64_checked(lhs, rhs, &num)) return 0;
-    if (!mul_i64_checked(a.den, bd_g, &den)) return 0;
+    if (!mul_i64_checked(a.num, bd_g, &lhs)) return CALC_ERR_OVERFLOW;
+    if (!mul_i64_checked(b.num, ad_g, &rhs)) return CALC_ERR_OVERFLOW;
+    if (sub ? !sub_i64_checked(lhs, rhs, &num) : !add_i64_checked(lhs, rhs, &num)) {
+        return CALC_ERR_OVERFLOW;
+    }
+    if (!mul_i64_checked(a.den, bd_g, &den)) return CALC_ERR_OVERFLOW;
     return rat_norm(num, den, out);
 }
 
-static int rat_mul(Rat a, Rat b, Rat *out) {
+static CalcStatus rat_mul(Rat a, Rat b, Rat *out) {
     uint64_t g1 = gcd_u64(abs_u64(a.num), (uint64_t)b.den);
     uint64_t g2 = gcd_u64(abs_u64(b.num), (uint64_t)a.den);
-    if (g1 > (uint64_t)INT64_MAX || g2 > (uint64_t)INT64_MAX) return 0;
+    if (g1 > (uint64_t)INT64_MAX || g2 > (uint64_t)INT64_MAX) return CALC_ERR_OVERFLOW;
     int64_t num = 0, den = 0;
-    if (!mul_i64_checked(a.num / (int64_t)g1, b.num / (int64_t)g2, &num)) return 0;
-    if (!mul_i64_checked(a.den / (int64_t)g2, b.den / (int64_t)g1, &den)) return 0;
+    if (!mul_i64_checked(a.num / (int64_t)g1, b.num / (int64_t)g2, &num)) return CALC_ERR_OVERFLOW;
+    if (!mul_i64_checked(a.den / (int64_t)g2, b.den / (int64_t)g1, &den)) return CALC_ERR_OVERFLOW;
     return rat_norm(num, den, out);
 }
 
-static int rat_div(Rat a, Rat b, Rat *out) {
-    if (b.num == 0 || b.num == INT64_MIN) return 0;
+static CalcStatus rat_div(Rat a, Rat b, Rat *out) {
+    if (b.num == 0) return CALC_ERR_DIV0;
+    if (b.num == INT64_MIN) return CALC_ERR_OVERFLOW;
     Rat inv = (b.num < 0) ? (Rat){.num = -b.den, .den = -b.num}
                           : (Rat){.num = b.den, .den = b.num};
     return rat_mul(a, inv, out);
@@ -180,16 +200,16 @@ static int rat_format(Rat r, char *buf, int buf_sz) {
     return n > 0 && n < buf_sz;
 }
 
-static int parse_number(const char **pp, Rat *out) {
-    const char *p = *pp;
+static int parse_number(CalcParser *cp, Rat *out) {
+    const char *p = cp->p;
     int int_digits = 0;
     int64_t val = 0;
     while (*p >= '0' && *p <= '9') {
-        if (++int_digits > CALC_MAX_INT_DIGITS) return 0;
+        if (++int_digits > CALC_MAX_INT_DIGITS) { cp->err = CALC_ERR_SYNTAX; return 0; }
         val = val * 10 + (*p - '0');
         p++;
     }
-    if (int_digits == 0) return 0;
+    if (int_digits == 0) { cp->err = CALC_ERR_SYNTAX; return 0; }
     if (*p == '.') {
         p++;
         int fdigits = 0;
@@ -197,22 +217,27 @@ static int parse_number(const char **pp, Rat *out) {
         int64_t den = 1;
         while (*p >= '0' && *p <= '9') {
             if (++fdigits > CALC_MAX_FRAC_DIGITS || int_digits + fdigits > CALC_MAX_INT_DIGITS) {
+                cp->err = CALC_ERR_SYNTAX;
                 return 0;
             }
             fval = fval * 10 + (*p - '0');
             den *= 10;
             p++;
         }
-        if (fdigits == 0) return 0;
+        if (fdigits == 0) { cp->err = CALC_ERR_SYNTAX; return 0; }
         int64_t scaled = 0, num = 0;
-        if (!mul_i64_checked(val, den, &scaled) || !add_i64_checked(scaled, fval, &num)) return 0;
-        if (!rat_norm(num, den, out)) return 0;
-        *pp = p;
+        if (!mul_i64_checked(val, den, &scaled) || !add_i64_checked(scaled, fval, &num)) {
+            cp->err = CALC_ERR_OVERFLOW;
+            return 0;
+        }
+        CalcStatus st = rat_norm(num, den, out);
+        if (st != CALC_OK) { cp->err = st; return 0; }
+        cp->p = p;
         return 1;
     }
     out->num = val;
     out->den = 1;
-    *pp = p;
+    cp->p = p;
     return 1;
 }
 
@@ -220,23 +245,23 @@ static int parse_add(CalcParser *cp, int depth, Rat *out);
 
 static int parse_primary(CalcParser *cp, int depth, Rat *out) {
     if (*cp->p == '(') {
-        if (depth >= CALC_MAX_DEPTH) return 0;
+        if (depth >= CALC_MAX_DEPTH) { cp->err = CALC_ERR_SYNTAX; return 0; }
         cp->p++;
         if (!parse_add(cp, depth + 1, out)) return 0;
-        if (*cp->p != ')') return 0;
+        if (*cp->p != ')') { cp->err = CALC_ERR_SYNTAX; return 0; }
         cp->p++;
         return 1;
     }
-    return parse_number(&cp->p, out);
+    return parse_number(cp, out);
 }
 
 static int parse_unary(CalcParser *cp, int depth, Rat *out) {
-    if (depth > CALC_MAX_DEPTH) return 0;
+    if (depth > CALC_MAX_DEPTH) { cp->err = CALC_ERR_SYNTAX; return 0; }
     if (*cp->p == '-') {
         cp->p++;
         Rat v;
         if (!parse_primary(cp, depth + 1, &v)) return 0;
-        if (v.num == INT64_MIN) return 0;
+        if (v.num == INT64_MIN) { cp->err = CALC_ERR_OVERFLOW; return 0; }
         out->num = -v.num;
         out->den = v.den;
         return 1;
@@ -249,14 +274,11 @@ static int parse_mul(CalcParser *cp, int depth, Rat *out) {
     if (!parse_unary(cp, depth, &acc)) return 0;
     while (*cp->p == '*' || *cp->p == '/') {
         char op = *cp->p++;
-        if (++cp->ops > CALC_MAX_OPS) return 0;
+        if (++cp->ops > CALC_MAX_OPS) { cp->err = CALC_ERR_SYNTAX; return 0; }
         Rat rhs;
         if (!parse_unary(cp, depth, &rhs)) return 0;
-        if (op == '*') {
-            if (!rat_mul(acc, rhs, &acc)) return 0;
-        } else {
-            if (!rat_div(acc, rhs, &acc)) return 0;
-        }
+        CalcStatus st = (op == '*') ? rat_mul(acc, rhs, &acc) : rat_div(acc, rhs, &acc);
+        if (st != CALC_OK) { cp->err = st; return 0; }
     }
     *out = acc;
     return 1;
@@ -267,34 +289,36 @@ static int parse_add(CalcParser *cp, int depth, Rat *out) {
     if (!parse_mul(cp, depth, &acc)) return 0;
     while (*cp->p == '+' || *cp->p == '-') {
         char op = *cp->p++;
-        if (++cp->ops > CALC_MAX_OPS) return 0;
+        if (++cp->ops > CALC_MAX_OPS) { cp->err = CALC_ERR_SYNTAX; return 0; }
         Rat rhs;
         if (!parse_mul(cp, depth, &rhs)) return 0;
-        if (!rat_add(acc, rhs, op == '-', &acc)) return 0;
+        CalcStatus st = rat_add(acc, rhs, op == '-', &acc);
+        if (st != CALC_OK) { cp->err = st; return 0; }
     }
     *out = acc;
     return 1;
 }
 
-static int eval_rat(const char *expr, Rat *out) {
-    if (!expr || !*expr || strlen(expr) > CALC_MAX_EXPR_LEN) return 0;
-    CalcParser cp = {.p = expr, .ops = 0};
+static CalcStatus eval_rat(const char *expr, Rat *out) {
+    if (!expr || !*expr || strlen(expr) > CALC_MAX_EXPR_LEN) return CALC_ERR_SYNTAX;
+    CalcParser cp = {.p = expr, .ops = 0, .err = CALC_OK};
     Rat val;
-    if (!parse_add(&cp, 0, &val) || *cp.p != '\0' || cp.ops == 0) return 0;
+    if (!parse_add(&cp, 0, &val)) return cp.err != CALC_OK ? cp.err : CALC_ERR_SYNTAX;
+    if (*cp.p != '\0' || cp.ops == 0) return CALC_ERR_SYNTAX;
     *out = val;
-    return 1;
+    return CALC_OK;
 }
 
 int quip_calc_fmt(const char *expr, char *buf, int buf_sz) {
     Rat r;
-    if (!eval_rat(expr, &r)) return 0;
+    if (eval_rat(expr, &r) != CALC_OK) return 0;
     return rat_format(r, buf, buf_sz);
 }
 
 int quip_calc(const char *expr, int64_t *out) {
     if (!out) return 0;
     Rat r;
-    if (!eval_rat(expr, &r)) return 0;
+    if (eval_rat(expr, &r) != CALC_OK) return 0;
     if (r.num == INT64_MIN && r.den == -1) return 0;
     *out = r.num / r.den;
     return 1;
@@ -708,7 +732,14 @@ static int parse_timer_seconds_c(const char *arg, int64_t *out) {
 void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolHooks *hooks) {
     if (buf_sz <= 0) return;
     if (call->kind == QUIP_TOOL_CALC) {
-        if (quip_calc_fmt(call->arg, buf, buf_sz)) return;
+        Rat r;
+        CalcStatus st = eval_rat(call->arg, &r);
+        if (st == CALC_OK && rat_format(r, buf, buf_sz)) return;
+        const char *err = (st == CALC_ERR_DIV0) ? "error:div0"
+                          : (st == CALC_ERR_OVERFLOW) ? "error:overflow"
+                          : "error:calc";
+        snprintf(buf, (size_t)buf_sz, "%s", err);
+        return;
     } else if (call->kind == QUIP_TOOL_TIME) {
         struct tm now_tm;
         if (hooks && hooks->fixed_now) {
@@ -733,13 +764,15 @@ void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolH
         if (parse_timer_seconds_c(call->arg, &secs)) {
             if (hooks && hooks->on_timer) {
                 if (hooks->on_timer(secs, hooks->user) != 0) {
-                    snprintf(buf, (size_t)buf_sz, "error");
+                    snprintf(buf, (size_t)buf_sz, "error:timer");
                     return;
                 }
             }
             snprintf(buf, (size_t)buf_sz, "%lld", (long long)secs);
             return;
         }
+        snprintf(buf, (size_t)buf_sz, "error:timer");
+        return;
     } else if (call->kind == QUIP_TOOL_CANCEL_TIMER) {
         int64_t target = 0;
         int valid = (call->arg[0] == '\0' || strcmp(call->arg, "all") == 0)
@@ -750,12 +783,14 @@ void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolH
                               ? hooks->on_cancel_timer(target, hooks->user)
                               : 0;
             if (removed < 0) {
-                snprintf(buf, (size_t)buf_sz, "error");
+                snprintf(buf, (size_t)buf_sz, "error:cancel_timer");
             } else {
                 snprintf(buf, (size_t)buf_sz, "%d", removed);
             }
             return;
         }
+        snprintf(buf, (size_t)buf_sz, "error:cancel_timer");
+        return;
     }
-    snprintf(buf, (size_t)buf_sz, "error");
+    snprintf(buf, (size_t)buf_sz, "error:tool");
 }
