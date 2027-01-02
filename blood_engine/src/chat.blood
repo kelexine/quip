@@ -118,6 +118,64 @@ priv fn emit_stdout(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
+priv fn is_ascii_digit_u8(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+/// Normalize Unicode math operators/quotes to ASCII and strip thousands commas in digit groups.
+priv fn normalize_input(msg: str) -> str {
+    let b: [u8] = msg
+    let tmp = std.Vec.with_capacity<u8>(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if i + 1u64 < b.len() && b[i] == 0xC3u8 && (b[i + 1u64] == 0x97u8 || b[i + 1u64] == 0xB7u8) {
+            tmp.push(if b[i + 1u64] == 0x97u8 { 42u8 } else { 47u8 })
+            i = i + 2u64
+        } else if i + 2u64 < b.len() && b[i] == 0xE2u8 && b[i + 1u64] == 0x88u8 && b[i + 2u64] == 0x92u8 {
+            tmp.push(45u8)
+            i = i + 3u64
+        } else if i + 2u64 < b.len() && b[i] == 0xE2u8 && b[i + 1u64] == 0x80u8
+            && (b[i + 2u64] == 0x93u8 || b[i + 2u64] == 0x94u8)
+        {
+            tmp.push(45u8)
+            i = i + 3u64
+        } else if i + 2u64 < b.len() && b[i] == 0xE2u8 && b[i + 1u64] == 0x80u8
+            && (b[i + 2u64] == 0x98u8 || b[i + 2u64] == 0x99u8)
+        {
+            tmp.push(39u8)
+            i = i + 3u64
+        } else if i + 2u64 < b.len() && b[i] == 0xE2u8 && b[i + 1u64] == 0x80u8
+            && (b[i + 2u64] == 0x9Cu8 || b[i + 2u64] == 0x9Du8)
+        {
+            tmp.push(34u8)
+            i = i + 3u64
+        } else {
+            tmp.push(b[i])
+            i = i + 1u64
+        }
+    }
+    let out = std.Vec.with_capacity<u8>(tmp.len())
+    let n = tmp.len()
+    i = 0u64
+    while i < n {
+        if tmp[i] == 44u8
+            && out.len() > 0u64
+            && is_ascii_digit_u8(out[out.len() - 1u64])
+            && i + 3u64 < n
+            && is_ascii_digit_u8(tmp[i + 1u64])
+            && is_ascii_digit_u8(tmp[i + 2u64])
+            && is_ascii_digit_u8(tmp[i + 3u64])
+            && (i + 4u64 == n || !is_ascii_digit_u8(tmp[i + 4u64]))
+        {
+            i = i + 1u64
+            continue
+        }
+        out.push(tmp[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Execute one user turn with optional real-time stdout streaming and timer callback.
 pub fn chat_turn(
     mut chat: QuipChat,
@@ -141,6 +199,8 @@ pub fn chat_turn(
         }
     }
 
+    let norm = normalize_input(msg)
+
     let max_new_i = if chat.cfg.max_new < 1i32 {
         1i32
     } else if chat.cfg.max_new > QUIP_CHAT_MAX_NEW {
@@ -162,7 +222,7 @@ pub fn chat_turn(
     let max_prompt = chat.state.max_seq - max_new - 2u64
     let enc_cap = if max_prompt < QUIP_CHAT_MAX_INPUT { max_prompt } else { QUIP_CHAT_MAX_INPUT }
 
-    let encoded = bpe_encode_plain(chat.model, msg, enc_cap + 1u64)
+    let encoded = bpe_encode_plain(chat.model, norm, enc_cap + 1u64)
     if encoded.len() == 0u64 {
         return TurnResult {
             status: QuipChatStatus.Empty,
@@ -268,7 +328,7 @@ pub fn chat_turn(
     if tool_mode {
         let fu = run_tool_followup(
             mut chat,
-            msg,
+            norm,
             call_buf,
             max_new,
             fixed_now,

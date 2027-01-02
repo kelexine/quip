@@ -136,7 +136,7 @@ priv fn default_seed() -> u32 needs { std.sys.Clock, std.sys.Process } {
 }
 
 priv fn print_usage(prog: str, to_stderr: bool) needs { std.sys.Stdio } {
-    let text = "usage: $prog -m MODEL.qbin [options]\n  -m PATH       path to exported .qbin model (required)\n  -p TEXT       one-shot prompt\n  -b N          benchmark: N greedy runs with p50/p95/min/max stats (1-10000)\n  -t TEMP       temperature 0-5, 0 = greedy (default 0.5)\n  -k TOP_P      0.01-1 (default 0.85)\n  -r PENALTY    repetition penalty 1-2 (default 1.12)\n  -n TOKENS     max reply tokens 1-$QUIP_CHAT_MAX_NEW (default 48)\n  -s SEED       RNG seed (integer)\n  -L LOOPS      inference loop count 1..model_loops (default model max)\n  -K            enable last-loop KV caching (1-loop GQA KV footprint)\n  -T            disable automatic tool execution\n  -j            output metrics as JSON\n  -q            hide per-turn metrics\n  -P TEXT       parity mode: dump BPE ids, first-token logits, and greedy rollout\n  -h            show help\n"
+    let text = "usage: $prog -m MODEL.qbin [options]\n  -m PATH       path to exported .qbin model (required)\n  -p TEXT       one-shot prompt\n  -b N          benchmark: N greedy runs with p50/p95/min/max stats (1-10000)\n  -t TEMP       temperature 0-5, 0 = greedy (default 0.5)\n  -k TOP_P      0.01-1 (default 0.85)\n  -r PENALTY    repetition penalty 1-2 (default 1.12)\n  -n TOKENS     max reply tokens 1-$QUIP_CHAT_MAX_NEW (default 48)\n  -s SEED       RNG seed (integer)\n  -L LOOPS      inference loop count 1..model_loops (default model max)\n  -K            [experimental] last-loop KV caching (degrades quality when loops > 1)\n  -T            disable automatic tool execution\n  -j            output metrics as JSON\n  -q            hide per-turn metrics\n  -P TEXT       parity mode: dump BPE ids, first-token logits, and greedy rollout\n  -h            show help\n"
     if to_stderr {
         let _ = write_stderr(text)
     } else {
@@ -542,6 +542,9 @@ priv fn run_main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
             std.sys.Stdio.eprintln("failed to load $p ($msg)")
             return 1u8
         },
+    }
+    if chat.state.kv_mode == KvCacheMode.LastLoop && chat.state.n_loops_run > 1u64 {
+        std.sys.Stdio.eprintln("warning: -K (last-loop KV) is experimental and degrades quality when loops > 1")
     }
     let ctx = cli_ctx_new(args.quiet, args.json_mode)
 
