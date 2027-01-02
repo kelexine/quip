@@ -21,7 +21,7 @@ from quipbench.stress import build_stress_cases  # noqa: E402
 def test_quipbench_oracle_and_scoring() -> None:
     assert render("22/7") == "3.1429"
     assert render("1000/9000") == "0.1111"
-    assert render("5/0") == "error"
+    assert render("5/0") == "error:div0"
     parsed = parse_output("You: Quip: [tool calc((1+2)*3) -> 9] 9. Neat.\nYou: Quip: hi\n")
     assert parsed == [Reply("calc", "(1+2)*3", "9", "9. Neat."), Reply(None, "", None, "hi")]
     turn = Turn("p", "timer", "90m")
@@ -31,7 +31,7 @@ def test_quipbench_oracle_and_scoring() -> None:
         "e2e": True,
     }
     assert verdict_of("timer", turn, Reply("timer", "5400s", "5400", "")) == "ok"
-    assert verdict_of("timer", turn, Reply("timer", "1m", "error", "")) == "safe"
+    assert verdict_of("timer", turn, Reply("timer", "1m", "error:timer", "")) == "safe"
     assert verdict_of("timer", turn, Reply("timer", "1m", "60", "")) == "WRONG"
     assert score("time", Turn("t", "time", ""), Reply("time", "", "2:30 PM", "It is 2:30 PM."))["e2e"]
     assert not score("time", Turn("t", "time", ""), Reply("time", "", "14:30", "It is 14:30."))["e2e"]

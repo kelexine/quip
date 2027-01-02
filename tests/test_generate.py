@@ -36,7 +36,7 @@ def test_dataset_end_to_end(tmp_path):
     sub_matches = re.findall(r"subtract (-?\d+) from (-?\d+)<\|a\|><\|t\|>calc (\S+)<\|r\|>", joined)
     assert sub_matches, "expected prefix-verb subtraction examples"
     for b, a, expr in sub_matches:
-        assert expr == f"{a}-{b}"
+        assert expr == f"{a}-{b}".replace("--", "+")
     # Verify multi-turn name-recall arcs appear
     assert any("what is my name" in d.lower() or "what's my name" in d.lower() for d in train)
 
@@ -60,7 +60,7 @@ def test_sweep_coverage_operands_timers_and_typos():
 
     from quip.data.generate import _mutate_word, conversations
 
-    joined = "\n".join(conversations(4000, seed=11))
+    joined = "\n".join(conversations(6000, seed=11))
     calc_args = re.findall(r"<\|t\|>calc (\S+)<\|r\|>", joined)
     operand_lens = {len(n) for expr in calc_args for n in re.findall(r"\d+", expr)}
     assert {7, 8, 9, 10}.issubset(operand_lens), (
@@ -116,7 +116,12 @@ def test_sweep_coverage_operands_timers_and_typos():
             r"<\|u\|>[^<]*\b(?:tims|pluss|mutiply|devide|subtrat|minuss)\b"
             r"[^<]*<\|a\|><\|t\|>calc "
         ),
-        "div0": r"<\|a\|><\|t\|>calc \d+/0<\|r\|>error",
+        "div0": r"<\|a\|><\|t\|>calc \d+/0<\|r\|>error:div0",
+        "overflow": r"<\|a\|><\|t\|>calc \d+\*\d+<\|r\|>error:overflow",
+        "chain4_div": r"<\|t\|>calc \d+/\d+/\d+/\d+<\|r\|>",
+        "chain4_sub": r"<\|t\|>calc \d+-\d+-\d+-\d+<\|r\|>",
+        "dec_parens": r"<\|t\|>calc \(\d+\.\d+[+-]\d+\.\d+\)\*\d+<\|r\|>",
+        "cumulative_add": r"<\|u\|>[^<]*(?:paid|spent|billed|logged|owe)[^<]*total\?<\|a\|><\|t\|>calc \d+\+\d+",
     }
     for feature, pattern in calc_features.items():
         assert re.search(pattern, joined, re.I), f"missing synthetic calc feature: {feature}"
@@ -139,7 +144,7 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
 
     # Every non-error tool reply template must echo {r}
     for key, templates in persona.REPLIES.items():
-        if key in ("calc_error", "calc_div0"):
+        if key in ("calc_error", "calc_div0", "calc_overflow", "timer_error", "cancel_timer_error", "tool_error"):
             continue
         for tmpl in templates:
             assert "{r}" in tmpl, f"missing {{r}} placeholder in persona.REPLIES[{key!r}]: {tmpl!r}"
@@ -233,12 +238,23 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
     assert re.search(r"<\|u\|>[^<]*whats the tim\b[^<]*<\|a\|><\|t\|>time<\|r\|>", joined, re.I), (
         "expected 'whats the tim' clock phrasing"
     )
+    # 512-ctx long-context conversations, all typed error codes, and negated cancel_timer abstentions
+    assert any(d.count("<|u|>") >= 8 for d in docs), "expected long 8+ turn 512-ctx conversations"
+    for code in ("error:div0", "error:overflow", "error:calc", "error:timer", "error:cancel_timer"):
+        assert f"<|r|>{code}<|a|>" in joined, f"missing synthetic typed error {code}"
+    assert re.search(
+        r"<\|u\|>[^<]*(?:don't cancel|do not cancel|keep my timers|leave the timer|don't stop the timer)"
+        r"[^<]*<\|a\|>(?!<\|t\|>)",
+        joined, re.I,
+    ), "expected negated cancel_timer abstention"
 
     # Every generated tool call must pass the engine-side number-grounding guard
     from quip.tools import parse_call, tool_args_grounded
 
+    banter_carryover = 0
     for d in docs[:3000]:
         prev = None
+        banter_gap = 0
         for turn in d.split("<|e|>")[0].split("<|u|>")[1:]:
             user_msg, _, rest = turn.partition("<|a|>")
             if "<|t|>" in rest:
@@ -248,6 +264,13 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
                 assert call is not None and tool_args_grounded(call, user_msg, prev_result=prev), (
                     f"ungrounded generated call: user={user_msg!r} call={call} prev={prev!r}"
                 )
-                prev = res if (call.name == "calc" and res != "error") else None
+                if call.name == "calc" and banter_gap == 1 and prev and prev in call.arg:
+                    banter_carryover += 1
+                prev = res if (call.name == "calc" and not res.startswith("error")) else None
+                banter_gap = 0
+            elif prev is not None and banter_gap == 0:
+                banter_gap = 1
             else:
                 prev = None
+                banter_gap = 0
+    assert banter_carryover > 0, "expected calc -> banter -> calc carryover turns"

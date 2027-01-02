@@ -152,7 +152,9 @@ def test_protocol_and_execute():
     with pytest.raises(ValueError):
         format_call(Call("shell", "ls"))
     assert execute_call(Call("calc", "47*83")) == "3901"
-    assert execute_call(Call("calc", "1/0")) == "error"
+    assert execute_call(Call("calc", "1/0")) == "error:div0"
+    assert execute_call(Call("calc", "9999999999*9999999999")) == "error:overflow"
+    assert execute_call(Call("calc", "42")) == "error:calc"
     for (h, m), want in (
         ((0, 0), "12:00 AM"),
         ((0, 5), "12:05 AM"),
@@ -169,15 +171,15 @@ def test_protocol_and_execute():
     assert execute_call(Call("timer", "7m14s")) == "434"
     assert execute_call(Call("timer", "1h30m")) == "5400"
     assert execute_call(Call("timer", "2m30s")) == "150"
-    assert execute_call(Call("timer", "0s")) == "error"
-    assert execute_call(Call("timer", "0h")) == "error"
-    assert execute_call(Call("timer", "15m1h")) == "error"
-    assert execute_call(Call("timer", "5m5m")) == "error"
+    assert execute_call(Call("timer", "0s")) == "error:timer"
+    assert execute_call(Call("timer", "0h")) == "error:timer"
+    assert execute_call(Call("timer", "15m1h")) == "error:timer"
+    assert execute_call(Call("timer", "5m5m")) == "error:timer"
     assert execute_call(Call("cancel_timer", "all")) == "0"
     assert execute_call(Call("cancel_timer", "all"), on_cancel_timer=lambda t: 2 if t is None else 0) == "2"
     assert execute_call(Call("cancel_timer", "5m"), on_cancel_timer=lambda t: 1 if t == 300 else 0) == "1"
-    assert execute_call(Call("cancel_timer", "0m")) == "error"
-    assert execute_call(Call("cancel_timer", "all"), on_cancel_timer=lambda _: -1) == "error"
+    assert execute_call(Call("cancel_timer", "0m")) == "error:cancel_timer"
+    assert execute_call(Call("cancel_timer", "all"), on_cancel_timer=lambda _: -1) == "error:cancel_timer"
 
 
 def test_eval_disables_rep_penalty_in_tool_mode():

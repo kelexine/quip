@@ -121,7 +121,7 @@ def test_bundled_curated_dataset():
     curated = Path(__file__).resolve().parents[1] / "curated/quip_curated.jsonl"
     assert curated.exists()
     docs = list(from_jsonl(curated))
-    assert len(docs) >= 8900
+    assert len(docs) >= 10000
     assert len(docs) == len(set(docs)), "duplicate entries in curated/quip_curated.jsonl"
     spelled_num = re.compile(
         r"\b(?:twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
@@ -160,7 +160,10 @@ def test_bundled_curated_dataset():
     has_cancel_timer_dur = False
     has_time_12h = False
     has_negated_timer_chat = False
+    has_negated_cancel_chat = False
     has_incomplete_math_chat = False
+    has_long_dialogue = False
+    curated_error_codes: set[str] = set()
     stress_numeric_chat: set[str] = set()
     has_ten_digit_calc = False
     singular_long_hour = False
@@ -168,16 +171,22 @@ def test_bundled_curated_dataset():
         "add", "what is", "what's", "plus", "minus", "times", "divided by",
         "compute", "calculate", "solve", "+ 7", "- 3", "5 +", "7 times",
     }
+    crime_digits_count = 0
     for line, doc in zip(curated.read_text(encoding="ascii").splitlines(), docs):
         turns = json.loads(line)["turns"]
         assert "i'm sorry" not in doc.lower() and "i am sorry" not in doc.lower()
+        if len(turns) // 2 >= 6:
+            has_long_dialogue = True
         prev_calc = None
+        banter_gap = 0
         for idx in range(1, len(turns), 2):
             user = turns[idx - 1]
             t = turns[idx]
             reply_text = t["reply"] if isinstance(t, dict) else t
             assert not absurd_prompt.search(user), f"absurd curated prompt: {user!r}"
             assert not stale_reply.search(reply_text), f"stale/grammar reply: {user!r} -> {reply_text!r}"
+            if re.search(r"\bcrime\b.*\bdigits\b", reply_text, re.I):
+                crime_digits_count += 1
             for r_pat, u_req in leak_rules:
                 assert not (r_pat.search(reply_text) and not u_req.search(user)), (
                     f"bucket-mismatch leak: {user!r} -> {reply_text!r}"
@@ -188,9 +197,16 @@ def test_bundled_curated_dataset():
                 assert tool_args_grounded(call, user, prev_result=prev_calc), (
                     f"ungrounded curated call: user={user!r} call={call} prev={prev_calc!r}"
                 )
+                assert t["result"] != "error", f"untyped bare error in curated data: {t}"
+                if t["result"].startswith("error:"):
+                    curated_error_codes.add(t["result"])
+                if call.name == "calc" and "/(" in call.arg and "(" not in user:
+                    assert not re.search(r"/\((\d+)(?:-\1|\*0)\)", call.arg), (
+                        f"unparenthesized precedence-violating div0 prompt: {user!r} -> {call.arg!r}"
+                    )
                 if call.name in ("calc", "timer"):
                     assert execute_call(call) == t["result"]
-                    if t["result"] != "error":
+                    if not t["result"].startswith("error"):
                         assert t["result"] in t["reply"] or not spelled_num.search(t["reply"]), (
                             f"spelled number replacing digit result in tool reply: {t}"
                         )
@@ -201,9 +217,11 @@ def test_bundled_curated_dataset():
                     assert t["result"] in t["reply"], f"time result missing in reply: {t}"
                     has_time_12h = True
                 elif call.name == "cancel_timer":
-                    assert execute_call(call) != "error" and t["result"].isdigit(), (
-                        f"invalid curated cancel_timer row: {t}"
-                    )
+                    exec_res = execute_call(call)
+                    if exec_res.startswith("error"):
+                        assert t["result"] == exec_res, f"mismatched cancel_timer error in curated data: {t}"
+                    else:
+                        assert t["result"].isdigit(), f"invalid curated cancel_timer row: {t}"
                     if call.arg in ("", "all"):
                         has_cancel_timer_all = True
                     else:
@@ -248,12 +266,16 @@ def test_bundled_curated_dataset():
                         n = int(call.arg[:-1])
                         if n > 24 and re.search(r"\bhour\b", user, re.IGNORECASE):
                             singular_long_hour = True
-                prev_calc = t["result"] if (call.name == "calc" and t["result"] != "error") else None
+                prev_calc = t["result"] if (call.name == "calc" and not t["result"].startswith("error")) else None
+                banter_gap = 0
             else:
                 ul = user.lower()
                 if any(p in ul for p in ("don't set a timer", "do not start a", "do not set any timer",
                                          "no timer for", "hold off on a")):
                     has_negated_timer_chat = True
+                if any(p in ul for p in ("don't cancel", "do not cancel", "keep my timers",
+                                         "leave the timer", "don't stop the timer")):
+                    has_negated_cancel_chat = True
                 normalized = user.strip(" .?!").lower()
                 if (normalized in incomplete_asks
                         or normalized in ("timer for minutes", "set a timer for minutes")):
@@ -270,7 +292,17 @@ def test_bundled_curated_dataset():
                     stress_numeric_chat.add("scored")
                 if re.search(r"\b\d+ days until my exam\b", ul):
                     stress_numeric_chat.add("days_exam")
-                prev_calc = None
+                if prev_calc is not None and banter_gap == 0:
+                    banter_gap = 1
+                else:
+                    prev_calc = None
+                    banter_gap = 0
+    assert crime_digits_count == 0, f"cliche 'crime ... digits' replies leaked: {crime_digits_count}"
+    assert has_long_dialogue, "expected long 6+ turn curated dialogues for 512-ctx"
+    assert {"error:div0", "error:overflow", "error:calc", "error:timer", "error:cancel_timer"}.issubset(
+        curated_error_codes
+    ), f"missing typed error codes in curated data: {curated_error_codes}"
+    assert has_negated_cancel_chat, "expected negated cancel_timer hard negatives in curated data"
     assert has_ten_digit_calc, "expected 10-digit calc operands in curated data"
     assert singular_long_hour, "expected high singular-hour timer examples"
     assert all(calc_coverage.values()), f"missing curated calc coverage: {calc_coverage}"
@@ -327,7 +359,7 @@ def test_bundled_pretrain_math_dataset():
     assert math_path.exists()
     raw = math_path.read_text(encoding="ascii")
     docs = list(from_jsonl(math_path))
-    assert len(docs) == 1000
+    assert len(docs) == 2500
     assert len(docs) == len(set(docs)), "duplicate entries in curated/pretrain_math.jsonl"
     assert all("<|t|>" not in d for d in docs), "pretrain_math.jsonl must stay tool-less (pretrain-only)"
     assert raw.isascii()
