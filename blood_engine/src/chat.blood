@@ -111,7 +111,7 @@ pub fn chat_turn(
     msg: str,
     fixed_now: Option<ClockTime>,
     output_mode: TurnOutputMode,
-    on_timer: (i64) -> bool,
+    on_timer_op: (TimerOp) -> i64,
 ) -> TurnResult needs { std.sys.Clock, std.sys.Stdio } {
     let stream_stdout = output_mode != TurnOutputMode.Silent
     let show_tools = output_mode == TurnOutputMode.StreamWithTools
@@ -261,7 +261,7 @@ pub fn chat_turn(
             fixed_now,
             stream_stdout,
             show_tools,
-            on_timer,
+            on_timer_op,
             mut stats,
             mut reply_text,
         )
@@ -297,7 +297,7 @@ priv fn run_tool_followup(
     fixed_now: Option<ClockTime>,
     stream_stdout: bool,
     show_tools: bool,
-    on_timer: (i64) -> bool,
+    on_timer_op: (TimerOp) -> i64,
     mut stats: QuipTurnStats,
     mut reply_text: str,
 ) -> ToolFollowupOut needs { std.sys.Clock, std.sys.Stdio } {
@@ -316,7 +316,7 @@ priv fn run_tool_followup(
         kind = call.kind
         arg_out = call.arg.clone()
         if tool_args_grounded(call, user_msg, prev_opt) {
-            let res = exec_call(call, fixed_now, on_timer)
+            let res = exec_call(call, fixed_now, on_timer_op)
             if call.kind == QuipToolKind.Calc && res != "error" {
                 chat.last_tool_result = res.clone()
             }

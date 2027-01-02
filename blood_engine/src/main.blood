@@ -68,6 +68,24 @@ priv fn schedule_timer(mut ctx: CliCtx, seconds: i64) -> bool {
     false
 }
 
+priv fn cancel_timers(mut ctx: CliCtx, target_secs: i64) -> i64 {
+    let now = now_ns()
+    let removed = 0i64
+    let i = 0u64
+    while i < MAX_TIMERS {
+        if ctx.timers[i].active {
+            if now >= ctx.timers[i].due_ns {
+                ctx.timers[i].active = false
+            } else if target_secs == 0i64 || ctx.timers[i].secs == target_secs {
+                ctx.timers[i].active = false
+                removed = removed + 1i64
+            }
+        }
+        i = i + 1u64
+    }
+    removed
+}
+
 priv fn check_timers(mut ctx: CliCtx, show_all: bool) needs { std.sys.Stdio } {
     let now = now_ns()
     let any = false
@@ -352,7 +370,14 @@ priv fn run_parity(mut chat: QuipChat, text: str, steps: u64) -> u8 needs { std.
     0u8
 }
 
-priv fn noop_timer(_secs: i64) -> bool { true }
+priv fn handle_timer_op(mut ctx: CliCtx, op: TimerOp) -> i64 {
+    match op {
+        TimerOp.Schedule { secs } => if schedule_timer(mut ctx, secs) { 0i64 } else { -1i64 },
+        TimerOp.Cancel { secs } => cancel_timers(mut ctx, secs),
+    }
+}
+
+priv fn noop_timer_op(_op: TimerOp) -> i64 { 0i64 }
 
 priv fn run_benchmark(mut chat: QuipChat, runs: u64, json_mode: bool) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     chat.cfg.temperature = 0.0f32
@@ -368,7 +393,7 @@ priv fn run_benchmark(mut chat: QuipChat, runs: u64, json_mode: bool) -> u8 need
             "what is 47 times 83?",
             Option.None,
             TurnOutputMode.Silent,
-            noop_timer,
+            noop_timer_op,
         )
         if res.status != QuipChatStatus.Ok && res.status != QuipChatStatus.OkAfterReset {
             return 1u8
@@ -408,7 +433,7 @@ priv fn cli_turn(mut chat: QuipChat, mut ctx: CliCtx, line: str) -> u8 needs { s
         line,
         Option.None,
         mode,
-        |secs| { schedule_timer(mut ctx, secs) },
+        |op| { handle_timer_op(mut ctx, op) },
     )
     match res.status {
         QuipChatStatus.Empty => {

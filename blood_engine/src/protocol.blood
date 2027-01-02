@@ -12,6 +12,7 @@ pub enum QuipToolKind {
     Calc,
     Time,
     Timer,
+    CancelTimer,
 }
 
 pub fn tool_kind_str(k: QuipToolKind) -> str {
@@ -19,6 +20,7 @@ pub fn tool_kind_str(k: QuipToolKind) -> str {
         QuipToolKind.Calc => "calc",
         QuipToolKind.Time => "time",
         QuipToolKind.Timer => "timer",
+        QuipToolKind.CancelTimer => "cancel_timer",
         QuipToolKind.None => "none",
     }
 }
@@ -32,6 +34,12 @@ pub struct QuipCall {
 pub struct ClockTime {
     pub hour: u8,
     pub min: u8,
+}
+
+@derive(Copy)
+pub enum TimerOp {
+    Schedule { secs: i64 },
+    Cancel { secs: i64 },
 }
 
 @derive(Copy)
@@ -79,6 +87,8 @@ pub fn parse_call(text: str) -> Option<QuipCall> {
         QuipToolKind.Time
     } else if name == "timer" {
         QuipToolKind.Timer
+    } else if name == "cancel_timer" {
+        QuipToolKind.CancelTimer
     } else {
         return Option.None
     }
@@ -477,7 +487,7 @@ priv fn count_word_grounded(
         count = count + 1u64
     }
     match kind {
-        QuipToolKind.Timer => {
+        QuipToolKind.Timer | QuipToolKind.CancelTimer => {
             let has_h = timer_unit_direct(msg, 104u8)
             let has_m = timer_unit_direct(msg, 109u8)
             let has_u_m = timer_units.u1 == 109u8 || timer_units.u2 == 109u8
@@ -587,6 +597,18 @@ pub fn tool_args_grounded(call: QuipCall, user_msg: str, prev_result: Option<str
     match call.kind {
         QuipToolKind.Time => return true,
         QuipToolKind.None => return false,
+        QuipToolKind.CancelTimer => {
+            if call.arg == "" || call.arg == "all" {
+                return true
+            }
+            let .Some(tu) = parse_timer_units(call.arg) else { return false }
+            if !timer_unit_grounded(user_msg, tu.u1)
+                || (tu.u2 != 0u8 && !timer_unit_grounded(user_msg, tu.u2))
+            {
+                return false
+            }
+            timer_units = tu
+        },
         QuipToolKind.Timer => {
             let .Some(tu) = parse_timer_units(call.arg) else { return false }
             if !timer_unit_grounded(user_msg, tu.u1)
@@ -730,11 +752,25 @@ priv fn fmt_two_digits(v: u8) -> str {
     out
 }
 
+priv fn fmt_time_12h(hour: u8, min: u8) -> str {
+    let hr = if hour > 23u8 { 23u8 } else { hour }
+    let mn = if min > 59u8 { 59u8 } else { min }
+    let period = if hr < 12u8 { "AM" } else { "PM" }
+    let rem = hr % 12u8
+    let h12 = if rem == 0u8 { 12u8 } else { rem }
+    let hs = std.text.with_capacity(2u64)
+    std.text.push_u64(mut hs, h12.to_u64())
+    let mm = fmt_two_digits(mn)
+    "$hs:$mm $period"
+}
+
 /// Execute a parsed tool call and return its string result (`"error"` on failure).
+/// `on_timer_op` receives `TimerOp.Schedule { secs }` (return >= 0 ok, < 0 error)
+/// or `TimerOp.Cancel { secs }` (`0` = all, `> 0` = matching duration; return count >= 0, < 0 error).
 pub fn exec_call(
     call: QuipCall,
     fixed_now: Option<ClockTime>,
-    on_timer: (i64) -> bool,
+    on_timer_op: (TimerOp) -> i64,
 ) -> str needs { std.sys.Clock } {
     match call.kind {
         QuipToolKind.Calc => {
@@ -742,17 +778,30 @@ pub fn exec_call(
         },
         QuipToolKind.Time => {
             let ct = if fixed_now is .Some(f) { f } else { local_hh_mm() }
-            let hh = fmt_two_digits(ct.hour)
-            let mm = fmt_two_digits(ct.min)
-            "$hh:$mm"
+            fmt_time_12h(ct.hour, ct.min)
         },
         QuipToolKind.Timer => {
             let .Some(secs) = parse_timer_seconds(call.arg) else { return "error" }
-            if !on_timer(secs) {
+            if on_timer_op(TimerOp.Schedule { secs: secs }) < 0i64 {
                 return "error"
             }
             let out = std.text.with_capacity(16u64)
             std.text.push_i64(mut out, secs)
+            out
+        },
+        QuipToolKind.CancelTimer => {
+            let target = if call.arg == "" || call.arg == "all" {
+                0i64
+            } else {
+                let .Some(secs) = parse_timer_seconds(call.arg) else { return "error" }
+                secs
+            }
+            let removed = on_timer_op(TimerOp.Cancel { secs: target })
+            if removed < 0i64 {
+                return "error"
+            }
+            let out = std.text.with_capacity(16u64)
+            std.text.push_i64(mut out, removed)
             out
         },
         QuipToolKind.None => "error",

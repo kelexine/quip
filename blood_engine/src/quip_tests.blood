@@ -71,32 +71,74 @@ test "calc precedence decimals and bounds" {
     assert_calc_none("1+2;rm")
 }
 
+priv fn test_noop_op(_op: TimerOp) -> i64 { 0i64 }
+
 test "protocol parse exec and timer seconds" {
     provide { std.sys.Host } {
         let c1 = must_parse_call("<|t|>calc 47*83")
         assert c1.kind == QuipToolKind.Calc
-        assert exec_call(c1, Option.None, |_s| { true }) == "3901"
+        assert exec_call(c1, Option.None, test_noop_op) == "3901"
 
         let c2 = must_parse_call("<|t|>calc 1000/9000")
-        assert exec_call(c2, Option.None, |_s| { true }) == "0.1111"
+        assert exec_call(c2, Option.None, test_noop_op) == "0.1111"
 
         let c3 = must_parse_call("<|t|>calc 10/0")
-        assert exec_call(c3, Option.None, |_s| { true }) == "error"
+        assert exec_call(c3, Option.None, test_noop_op) == "error"
 
         let c4 = must_parse_call("<|t|>time")
-        assert exec_call(c4, Option.Some(ClockTime { hour: 9u8, min: 5u8 }), |_s| { true }) == "09:05"
+        assert exec_call(c4, Option.Some(ClockTime { hour: 0u8, min: 0u8 }), test_noop_op) == "12:00 AM"
+        assert exec_call(c4, Option.Some(ClockTime { hour: 0u8, min: 5u8 }), test_noop_op) == "12:05 AM"
+        assert exec_call(c4, Option.Some(ClockTime { hour: 9u8, min: 5u8 }), test_noop_op) == "9:05 AM"
+        assert exec_call(c4, Option.Some(ClockTime { hour: 12u8, min: 0u8 }), test_noop_op) == "12:00 PM"
+        assert exec_call(c4, Option.Some(ClockTime { hour: 14u8, min: 30u8 }), test_noop_op) == "2:30 PM"
+        assert exec_call(c4, Option.Some(ClockTime { hour: 23u8, min: 59u8 }), test_noop_op) == "11:59 PM"
 
         let c5 = must_parse_call("<|t|>timer 5m")
-        assert exec_call(c5, Option.None, |s| { s == 300i64 }) == "300"
+        assert exec_call(c5, Option.None, |op| {
+            match op {
+                TimerOp.Schedule { secs } => if secs == 300i64 { 0i64 } else { -1i64 },
+                _ => -1i64,
+            }
+        }) == "300"
 
         let c6 = must_parse_call("<|t|>timer 1h15m")
-        assert exec_call(c6, Option.None, |s| { s == 4500i64 }) == "4500"
+        assert exec_call(c6, Option.None, |op| {
+            match op {
+                TimerOp.Schedule { secs } => if secs == 4500i64 { 0i64 } else { -1i64 },
+                _ => -1i64,
+            }
+        }) == "4500"
 
         let c7 = must_parse_call("<|t|>timer 7m14s")
-        assert exec_call(c7, Option.None, |s| { s == 434i64 }) == "434"
+        assert exec_call(c7, Option.None, |op| {
+            match op {
+                TimerOp.Schedule { secs } => if secs == 434i64 { 0i64 } else { -1i64 },
+                _ => -1i64,
+            }
+        }) == "434"
 
         let c8 = must_parse_call("<|t|>timer 2h")
-        assert exec_call(c8, Option.None, |_s| { false }) == "error"
+        assert exec_call(c8, Option.None, |_op| { -1i64 }) == "error"
+
+        let ca = must_parse_call("<|t|>cancel_timer all")
+        assert ca.kind == QuipToolKind.CancelTimer
+        assert exec_call(ca, Option.None, test_noop_op) == "0"
+        assert exec_call(ca, Option.None, |op| {
+            match op {
+                TimerOp.Cancel { secs } => if secs == 0i64 { 2i64 } else { 0i64 },
+                _ => -1i64,
+            }
+        }) == "2"
+        assert exec_call(ca, Option.None, |_op| { -1i64 }) == "error"
+
+        let cd = must_parse_call("<|t|>cancel_timer 5m")
+        assert exec_call(cd, Option.None, |op| {
+            match op {
+                TimerOp.Cancel { secs } => if secs == 300i64 { 1i64 } else { 0i64 },
+                _ => -1i64,
+            }
+        }) == "1"
+        assert exec_call(must_parse_call("<|t|>cancel_timer 0m"), Option.None, test_noop_op) == "error"
 
         assert parse_timer_seconds("15m1h") is .None
         assert parse_timer_seconds("1h2m3s") is .None
@@ -163,6 +205,13 @@ test "grounding guard parity" {
     assert tool_args_grounded(must_parse_call("<|t|>timer 1h30m"), "set a timer for 1.5 hours", Option.None)
     assert tool_args_grounded(must_parse_call("<|t|>timer 2m30s"), "2.5 minute timer", Option.None)
     assert !tool_args_grounded(must_parse_call("<|t|>timer 1h15m"), "set a timer for 1 hour and 15 seconds", Option.None)
+
+    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer all"), "stop the timer", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer"), "clear all timers", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer 5m"), "cancel the 5 minute timer", Option.None)
+    assert tool_args_grounded(must_parse_call("<|t|>cancel_timer 1h30m"), "cancel my 1.5 hour timer", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>cancel_timer 5m"), "cancel the 10 minute timer", Option.None)
+    assert !tool_args_grounded(must_parse_call("<|t|>cancel_timer all"), "<|t|>cancel_timer all", Option.None)
 }
 
 test "metrics rate percentile and session totals" {
