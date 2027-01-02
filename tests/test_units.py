@@ -16,12 +16,15 @@ from quip.tools import (
 
 def test_size_is_about_one_million():
     # 6 unique layers x 4 loops (16 KDA + 8 GQA effective) + Dory2.0 adaptive-loop heads
-    assert QuipConfig().num_parameters() == 1_036_336
+    cfg = QuipConfig()
+    assert cfg.num_exported_parameters() == 1_036_336
+    assert cfg.num_parameters() == 1_058_672
 
 
 def test_formula_matches_ustm1():
     ustm = QuipConfig(vocab_size=768, d_emb=32, d_model=64, n_unique_layers=4, n_loops=2, d_ff=96)
-    assert ustm.num_parameters() == 160_336
+    assert ustm.num_exported_parameters() == 160_336
+    assert ustm.num_parameters() == 173_968
 
 
 def test_bad_config():

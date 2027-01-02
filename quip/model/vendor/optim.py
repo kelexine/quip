@@ -168,7 +168,7 @@ class HybridMuonAdamW:
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            is_loop_cond = name.startswith(("loop_entry_", "loop_exit_", "loop_final_"))
+            is_loop_cond = name.startswith(("loop_cond.", "loop_entry_", "loop_exit_", "loop_final_"))
             is_hidden_2d = (
                 use_muon
                 and p.ndim == 2

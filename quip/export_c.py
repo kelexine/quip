@@ -143,16 +143,17 @@ def export_qbin(ckpt: Path, tokenizer_path: Path, out: Path) -> dict[str, int]:
     add_fp16(model.loop_gate.weight)
     add_fp16(model.loop_gate.bias)
     add_fp16(model.loop_gamma)
-    add_fp16(model.loop_entry_scale)
-    add_fp16(model.loop_entry_shift)
-    add_fp16(model.loop_entry_hin)
-    add_fp16(model.loop_exit_gate)
-    add_fp16(model.loop_final_scale)
-    add_fp16(model.loop_final_shift)
+    e_scale, e_shift, e_hin, exit_gate, f_scale, f_shift = model.loop_cond.materialize()
+    add_fp16(e_scale)
+    add_fp16(e_shift)
+    add_fp16(e_hin)
+    add_fp16(exit_gate)
+    add_fp16(f_scale)
+    add_fp16(f_shift)
 
     n_mxfp4_blocks = len(exp_buf)
     n_fp16_params = len(fp16_buf) // 2
-    assert n_mxfp4_blocks * 32 + n_fp16_params == cfg.num_parameters()
+    assert n_mxfp4_blocks * 32 + n_fp16_params == cfg.num_exported_parameters()
 
     blob, offs, lens, byte_to_tok, merges = _extract_bpe(tokenizer_path, cfg.vocab_size)
     header = struct.pack(
@@ -184,7 +185,7 @@ def export_qbin(ckpt: Path, tokenizer_path: Path, out: Path) -> dict[str, int]:
     return {
         "version": VERSION,
         "bytes": total_bytes,
-        "params": cfg.num_parameters(),
+        "params": cfg.num_exported_parameters(),
         "mxfp4_blocks": n_mxfp4_blocks,
         "fp16_params": n_fp16_params,
         "merges": len(merges),

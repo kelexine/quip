@@ -35,7 +35,8 @@ class QuipConfig:
             return (idx + 1) % 3 != 0
         return idx != n - 1
 
-    def num_parameters(self) -> int:
+    def num_exported_parameters(self) -> int:
+        """Exact parameter count packed into a self-contained .qbin v2 binary."""
         d, n_q, n = self.d_model, self.n_q_heads, self.n_unique_layers
         d_head = d // n_q
         n_gqa = sum(not self.is_kda_layer(i) for i in range(n))
@@ -51,3 +52,14 @@ class QuipConfig:
         adaptive = d * d + 2 * d + (3 * n_entry + n_slots + 2 * self.n_loops) * d
         return (self.vocab_size * self.d_emb + self.d_emb * d + shared + kda + gqa
                 + n * self.n_loops * per_pass + d + adaptive)
+
+    def num_parameters(self) -> int:
+        """Exact PyTorch training parameter count (LoopConditioner MLP folds into per-(i, k) tables on export)."""
+        d = self.d_model
+        n_slots = self.n_loops * (self.n_loops + 1) // 2
+        n_entry = self.n_loops * (self.n_loops - 1) // 2
+        table_params = (3 * n_entry + n_slots + 2 * self.n_loops) * d
+        d_cond, cond_in = 32, 16
+        n_heads = 6 if self.n_loops > 1 else 3
+        cond_params = (cond_in * d_cond + d_cond) + (d_cond * d_cond + d_cond) + n_heads * (d_cond * d + d)
+        return self.num_exported_parameters() - table_params + cond_params

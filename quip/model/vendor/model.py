@@ -476,6 +476,117 @@ class PassAdapter(nn.Module):
             self.register_parameter("v_lambda", None)
 
 
+LOOP_COND_FREQS = (1.0, 2.0, 4.0, 8.0)
+LOOP_COND_DIM = 32
+
+
+class LoopConditioner(nn.Module):
+    """Dory2.0 §2.3 shared loop-conditioning MLP c_i = MLP([phi(tau_i), phi(kappa)])
+    with zero-initialized linear projection heads. All outputs fold into exact per-(i, k)
+    lookup tables at .qbin v2 export time so inference pays zero extra FLOPs or bytes."""
+
+    def __init__(self, d_model: int, n_loops: int, d_cond: int = LOOP_COND_DIM):
+        super().__init__()
+        self.d_model = d_model
+        self.n_loops = n_loops
+        self.d_cond = d_cond
+        cond_in = 4 * len(LOOP_COND_FREQS)
+        self.mlp = nn.Sequential(
+            nn.Linear(cond_in, d_cond),
+            nn.SiLU(),
+            nn.Linear(d_cond, d_cond),
+            nn.SiLU(),
+        )
+        self.exit_gate = nn.Linear(d_cond, d_model)
+        self.final_scale = nn.Linear(d_cond, d_model)
+        self.final_shift = nn.Linear(d_cond, d_model)
+        if n_loops > 1:
+            self.entry_scale: nn.Linear | None = nn.Linear(d_cond, d_model)
+            self.entry_shift: nn.Linear | None = nn.Linear(d_cond, d_model)
+            self.entry_hin: nn.Linear | None = nn.Linear(d_cond, d_model)
+        else:
+            self.entry_scale = None
+            self.entry_shift = None
+            self.entry_hin = None
+        for head in (
+            self.exit_gate, self.final_scale, self.final_shift,
+            self.entry_scale, self.entry_shift, self.entry_hin,
+        ):
+            if head is not None:
+                nn.init.zeros_(head.weight)
+                nn.init.zeros_(head.bias)
+
+        rows: list[list[float]] = []
+        for k in range(1, n_loops + 1):
+            kap = k / n_loops
+            for i in range(1, k + 1):
+                tau = i / k
+                row: list[float] = []
+                for val in (tau, kap):
+                    for freq in LOOP_COND_FREQS:
+                        row.append(math.sin(math.pi * freq * val))
+                    for freq in LOOP_COND_FREQS:
+                        row.append(math.cos(math.pi * freq * val))
+                rows.append(row)
+        self.register_buffer("cond_feats", torch.tensor(rows, dtype=torch.float32), persistent=False)
+
+    def _encode_slice(self, start: int, end: int) -> torch.Tensor:
+        x = self.cond_feats[start:end].float()
+        x = F.silu(F.linear(x, self.mlp[0].weight.float(), self.mlp[0].bias.float()))
+        return F.silu(F.linear(x, self.mlp[2].weight.float(), self.mlp[2].bias.float()))
+
+    def for_depth(
+        self, k: int
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        start = k * (k - 1) // 2
+        c = self._encode_slice(start, start + k)  # (k, d_cond)
+        exit_g = F.linear(c, self.exit_gate.weight.float(), self.exit_gate.bias.float())
+        c_final = c[-1]
+        f_scale = F.linear(c_final, self.final_scale.weight.float(), self.final_scale.bias.float())
+        f_shift = F.linear(c_final, self.final_shift.weight.float(), self.final_shift.bias.float())
+        if k > 1 and self.entry_scale is not None:
+            c_ent = c[1:]
+            e_scale = F.linear(c_ent, self.entry_scale.weight.float(), self.entry_scale.bias.float())
+            e_shift = F.linear(c_ent, self.entry_shift.weight.float(), self.entry_shift.bias.float())
+            e_hin = F.linear(c_ent, self.entry_hin.weight.float(), self.entry_hin.bias.float())
+            return e_scale, e_shift, e_hin, exit_g, f_scale, f_shift
+        return None, None, None, exit_g, f_scale, f_shift
+
+    @torch.no_grad()
+    def materialize(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Precompute exact per-(i, k) tables matching the .qbin v2 inference layout."""
+        n_slots = self.n_loops * (self.n_loops + 1) // 2
+        c_all = self._encode_slice(0, n_slots)
+        exit_gate = F.linear(c_all, self.exit_gate.weight.float(), self.exit_gate.bias.float())
+        final_idx = [k * (k + 1) // 2 - 1 for k in range(1, self.n_loops + 1)]
+        c_final = c_all[final_idx]
+        final_scale = F.linear(c_final, self.final_scale.weight.float(), self.final_scale.bias.float())
+        final_shift = F.linear(c_final, self.final_shift.weight.float(), self.final_shift.bias.float())
+        entry_idx = [
+            k * (k - 1) // 2 + i
+            for k in range(2, self.n_loops + 1)
+            for i in range(1, k)
+        ]
+        if entry_idx and self.entry_scale is not None:
+            c_ent = c_all[entry_idx]
+            entry_scale = F.linear(c_ent, self.entry_scale.weight.float(), self.entry_scale.bias.float())
+            entry_shift = F.linear(c_ent, self.entry_shift.weight.float(), self.entry_shift.bias.float())
+            entry_hin = F.linear(c_ent, self.entry_hin.weight.float(), self.entry_hin.bias.float())
+        else:
+            empty = torch.empty((0, self.d_model), dtype=torch.float32, device=c_all.device)
+            entry_scale = entry_shift = entry_hin = empty
+        return entry_scale, entry_shift, entry_hin, exit_gate, final_scale, final_shift
+
+
 class CalcSeekModel(nn.Module):
     def __init__(self, cfg: CalcSeekConfig, canon_lut: list[int] | None = None):
         super().__init__()
@@ -526,20 +637,13 @@ class CalcSeekModel(nn.Module):
         )
         self.final_norm = RMSNorm(cfg.d_model)
 
-        # Dory2.0 adaptive-delta update (W_beta, b_beta, gamma) + zero-init per-(i, k) conditioning.
+        # Dory2.0 adaptive-delta update (W_beta, b_beta, gamma) + shared (tau_i, kappa) conditioning.
         # All heads are zero-initialized so every k in 1..K starts as an exact 1-loop identity.
-        n_slots = cfg.n_loops * (cfg.n_loops + 1) // 2
-        n_entry = cfg.n_loops * (cfg.n_loops - 1) // 2
         self.loop_gate = nn.Linear(cfg.d_model, cfg.d_model, bias=True)
         nn.init.zeros_(self.loop_gate.weight)
         nn.init.zeros_(self.loop_gate.bias)
         self.loop_gamma = nn.Parameter(torch.zeros(cfg.d_model))
-        self.loop_entry_scale = nn.Parameter(torch.zeros(n_entry, cfg.d_model))
-        self.loop_entry_shift = nn.Parameter(torch.zeros(n_entry, cfg.d_model))
-        self.loop_entry_hin = nn.Parameter(torch.zeros(n_entry, cfg.d_model))
-        self.loop_exit_gate = nn.Parameter(torch.zeros(n_slots, cfg.d_model))
-        self.loop_final_scale = nn.Parameter(torch.zeros(cfg.n_loops, cfg.d_model))
-        self.loop_final_shift = nn.Parameter(torch.zeros(cfg.n_loops, cfg.d_model))
+        self.loop_cond = LoopConditioner(cfg.d_model, cfg.n_loops)
 
         if cfg.use_rope:
             cos, sin = precompute_rope(cfg.d_model // cfg.n_q_heads, cfg.max_seq_len)
@@ -596,6 +700,7 @@ class CalcSeekModel(nn.Module):
         idx: torch.Tensor,
         targets: torch.Tensor | None = None,
         n_loops_override: int | None = None,
+        use_loop_cond: bool = True,
     ):
         n_loops_run = self.cfg.n_loops if n_loops_override is None else n_loops_override
         if not 1 <= n_loops_run <= self.cfg.n_loops:
@@ -635,6 +740,12 @@ class CalcSeekModel(nn.Module):
         inv_sqrt_d = 1.0 / math.sqrt(self.cfg.d_model)
         v_first = None
 
+        if use_loop_cond:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                e_scale, e_shift, e_hin, exit_g, f_scale, f_shift = self.loop_cond.for_depth(n_loops_run)
+        else:
+            e_scale = e_shift = e_hin = exit_g = f_scale = f_shift = None
+
         pass_idx = 0
         for loop_idx in range(n_loops_run):
             s0_prev, s1_prev = s0, s1
@@ -644,13 +755,15 @@ class CalcSeekModel(nn.Module):
                 s0 = s0_prev + x_f
                 s1 = s1_prev + x_f
             else:
-                es = (n_loops_run - 1) * (n_loops_run - 2) // 2 + (loop_idx - 1)
                 s_norm = s_tilde * torch.rsqrt(s_tilde.pow(2).mean(-1, keepdim=True) + 1e-6)
-                z_i = (
-                    (1.0 + self.loop_entry_scale[es].float()) * s_norm
-                    + self.loop_entry_shift[es].float()
-                    + self.loop_entry_hin[es].float() * x_f
-                )
+                if e_scale is not None:
+                    z_i = (
+                        (1.0 + e_scale[loop_idx - 1]) * s_norm
+                        + e_shift[loop_idx - 1]
+                        + e_hin[loop_idx - 1] * x_f
+                    )
+                else:
+                    z_i = s_norm
                 s0, s1 = z_i, z_i
 
             for body, (attn_w, ffn_w) in zip(self.layers, layer_weights):
@@ -724,9 +837,9 @@ class CalcSeekModel(nn.Module):
                     )
                     * F.softplus(self.loop_gamma.float())
                 )
-                slot = n_loops_run * (n_loops_run - 1) // 2 + loop_idx
                 pi_i = 1.0 if loop_idx == 0 else 0.0
-                step_i = (pi_i + self.loop_exit_gate[slot].float()) * beta_i
+                gate_mult = pi_i + exit_g[loop_idx] if exit_g is not None else pi_i
+                step_i = gate_mult * beta_i
                 s0 = s0_prev + step_i * (s0 - s0_prev)
                 if self.cfg.use_mhc:
                     s1 = s1_prev + step_i * (s1 - s1_prev)
@@ -737,10 +850,8 @@ class CalcSeekModel(nn.Module):
         if e_late is not None and self.cfg.engram_inject in ("output", "dual"):
             out = self.engram.inject_late(out, e_late)
         h_final = self.final_norm(out).float()
-        h_final = (
-            (1.0 + self.loop_final_scale[n_loops_run - 1].float()) * h_final
-            + self.loop_final_shift[n_loops_run - 1].float()
-        )
+        if f_scale is not None:
+            h_final = (1.0 + f_scale) * h_final + f_shift
         logits = self._lm_head(h_final.to(act_dtype), w_emb, w_emb_proj)
         loss = None
         if targets is not None:
