@@ -26,6 +26,8 @@ from .batching import IGNORE, Batcher
 FP16_MAX_SCALE = 65536.0
 COMPILE_MODES = ("default", "reduce-overhead", "max-autotune-no-cudagraphs", "max-autotune")
 CUDAGRAPH_MODES = ("reduce-overhead", "max-autotune")
+LR_SCHEDULES = ("wsd", "cosine")
+LR_MIN_MULT = 0.02
 TIME_CHECK_EVERY = 50
 
 
@@ -227,6 +229,8 @@ class TrainArgs:
     muon_lr: float = 2e-2
     weight_decay: float = 0.01
     warmup: int = 500
+    lr_schedule: str = "wsd"
+    decay_frac: float = 0.2
     qat_start: int = 2_000
     eval_every: int = 500
     eval_batches: int = 20
@@ -259,13 +263,24 @@ class TrainArgs:
             raise ValueError("n_loops must be 0 (config default) or in 1..32")
         if not 0.0 <= self.one_loop_prob <= 1.0:
             raise ValueError("one_loop_prob must be in [0.0, 1.0]")
+        if self.lr_schedule not in LR_SCHEDULES:
+            raise ValueError(f"lr_schedule must be one of {LR_SCHEDULES}")
+        if not 0.0 <= self.decay_frac <= 1.0:
+            raise ValueError("decay_frac must be in [0.0, 1.0]")
 
 
 def lr_multiplier(step: int, args: TrainArgs) -> float:
     if step < args.warmup:
         return (step + 1) / max(1, args.warmup)
+    if args.lr_schedule == "wsd":
+        decay_steps = int(round(args.steps * args.decay_frac))
+        decay_start = max(args.warmup, args.steps - decay_steps)
+        if step < decay_start:
+            return 1.0
+        done = min(1.0, (step - decay_start) / max(1, args.steps - decay_start))
+        return LR_MIN_MULT + (1.0 - LR_MIN_MULT) * 0.5 * (1.0 + math.cos(math.pi * done))
     done = min(1.0, (step - args.warmup) / max(1, args.steps - args.warmup))
-    return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * done))
+    return LR_MIN_MULT + (1.0 - LR_MIN_MULT) * 0.5 * (1.0 + math.cos(math.pi * done))
 
 
 def learning_rate(step: int, args: TrainArgs) -> float:
@@ -278,7 +293,11 @@ def _sample_step_loops(
     """Dory2.0 delayed mixed-depth loop schedule with 1-loop anchor override."""
     if not args.mixed_depth or cfg.n_loops <= 1:
         return None
-    mix_start = (0 if args.sft else args.steps // 2) if args.loop_mix_start < 0 else args.loop_mix_start
+    mix_start = (
+        (0 if args.sft else (2 * args.steps) // 5)
+        if args.loop_mix_start < 0
+        else args.loop_mix_start
+    )
     if step < mix_start:
         return 1
     rng = np.random.default_rng((args.seed, step, 0xD027))
@@ -394,7 +413,8 @@ def train(args: TrainArgs, cfg: QuipConfig | None = None) -> dict:
     amp_label = "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32")
     if is_main:
         print(
-            f"device={device} world={world} amp={amp_label} compile={bool(args.compile and cuda)} "
+            f"device={device} world={world} amp={amp_label} sched={args.lr_schedule} "
+            f"compile={bool(args.compile and cuda)} "
             f"batch={local_batch * world} ({local_batch}/gpu) "
             f"muon={opt.n_muon_params:,} adam={opt.n_adam_params:,}",
             flush=True,

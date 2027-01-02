@@ -118,6 +118,31 @@ def test_delayed_mixed_depth_training_and_resume(tmp_path, monkeypatch):
     full, part = weights(tmp_path / "md_full"), weights(tmp_path / "md_part")
     assert all(torch.allclose(full[k], part[k]) for k in full)
 
+    # Verify default WSD schedule (warmup -> flat 1.0 plateau -> final 20% cosine decay)
+    # and default 40% pretrain mixed-depth switch aligning with the WSD plateau.
+    wsd = TrainArgs(data=tmp_path, out=tmp_path, steps=30_000, warmup=500)
+    assert wsd.lr_schedule == "wsd" and wsd.decay_frac == 0.2
+    assert loop.lr_multiplier(0, wsd) == pytest.approx(1 / 500)
+    assert loop.lr_multiplier(499, wsd) == pytest.approx(1.0)
+    assert loop.lr_multiplier(500, wsd) == 1.0
+    assert loop.lr_multiplier(12_000, wsd) == 1.0
+    assert loop.lr_multiplier(23_999, wsd) == 1.0
+    assert loop.lr_multiplier(24_000, wsd) == pytest.approx(1.0)
+    assert loop.lr_multiplier(27_000, wsd) == pytest.approx(0.51)
+    assert loop.lr_multiplier(30_000, wsd) == pytest.approx(0.02)
+    assert loop._sample_step_loops(11_999, wsd, cfg, rank=0, world=1) == 1
+    assert any(
+        loop._sample_step_loops(12_000 + i, wsd, cfg, rank=0, world=1) != 1 for i in range(32)
+    )
+
+    cos = TrainArgs(data=tmp_path, out=tmp_path, steps=30_000, warmup=500, lr_schedule="cosine")
+    assert loop.lr_multiplier(15_250, cos) == pytest.approx(0.51)
+    assert loop.lr_multiplier(30_000, cos) == pytest.approx(0.02)
+    with pytest.raises(ValueError, match="lr_schedule"):
+        TrainArgs(data=tmp_path, out=tmp_path, lr_schedule="linear").validate()
+    with pytest.raises(ValueError, match="decay_frac"):
+        TrainArgs(data=tmp_path, out=tmp_path, decay_frac=1.5).validate()
+
 
 def test_sft_mask():
     #                 u  x  a  t   r  9  a  y   e  u  z
