@@ -1,6 +1,7 @@
 /* Author: kelexine <https://github.com/kelexine> */
 #include "quip_chat.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -54,6 +55,52 @@ static int stopped(const volatile sig_atomic_t *stop) {
     return stop && *stop;
 }
 
+static int is_ascii_digit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+/* Normalize Unicode math operators/quotes to ASCII and strip thousands commas in digit groups. */
+static void normalize_input(const char *src, char *dst, size_t dst_cap) {
+    char tmp[QUIP_CHAT_MAX_INPUT + 1];
+    size_t tlen = 0;
+    const unsigned char *s = (const unsigned char *)src;
+    while (*s && tlen + 1 < sizeof(tmp)) {
+        if (s[0] == 0xC3u && (s[1] == 0x97u || s[1] == 0xB7u)) {
+            tmp[tlen++] = (s[1] == 0x97u) ? '*' : '/';
+            s += 2;
+        } else if (s[0] == 0xE2u && s[1] == 0x88u && s[2] == 0x92u) {
+            tmp[tlen++] = '-';
+            s += 3;
+        } else if (s[0] == 0xE2u && s[1] == 0x80u && (s[2] == 0x93u || s[2] == 0x94u)) {
+            tmp[tlen++] = '-';
+            s += 3;
+        } else if (s[0] == 0xE2u && s[1] == 0x80u && (s[2] == 0x98u || s[2] == 0x99u)) {
+            tmp[tlen++] = '\'';
+            s += 3;
+        } else if (s[0] == 0xE2u && s[1] == 0x80u && (s[2] == 0x9Cu || s[2] == 0x9Du)) {
+            tmp[tlen++] = '"';
+            s += 3;
+        } else {
+            tmp[tlen++] = (char)*s++;
+        }
+    }
+    tmp[tlen] = '\0';
+
+    size_t out = 0;
+    for (size_t i = 0; i < tlen && out + 1 < dst_cap; i++) {
+        if (tmp[i] == ',' && out > 0 && is_ascii_digit((unsigned char)dst[out - 1]) &&
+            i + 3 < tlen &&
+            is_ascii_digit((unsigned char)tmp[i + 1]) &&
+            is_ascii_digit((unsigned char)tmp[i + 2]) &&
+            is_ascii_digit((unsigned char)tmp[i + 3]) &&
+            (i + 4 == tlen || !is_ascii_digit((unsigned char)tmp[i + 4]))) {
+            continue;
+        }
+        dst[out++] = tmp[i];
+    }
+    dst[out] = '\0';
+}
+
 QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
                               const QuipChatCallbacks *cb,
                               const volatile sig_atomic_t *stop,
@@ -63,6 +110,9 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
     memset(t, 0, sizeof(*t));
 
     if (!msg || strlen(msg) > QUIP_CHAT_MAX_INPUT) return QUIP_CHAT_TOO_LONG;
+
+    char norm[QUIP_CHAT_MAX_INPUT + 1];
+    normalize_input(msg, norm, sizeof(norm));
 
     QuipState *st = &c->state;
     const QuipChatConfig *cfg = &c->cfg;
@@ -76,7 +126,7 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
     int enc_cap = max_prompt < QUIP_CHAT_MAX_INPUT ? max_prompt : QUIP_CHAT_MAX_INPUT;
 
     ids[0] = QUIP_TOK_USER;
-    int n = quip_bpe_encode_plain(st->m, msg, ids + 1, enc_cap + 1);
+    int n = quip_bpe_encode_plain(st->m, norm, ids + 1, enc_cap + 1);
     if (n == 0) return QUIP_CHAT_EMPTY;
     if (n > enc_cap) return QUIP_CHAT_TOO_LONG;
     ids[n + 1] = QUIP_TOK_ASST;
@@ -155,7 +205,7 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
         c->last_tool_result[0] = '\0';
         if (quip_parse_call(call_buf, &call)) {
             const char *prev = prev_buf[0] ? prev_buf : NULL;
-            if (quip_tool_args_grounded(&call, msg, prev)) {
+            if (quip_tool_args_grounded(&call, norm, prev)) {
                 quip_exec_call(&call, result, sizeof(result), &hooks);
                 if (call.kind == QUIP_TOOL_CALC && strncmp(result, "error", 5) != 0) {
                     snprintf(c->last_tool_result, sizeof(c->last_tool_result), "%s", result);

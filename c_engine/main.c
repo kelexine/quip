@@ -2,7 +2,9 @@
 /* Thin CLI wrapper over libquip (quip_chat.h) with active timer tracking and benchmark metrics. */
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +63,7 @@ static int usage(const char *prog, int code) {
         "  -n TOKENS     max reply tokens 1-%d (default 48)\n"
         "  -s SEED       RNG seed (integer)\n"
         "  -L LOOPS      inference loop count 1..model_loops (default model max)\n"
-        "  -K            enable last-loop KV caching (1-loop GQA KV footprint)\n"
+        "  -K            [experimental] last-loop KV caching (degrades quality when loops > 1)\n"
         "  -T            disable automatic tool execution\n"
         "  -j            output metrics as JSON\n"
         "  -q            hide per-turn metrics\n"
@@ -118,21 +120,63 @@ static int cli_on_cancel_timer(int64_t seconds, void *user) {
     return removed;
 }
 
-static void cli_check_timers(CliCtx *ctx, int show_all) {
+static int cli_next_timer_timeout_ms(const CliCtx *ctx) {
     uint64_t now = quip_now_ns();
-    int any = 0;
+    int has = 0;
+    uint64_t min_ns = 0;
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        if (!ctx->timers[i].active) continue;
+        uint64_t rem = ctx->timers[i].due_ns > now ? (ctx->timers[i].due_ns - now) : 0;
+        if (!has || rem < min_ns) {
+            min_ns = rem;
+            has = 1;
+        }
+    }
+    if (!has) return -1;
+    if (min_ns == 0) return 0;
+    uint64_t ms = (min_ns + 999999ull) / 1000000ull;
+    if (ms < 1) ms = 1;
+    if (ms > (uint64_t)INT_MAX) ms = (uint64_t)INT_MAX;
+    return (int)ms;
+}
+
+static int cli_check_timers(CliCtx *ctx, int show_all, int clear_prompt) {
+    uint64_t now = quip_now_ns();
+    int any = 0, rang = 0;
     for (int i = 0; i < MAX_TIMERS; i++) {
         if (!ctx->timers[i].active) continue;
         any = 1;
         if (now >= ctx->timers[i].due_ns) {
-            printf("\a[timer done: %llds]\n", (long long)ctx->timers[i].secs);
+            printf("%s\a[timer done: %llds]\n", (clear_prompt && !rang) ? "\r" : "",
+                   (long long)ctx->timers[i].secs);
             ctx->timers[i].active = 0;
+            rang = 1;
         } else if (show_all) {
             double rem = (double)(ctx->timers[i].due_ns - now) / 1e9;
             printf("[timer %d: %.1fs left of %llds]\n", i + 1, rem, (long long)ctx->timers[i].secs);
         }
     }
     if (show_all && !any) puts("(no active timers)");
+    if (rang) fflush(stdout);
+    return rang;
+}
+
+static void cli_wait_stdin_or_timers(CliCtx *ctx) {
+    if (!isatty(STDIN_FILENO)) return;
+    for (;;) {
+        int timeout_ms = cli_next_timer_timeout_ms(ctx);
+        if (timeout_ms < 0) return;
+        struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+        int rc = poll(&pfd, 1, timeout_ms);
+        if (rc == 0) {
+            if (cli_check_timers(ctx, 0, 1)) {
+                fputs("You: ", stdout);
+                fflush(stdout);
+            }
+            continue;
+        }
+        if (rc > 0 || errno != EINTR) return;
+    }
 }
 
 static int run_parity(QuipChat *c, const char *text, int steps) {
@@ -231,9 +275,10 @@ static int run_repl(QuipChat *c, CliCtx *ctx) {
 
     for (;;) {
         g_stop = 0;
-        cli_check_timers(ctx, 0);
+        cli_check_timers(ctx, 0, 0);
         fputs("\nYou: ", stdout);
         fflush(stdout);
+        cli_wait_stdin_or_timers(ctx);
         if (!fgets(line, sizeof(line), stdin)) break;
         char *nl = strchr(line, '\n');
         if (nl) {
@@ -251,7 +296,7 @@ static int run_repl(QuipChat *c, CliCtx *ctx) {
         if (!*p) continue;
         if (!strcmp(p, "/quit") || !strcmp(p, "/exit")) break;
         if (!strcmp(p, "/reset"))  { quip_chat_reset(c); puts("(cleared)"); continue; }
-        if (!strcmp(p, "/timers")) { cli_check_timers(ctx, 1); continue; }
+        if (!strcmp(p, "/timers")) { cli_check_timers(ctx, 1, 0); continue; }
         if (!strcmp(p, "/stats")) {
             quip_metrics_print_session(stdout, &c->session, quip_simd_name(),
                                        quip_state_bytes(&c->state), ctx->json_mode);
@@ -265,7 +310,7 @@ static int run_repl(QuipChat *c, CliCtx *ctx) {
         cli_turn(c, ctx, p);
     }
     putchar('\n');
-    cli_check_timers(ctx, 0);
+    cli_check_timers(ctx, 0, 0);
     quip_metrics_print_session(stdout, &c->session, quip_simd_name(),
                                quip_state_bytes(&c->state), ctx->json_mode);
     return 0;
@@ -314,6 +359,9 @@ int main(int argc, char **argv) {
     if (lrc != 0) {
         fprintf(stderr, "failed to load %s (err %d)\n", model_path, lrc);
         return 1;
+    }
+    if (chat.state.last_loop_kv && chat.state.n_loops_run > 1) {
+        fputs("warning: -K (last-loop KV) is experimental and degrades quality when loops > 1\n", stderr);
     }
 
     int rc = 0;
