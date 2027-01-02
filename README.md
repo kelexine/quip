@@ -63,10 +63,10 @@ python -m quip.train --data data --out runs/pretrain --compile
 
 # 2. SFT corpus + fine-tuning (launch with torchrun --standalone --nproc_per_node=N for multi-GPU DDP)
 python -m quip.data.build --out sft_data --synthetic 200000 --soda 0 \
-    --curated curated/quip_curated.jsonl --curated-repeat 3 --seed 7
+    --curated curated/quip_curated.jsonl --curated-repeat 2 --seed 7
 python -m quip.tokenizer --data sft_data --use data/tokenizer.json
 python -m quip.train --data sft_data --out runs/sft --sft --compile \
-    --init runs/pretrain/best.pt --steps 5000 --lr 5e-4 --muon-lr 2e-3 --warmup 150 --qat-start 0
+    --init runs/pretrain/best.pt --steps 10000 --lr 5e-4 --muon-lr 2e-3 --warmup 300 --qat-start 0
 
 # 3. Evaluate, export self-contained .qbin, and run unified benchmarks (heldout/stress/sweep/throughput/overlap)
 python -m quip.eval --ckpt runs/sft/best.pt --tokenizer data/tokenizer.json
@@ -80,13 +80,14 @@ For cloud GPU runs, use [`notebooks/colab_train.ipynb`](notebooks/colab_train.ip
 
 ### Run inference & benchmarks
 
-Both `rust_engine/target/release/quip` and `c_engine/quip` share the same CLI flags:
+The native Rust (`rust_engine/target/release/quip`), C11 (`c_engine/quip`), and Blood (`blood_engine/quip`) CLIs share the same flags (pass `-L <1..K>` to override loop depth on `.qbin` v2 models; `-K` last-loop KV caching is experimental and degrades quality when loops > 1 because weights are trained with per-pass KV caches):
 
 ```bash
 ./rust_engine/target/release/quip -m quip-1m.qbin                  # interactive REPL
 ./rust_engine/target/release/quip -m quip-1m.qbin -p "47 * 83?"    # one-shot prompt
 ./rust_engine/target/release/quip -m quip-1m.qbin -b 200           # benchmark (tk/s, TTFT, RSS)
 ./rust_engine/target/release/quip -m quip-1m.qbin -b 200 -j        # JSON metrics
+PYTHONPATH=benchmarks/quip-bench python3 -m quipbench throughput -m quip-1m.qbin --rounds 5 --core 0
 ```
 
 ### Embedding in Rust or C/JNI
