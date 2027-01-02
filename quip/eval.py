@@ -14,7 +14,15 @@ from tokenizers import Tokenizer
 
 from quip.config import QuipConfig
 from quip.model import build_model, set_qat_enabled
-from quip.tools import SPECIALS, Call, execute_call, parse_call, tool_args_grounded, tool_error_for
+from quip.tools import (
+    SPECIALS,
+    Call,
+    execute_call,
+    normalize_input,
+    parse_call,
+    tool_args_grounded,
+    tool_error_for,
+)
 
 _PAD, _BOS, _END, _USER, _ASST, _TOOL, _RES = range(len(SPECIALS))
 
@@ -136,8 +144,9 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
              n_loops: int | None = None) -> tuple[Call | None, str | None, str]:
     """Run one turn with automatic single-step tool execution.
     Does NOT append <|e|> between turns so multi-turn history matches training format."""
+    norm = normalize_input(prompt)
     # Break any `<|` control-token prefix so user prompts cannot inject special token IDs.
-    enc = tok.encode(prompt.replace("<|", "< |")).ids
+    enc = tok.encode(norm.replace("<|", "< |")).ids
     if len(history) + len(enc) + max_new + 24 > max_seq:
         history.clear()
     history.append(_USER)
@@ -151,7 +160,7 @@ def run_turn(model: torch.nn.Module, tok: Tokenizer, history: list[int], prompt:
     if first and first[0] == _TOOL:
         raw = tok.decode(first, skip_special_tokens=False)
         call = parse_call(raw)
-        if call and tool_args_grounded(call, prompt, prev_result=prev_result):
+        if call and tool_args_grounded(call, norm, prev_result=prev_result):
             result = execute_call(
                 call, now=now, on_timer=on_timer, on_cancel_timer=on_cancel_timer
             )

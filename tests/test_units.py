@@ -115,6 +115,16 @@ def test_number_grounding_guard():
     assert not tool_args_grounded(Call("cancel_timer", "all"), "<|t|>cancel_timer all")
 
 
+def test_normalize_input():
+    from quip.tools import normalize_input
+
+    assert normalize_input("find 166 \u00d7 29") == "find 166 * 29"
+    assert normalize_input("find 90 \u00f7 5") == "find 90 / 5"
+    assert normalize_input("10 \u2212 3 \u2013 2 \u2014 1") == "10 - 3 - 2 - 1"
+    assert normalize_input("what\u2019s \u201c1,234,567\u201d + $70,483.50?") == 'what\'s "1234567" + $70483.50?'
+    assert normalize_input("keep 1,2345 and 1, 2, 3 intact") == "keep 1,2345 and 1, 2, 3 intact"
+
+
 def test_vectorized_batching_parity(tmp_path):
     import numpy as np
 
