@@ -555,7 +555,7 @@ pub fn step(mut st: QuipState, model: QuipModel, tok_id_arg: u64) {
             while i < d_ff {
                 let g = std.f32.clamp(st.ffn_g[i], -6.0f32, 6.0f32)
                 let u = std.f32.clamp(st.ffn_u[i], -6.0f32, 6.0f32)
-                st.ffn_g[i] = (g / (1.0f32 + std.f32.exp(-g))) * u
+                st.ffn_g[i] = (g * (1.0f32 / (1.0f32 + std.f32.exp(-g)))) * u
                 i = i + 1u64
             }
             mxfp4_matvec(model, mut st.xq.view_of_mut(), mut st.xq_bias.view_of_mut(), mut st.ffn_out.view_of_mut(), st.ffn_g.view_of(), ll.wd_blk, d_model, d_ff)

@@ -665,7 +665,7 @@ pub fn step(st: &mut QuipState, model: &QuipModel, tok_id: usize) {
                 let g = g_ref.clamp(-6.0, 6.0);
                 let u = u_raw.clamp(-6.0, 6.0);
                 // g is already clamped to [-6, 6], so sigmoid cannot saturate past +/-16.
-                *g_ref = (g / (1.0 + (-g).exp())) * u;
+                *g_ref = (g * (1.0 / (1.0 + (-g).exp()))) * u;
             }
             mxfp4_matvec(
                 model,
