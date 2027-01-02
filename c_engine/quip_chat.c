@@ -48,7 +48,6 @@ void quip_chat_close(QuipChat *c) {
 void quip_chat_reset(QuipChat *c) {
     /* Preserve RNG stream so resets do not replay identical samples */
     quip_state_reset(&c->state, c->state.rng_state);
-    c->last_tool_result[0] = '\0';
 }
 
 static int stopped(const volatile sig_atomic_t *stop) {
@@ -200,19 +199,8 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
             .fixed_now       = cb ? cb->fixed_now       : NULL,
             .user            = cb ? cb->user            : NULL
         };
-        char prev_buf[64];
-        snprintf(prev_buf, sizeof(prev_buf), "%s", c->last_tool_result);
-        c->last_tool_result[0] = '\0';
         if (quip_parse_call(call_buf, &call)) {
-            const char *prev = prev_buf[0] ? prev_buf : NULL;
-            if (quip_tool_args_grounded(&call, norm, prev)) {
-                quip_exec_call(&call, result, sizeof(result), &hooks);
-                if (call.kind == QUIP_TOOL_CALC && strncmp(result, "error", 5) != 0) {
-                    snprintf(c->last_tool_result, sizeof(c->last_tool_result), "%s", result);
-                }
-            } else {
-                snprintf(result, sizeof(result), "%s", quip_tool_error(call.kind));
-            }
+            quip_exec_call(&call, result, sizeof(result), &hooks);
         }
         t->tool_ns += quip_now_ns() - tt0;
         t->tool_calls++;

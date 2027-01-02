@@ -32,7 +32,6 @@ typedef struct {
 int  quip_calc(const char *expr, int64_t *out);
 int  quip_calc_fmt(const char *expr, char *buf, int buf_sz);
 int  quip_parse_call(const char *text, QuipCall *out);
-int  quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const char *prev_result);
 void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolHooks *hooks);
 const char *quip_tool_name(QuipToolKind kind);
 const char *quip_tool_error(QuipToolKind kind);
