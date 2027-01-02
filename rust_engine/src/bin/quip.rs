@@ -2,6 +2,7 @@
 // Date: 2026-12-27
 // Purpose: Thin CLI wrapper over quip-engine matching c_engine/main.c flags, REPL, parity, and benchmarks.
 
+use std::cell::RefCell;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
@@ -47,7 +48,7 @@ struct ActiveTimer {
 struct CliCtx {
     quiet: bool,
     json_mode: bool,
-    timers: [ActiveTimer; MAX_TIMERS],
+    timers: RefCell<[ActiveTimer; MAX_TIMERS]>,
 }
 
 impl CliCtx {
@@ -55,13 +56,14 @@ impl CliCtx {
         Self {
             quiet,
             json_mode,
-            timers: [ActiveTimer::default(); MAX_TIMERS],
+            timers: RefCell::new([ActiveTimer::default(); MAX_TIMERS]),
         }
     }
 
-    fn schedule_timer(&mut self, seconds: i64) -> bool {
+    fn schedule_timer(&self, seconds: i64) -> bool {
         let now = now_ns();
-        for slot in &mut self.timers {
+        let mut timers = self.timers.borrow_mut();
+        for slot in &mut *timers {
             if !slot.active {
                 slot.active = true;
                 slot.secs = seconds;
@@ -72,10 +74,31 @@ impl CliCtx {
         false
     }
 
-    fn check_timers(&mut self, show_all: bool) {
+    fn cancel_timers(&self, target_secs: Option<i64>) -> i64 {
         let now = now_ns();
+        let mut timers = self.timers.borrow_mut();
+        let mut removed = 0i64;
+        for slot in &mut *timers {
+            if !slot.active {
+                continue;
+            }
+            if now >= slot.due_ns {
+                slot.active = false;
+                continue;
+            }
+            if target_secs.is_none_or(|t| slot.secs == t) {
+                slot.active = false;
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn check_timers(&self, show_all: bool) {
+        let now = now_ns();
+        let mut timers = self.timers.borrow_mut();
         let mut any = false;
-        for (idx, slot) in self.timers.iter_mut().enumerate() {
+        for (idx, slot) in timers.iter_mut().enumerate() {
             if !slot.active {
                 continue;
             }
@@ -347,11 +370,13 @@ fn cli_turn(chat: &mut QuipChat, ctx: &mut CliCtx, line: &str) -> ExitCode {
         }
     };
     let mut on_timer = |secs: i64| ctx.schedule_timer(secs);
+    let mut on_cancel_timer = |target: Option<i64>| ctx.cancel_timers(target);
 
     let mut cbs = ChatCallbacks {
         on_token: Some(&mut on_tok),
         on_tool: Some(&mut on_tool),
         on_timer: Some(&mut on_timer),
+        on_cancel_timer: Some(&mut on_cancel_timer),
         fixed_now: None,
     };
     let (status, stats) = chat.turn(line, Some(&mut cbs), Some(&G_STOP));

@@ -52,6 +52,7 @@ pub struct ChatCallbacks<'a> {
     pub on_token: Option<&'a mut dyn FnMut(&str)>,
     pub on_tool: Option<ToolCallback<'a>>,
     pub on_timer: Option<&'a mut dyn FnMut(i64) -> bool>,
+    pub on_cancel_timer: Option<&'a mut dyn FnMut(Option<i64>) -> i64>,
     pub fixed_now: Option<(u8, u8)>,
 }
 
@@ -239,20 +240,28 @@ impl QuipChat {
             } else {
                 let res = if let Some(cbs) = cb.as_deref_mut() {
                     let fixed_now = cbs.fixed_now;
-                    if let Some(ref mut timer_fn) = cbs.on_timer {
-                        let mut fwd = |secs: i64| timer_fn(secs);
-                        let mut hooks = ToolHooks {
-                            on_timer: Some(&mut fwd),
-                            fixed_now,
-                        };
-                        exec_call(&call, Some(&mut hooks))
-                    } else {
-                        let mut hooks = ToolHooks {
-                            on_timer: None,
-                            fixed_now,
-                        };
-                        exec_call(&call, Some(&mut hooks))
-                    }
+                    let on_timer_ref = cbs.on_timer.as_deref_mut();
+                    let on_cancel_ref = cbs.on_cancel_timer.as_deref_mut();
+                    let mut fwd_timer;
+                    let mut fwd_cancel;
+                    let mut hooks = ToolHooks {
+                        on_timer: match on_timer_ref {
+                            Some(f) => {
+                                fwd_timer = |secs: i64| f(secs);
+                                Some(&mut fwd_timer)
+                            }
+                            None => None,
+                        },
+                        on_cancel_timer: match on_cancel_ref {
+                            Some(f) => {
+                                fwd_cancel = |target: Option<i64>| f(target);
+                                Some(&mut fwd_cancel)
+                            }
+                            None => None,
+                        },
+                        fixed_now,
+                    };
+                    exec_call(&call, Some(&mut hooks))
                 } else {
                     exec_call(&call, None)
                 };

@@ -41,6 +41,7 @@ pub struct QuipFfiCallbacks {
     pub on_tool:
         Option<unsafe extern "C" fn(QuipToolKind, *const c_char, *const c_char, *mut c_void)>,
     pub on_timer: Option<unsafe extern "C" fn(i64, *mut c_void) -> c_int>,
+    pub on_cancel_timer: Option<unsafe extern "C" fn(i64, *mut c_void) -> c_int>,
     pub fixed_hour: c_int,
     pub fixed_min: c_int,
     pub user: *mut c_void,
@@ -258,6 +259,7 @@ pub unsafe extern "C" fn quip_ffi_chat_turn(
             let on_token_fn = c_cb.on_token;
             let on_tool_fn = c_cb.on_tool;
             let on_timer_fn = c_cb.on_timer;
+            let on_cancel_fn = c_cb.on_cancel_timer;
 
             let mut tok_closure = |piece: &str| {
                 if let Some(f) = on_token_fn
@@ -280,6 +282,13 @@ pub unsafe extern "C" fn quip_ffi_chat_turn(
                     true
                 }
             };
+            let mut cancel_closure = |target: Option<i64>| -> i64 {
+                if let Some(f) = on_cancel_fn {
+                    unsafe { i64::from(f(target.unwrap_or(0), user)) }
+                } else {
+                    0
+                }
+            };
             let fixed_now =
                 if (0..=23).contains(&c_cb.fixed_hour) && (0..=59).contains(&c_cb.fixed_min) {
                     Some((c_cb.fixed_hour as u8, c_cb.fixed_min as u8))
@@ -292,6 +301,8 @@ pub unsafe extern "C" fn quip_ffi_chat_turn(
                 on_tool: on_tool_fn
                     .map(|_| &mut tool_closure as &mut dyn FnMut(QuipToolKind, &str, &str)),
                 on_timer: on_timer_fn.map(|_| &mut timer_closure as &mut dyn FnMut(i64) -> bool),
+                on_cancel_timer: on_cancel_fn
+                    .map(|_| &mut cancel_closure as &mut dyn FnMut(Option<i64>) -> i64),
                 fixed_now,
             };
             chat.turn(msg_str, Some(&mut rust_cb), Some(stop))

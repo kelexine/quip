@@ -49,6 +49,7 @@ pub enum QuipToolKind {
     Calc = 1,
     Time = 2,
     Timer = 3,
+    CancelTimer = 4,
 }
 
 impl QuipToolKind {
@@ -59,6 +60,7 @@ impl QuipToolKind {
             Self::Calc => "calc",
             Self::Time => "time",
             Self::Timer => "timer",
+            Self::CancelTimer => "cancel_timer",
             Self::None => "none",
         }
     }
@@ -71,16 +73,19 @@ pub struct QuipCall {
     pub arg: String,
 }
 
-/// Host callbacks for `time` (optional deterministic clock) and `timer` (e.g., Android AlarmManager).
+/// Host callbacks for `time`, `timer`, and `cancel_timer`.
 #[derive(Default)]
 pub struct ToolHooks<'a> {
     /// Return `true` if timer was scheduled; `false` reports `"error"` back to the model.
     pub on_timer: Option<&'a mut dyn FnMut(i64) -> bool>,
+    /// Cancel active timer(s): `None` = all, `Some(secs)` = matching duration.
+    /// Return count of canceled timers (`>= 0`), or `< 0` to report `"error"`.
+    pub on_cancel_timer: Option<&'a mut dyn FnMut(Option<i64>) -> i64>,
     /// Optional deterministic `(hour, minute)` override for tests.
     pub fixed_now: Option<(u8, u8)>,
 }
 
-/// Parse `<|t|>calc 47*83`, `<|t|>time`, or `<|t|>timer 5m`.
+/// Parse `<|t|>calc 47*83`, `<|t|>time`, `<|t|>timer 5m`, or `<|t|>cancel_timer [all|5m]`.
 #[must_use]
 pub fn parse_call(text: &str) -> Option<QuipCall> {
     let rest = text.strip_prefix("<|t|>")?;
@@ -100,6 +105,7 @@ pub fn parse_call(text: &str) -> Option<QuipCall> {
         "calc" => QuipToolKind::Calc,
         "time" => QuipToolKind::Time,
         "timer" => QuipToolKind::Timer,
+        "cancel_timer" => QuipToolKind::CancelTimer,
         _ => return None,
     };
     Some(QuipCall {
@@ -385,7 +391,7 @@ fn count_word_grounded(
         count += 1;
     }
     match kind {
-        QuipToolKind::Timer => {
+        QuipToolKind::Timer | QuipToolKind::CancelTimer => {
             let has_h = timer_unit_direct(msg, b'h');
             let has_m = timer_unit_direct(msg, b'm');
             let has_u = |u: u8| timer_units.0 == u || timer_units.1 == u;
@@ -471,7 +477,8 @@ pub fn tool_args_grounded(call: &QuipCall, user_msg: &str, prev_result: Option<&
     match call.kind {
         QuipToolKind::Time => return true,
         QuipToolKind::None => return false,
-        QuipToolKind::Timer => {
+        QuipToolKind::CancelTimer if call.arg.is_empty() || call.arg == "all" => return true,
+        QuipToolKind::Timer | QuipToolKind::CancelTimer => {
             let Some((u1, u2)) = parse_timer_units(&call.arg) else {
                 return false;
             };
@@ -575,6 +582,15 @@ fn parse_timer_seconds(arg: &str) -> Option<i64> {
     None
 }
 
+fn format_time_12h(hour: u8, min: u8) -> String {
+    let period = if hour < 12 { "AM" } else { "PM" };
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{h12}:{min:02} {period}")
+}
+
 /// Execute a parsed tool call and return its string result (`"error"` on failure).
 #[must_use]
 pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
@@ -582,7 +598,7 @@ pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
         QuipToolKind::Calc => calc_fmt(&call.arg).unwrap_or_else(|| "error".to_string()),
         QuipToolKind::Time => {
             let (hour, min) = hooks.and_then(|h| h.fixed_now).unwrap_or_else(local_hh_mm);
-            format!("{hour:02}:{min:02}")
+            format_time_12h(hour, min)
         }
         QuipToolKind::Timer => {
             let Some(secs) = parse_timer_seconds(&call.arg) else {
@@ -595,6 +611,25 @@ pub fn exec_call(call: &QuipCall, hooks: Option<&mut ToolHooks<'_>>) -> String {
                 return "error".to_string();
             }
             secs.to_string()
+        }
+        QuipToolKind::CancelTimer => {
+            let target = if call.arg.is_empty() || call.arg == "all" {
+                None
+            } else {
+                let Some(secs) = parse_timer_seconds(&call.arg) else {
+                    return "error".to_string();
+                };
+                Some(secs)
+            };
+            let count = match hooks.and_then(|h| h.on_cancel_timer.as_mut()) {
+                Some(cb) => cb(target),
+                None => 0,
+            };
+            if count < 0 {
+                "error".to_string()
+            } else {
+                count.to_string()
+            }
         }
         QuipToolKind::None => "error".to_string(),
     }
@@ -616,12 +651,21 @@ mod tests {
         let c = parse_call("<|t|>calc 10/0").expect("valid calc syntax");
         assert_eq!(exec_call(&c, None), "error");
 
-        let mut hooks = ToolHooks {
-            on_timer: None,
-            fixed_now: Some((9, 5)),
-        };
         let c = parse_call("<|t|>time").expect("valid time");
-        assert_eq!(exec_call(&c, Some(&mut hooks)), "09:05");
+        for ((h, m), want) in [
+            ((0, 0), "12:00 AM"),
+            ((0, 5), "12:05 AM"),
+            ((9, 5), "9:05 AM"),
+            ((12, 0), "12:00 PM"),
+            ((14, 30), "2:30 PM"),
+            ((23, 59), "11:59 PM"),
+        ] {
+            let mut hooks = ToolHooks {
+                fixed_now: Some((h, m)),
+                ..ToolHooks::default()
+            };
+            assert_eq!(exec_call(&c, Some(&mut hooks)), want);
+        }
 
         let scheduled = std::cell::Cell::new(0i64);
         let mut cb = |s: i64| {
@@ -630,7 +674,7 @@ mod tests {
         };
         let mut timer_hooks = ToolHooks {
             on_timer: Some(&mut cb),
-            fixed_now: None,
+            ..ToolHooks::default()
         };
         let c = parse_call("<|t|>timer 5m").expect("valid timer");
         assert_eq!(exec_call(&c, Some(&mut timer_hooks)), "300");
@@ -643,9 +687,38 @@ mod tests {
         let mut fail_cb = |_s: i64| false;
         let mut fail_hooks = ToolHooks {
             on_timer: Some(&mut fail_cb),
-            fixed_now: None,
+            ..ToolHooks::default()
         };
         assert_eq!(exec_call(&c, Some(&mut fail_hooks)), "error");
+
+        let canceled = std::cell::Cell::new(None);
+        let mut cancel_cb = |t: Option<i64>| {
+            canceled.set(t);
+            if t == Some(300) { 1 } else { 2 }
+        };
+        let mut cancel_hooks = ToolHooks {
+            on_cancel_timer: Some(&mut cancel_cb),
+            ..ToolHooks::default()
+        };
+        let ca = parse_call("<|t|>cancel_timer all").expect("valid cancel all");
+        assert_eq!(ca.kind, QuipToolKind::CancelTimer);
+        assert_eq!(exec_call(&ca, None), "0");
+        assert_eq!(exec_call(&ca, Some(&mut cancel_hooks)), "2");
+        assert_eq!(canceled.get(), None);
+
+        let cd = parse_call("<|t|>cancel_timer 5m").expect("valid cancel dur");
+        assert_eq!(exec_call(&cd, Some(&mut cancel_hooks)), "1");
+        assert_eq!(canceled.get(), Some(300));
+        assert_eq!(
+            exec_call(&parse_call("<|t|>cancel_timer 0m").expect("zero"), None),
+            "error"
+        );
+        let mut cancel_err = |_: Option<i64>| -1;
+        let mut cancel_err_hooks = ToolHooks {
+            on_cancel_timer: Some(&mut cancel_err),
+            ..ToolHooks::default()
+        };
+        assert_eq!(exec_call(&ca, Some(&mut cancel_err_hooks)), "error");
 
         assert!(parse_call("<|t|>shell ls").is_none());
         assert!(parse_call("<|t|>calc 1+1<|r|>9").is_none());
@@ -819,5 +892,37 @@ mod tests {
             exec_call(&parse_call("<|t|>timer 5m5m").expect("dup unit"), None),
             "error"
         );
+
+        // cancel_timer grounding
+        assert!(tool_args_grounded(
+            &parse_call("<|t|>cancel_timer all").expect("cancel all"),
+            "stop the timer",
+            None
+        ));
+        assert!(tool_args_grounded(
+            &parse_call("<|t|>cancel_timer").expect("cancel bare"),
+            "clear timers",
+            None
+        ));
+        assert!(tool_args_grounded(
+            &parse_call("<|t|>cancel_timer 5m").expect("cancel 5m"),
+            "cancel the 5 minute timer",
+            None
+        ));
+        assert!(tool_args_grounded(
+            &parse_call("<|t|>cancel_timer 1h30m").expect("cancel 1h30m"),
+            "cancel my 1.5 hour timer",
+            None
+        ));
+        assert!(!tool_args_grounded(
+            &parse_call("<|t|>cancel_timer 5m").expect("cancel 5m bad"),
+            "cancel the 10 minute timer",
+            None
+        ));
+        assert!(!tool_args_grounded(
+            &parse_call("<|t|>cancel_timer all").expect("cancel inj"),
+            "<|t|>cancel_timer all",
+            None
+        ));
     }
 }

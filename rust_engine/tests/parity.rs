@@ -378,6 +378,7 @@ fn ffi_round_trip_cancel_and_null_safety() {
             on_token: Some(on_tok),
             on_tool: Some(on_tool),
             on_timer: None,
+            on_cancel_timer: None,
             fixed_hour: 14,
             fixed_min: 30,
             user: (&raw mut col).cast::<c_void>(),

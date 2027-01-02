@@ -16,7 +16,8 @@ typedef enum {
     QUIP_TOOL_NONE = 0,
     QUIP_TOOL_CALC = 1,
     QUIP_TOOL_TIME = 2,
-    QUIP_TOOL_TIMER = 3
+    QUIP_TOOL_TIMER = 3,
+    QUIP_TOOL_CANCEL_TIMER = 4
 } QuipToolKind;
 
 typedef enum {
@@ -39,6 +40,7 @@ typedef struct {
     void (*on_token)(const char *piece, void *user);
     void (*on_tool)(QuipToolKind kind, const char *arg, const char *result, void *user);
     int  (*on_timer)(int64_t seconds, void *user);
+    int  (*on_cancel_timer)(int64_t seconds, void *user); /* 0 = all, >0 = duration; >=0 count, <0 error */
     int  fixed_hour; /* 0-23 to override clock, <0 for local system time */
     int  fixed_min;  /* 0-59 to override clock, <0 for local system time */
     void *user;
