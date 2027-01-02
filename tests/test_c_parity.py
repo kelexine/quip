@@ -48,7 +48,7 @@ def _make_exported(tmp_path: Path):
 def test_export_and_c_engine_parity(tmp_path):
     quip_bin = _ensure_c_binary()
     cfg, tok, model, qbin_path, info = _make_exported(tmp_path)
-    assert info["params"] == cfg.num_parameters()
+    assert info["params"] == cfg.num_exported_parameters()
     assert qbin_path.exists()
 
     set_qat_enabled(model, True)
@@ -195,19 +195,23 @@ def test_v2_adaptive_loop_parity(tmp_path):
         model.loop_gate.weight.normal_(0.0, 0.08)
         model.loop_gate.bias.normal_(0.0, 0.15)
         model.loop_gamma.normal_(0.2, 0.25)
-        model.loop_entry_scale.normal_(0.0, 0.1)
-        model.loop_entry_shift.normal_(0.0, 0.05)
-        model.loop_entry_hin.normal_(0.0, 0.15)
-        model.loop_exit_gate.normal_(0.0, 0.25)
-        model.loop_final_scale.normal_(0.0, 0.08)
-        model.loop_final_shift.normal_(0.0, 0.05)
+        for head, std in (
+            (model.loop_cond.entry_scale, 0.1),
+            (model.loop_cond.entry_shift, 0.05),
+            (model.loop_cond.entry_hin, 0.15),
+            (model.loop_cond.exit_gate, 0.25),
+            (model.loop_cond.final_scale, 0.08),
+            (model.loop_cond.final_shift, 0.05),
+        ):
+            head.weight.normal_(0.0, std)
+            head.bias.normal_(0.0, std * 0.5)
     model.eval()
 
     ckpt_path = tmp_path / "model_v2.pt"
     checkpoint.save(ckpt_path, {"model": model.state_dict(), "config": vars(cfg)})
     qbin_path = tmp_path / "model_v2.qbin"
     info = export_qbin(ckpt_path, tok_path, qbin_path)
-    assert info["version"] == 2 and info["params"] == cfg.num_parameters()
+    assert info["version"] == 2 and info["params"] == cfg.num_exported_parameters()
 
     set_qat_enabled(model, True)
     prompt = "<|u|>what is 47 times 83?<|a|>"
@@ -261,6 +265,55 @@ def test_v2_adaptive_loop_parity(tmp_path):
             capture_output=True, text=True,
         )
         assert bad.returncode != 0, f"{binary.name} accepted -L 5 for 4-loop model"
+
+    # Legacy .qbin v1 models (non-adaptive) must reject reduced -L overrides (< model.n_loops)
+    v1_path = tmp_path / "legacy_v1.qbin"
+    v1_path.write_bytes(_build_small_v1_qbin(n_loops=2))
+    for binary in [quip_bin, *extra_bins]:
+        bad_v1 = subprocess.run(
+            [str(binary), "-m", str(v1_path), "-L", "1", "-p", "hi"],
+            capture_output=True, text=True,
+        )
+        assert bad_v1.returncode != 0, f"{binary.name} accepted -L 1 for legacy v1 2-loop model"
+
+
+def _build_small_v1_qbin(n_loops: int = 2) -> bytes:
+    """Build a tiny valid .qbin v1 binary for CLI guard tests."""
+    vocab_size, d_emb, d_model, d_ff = 128, 32, 32, 32
+    n_unique, n_q, n_kv, max_seq, kda_mask = 2, 2, 2, 32, 0b01
+    d_head, d_kv, n_eff = d_model // n_q, n_kv * (d_model // n_q), n_unique * n_loops
+    n_blks = (vocab_size * d_emb) // 32 + (d_model * d_emb) // 32
+    n_fp16 = 0
+    for i in range(n_unique):
+        n_blks += (
+            (d_model * d_model) // 32 + 2 * (d_kv * d_model) // 32 + (d_model * d_model) // 32
+            + 2 * (d_ff * d_model) // 32 + (d_model * d_ff) // 32
+        )
+        if (kda_mask >> i) & 1:
+            n_fp16 += 5 * d_model + 3 * n_q * (d_model + 1)
+        else:
+            n_fp16 += n_q * (d_model + 1)
+    loop_bias = d_model if n_loops > 1 else 0
+    n_fp16 += n_eff * (2 * d_model + 2 * d_head + loop_bias + d_model + 5) + d_model
+
+    blob = bytearray(b"?" * vocab_size)
+    voff = list(range(vocab_size))
+    vlen = [1] * vocab_size
+    b2t = [-1] * 128
+    for b in range(32, 127):
+        b2t[b] = 7 + (b - 32)
+    out = bytearray()
+    out += struct.pack(
+        "<17I", 0x50495551, 1, vocab_size, d_emb, d_model, d_ff,
+        n_unique, n_loops, n_q, n_kv, max_seq, 7, n_blks, n_fp16, len(blob), 0, kda_mask,
+    )
+    out += bytes(n_blks * 16 + n_blks)
+    out += struct.pack(f"<{n_fp16}H", *([0x3C00] * n_fp16))
+    out += blob
+    out += struct.pack(f"<{vocab_size}I", *voff)
+    out += struct.pack(f"<{vocab_size}H", *vlen)
+    out += struct.pack("<128h", *b2t)
+    return bytes(out)
 
 
 def _build_oversized_state_qbin(version: int) -> bytes:
