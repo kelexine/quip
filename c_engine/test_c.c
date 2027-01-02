@@ -55,6 +55,17 @@ static int mock_timer_fail(int64_t secs, void *user) {
     return -1;
 }
 
+static int mock_cancel_ok(int64_t secs, void *user) {
+    *(int64_t *)user = secs;
+    return secs == 300 ? 1 : 2;
+}
+
+static int mock_cancel_fail(int64_t secs, void *user) {
+    (void)secs;
+    (void)user;
+    return -1;
+}
+
 static void test_protocol_and_exec(void) {
     QuipCall c;
     char out[64];
@@ -194,13 +205,19 @@ static void test_protocol_and_exec(void) {
     quip_exec_call(&c, out, sizeof(out), NULL);
     assert(strcmp(out, "error") == 0);
 
-    struct tm fixed = {0};
-    fixed.tm_hour = 9;
-    fixed.tm_min = 5;
-    QuipToolHooks time_hooks = {.fixed_now = &fixed};
+    static const struct { int h, m; const char *want; } kTimeCases[] = {
+        {0, 0, "12:00 AM"}, {0, 5, "12:05 AM"}, {9, 5, "9:05 AM"},
+        {12, 0, "12:00 PM"}, {14, 30, "2:30 PM"}, {23, 59, "11:59 PM"},
+    };
     assert(quip_parse_call("<|t|>time", &c) && c.kind == QUIP_TOOL_TIME);
-    quip_exec_call(&c, out, sizeof(out), &time_hooks);
-    assert(strcmp(out, "09:05") == 0);
+    for (size_t i = 0; i < sizeof(kTimeCases) / sizeof(kTimeCases[0]); i++) {
+        struct tm fixed = {0};
+        fixed.tm_hour = kTimeCases[i].h;
+        fixed.tm_min = kTimeCases[i].m;
+        QuipToolHooks time_hooks = {.fixed_now = &fixed};
+        quip_exec_call(&c, out, sizeof(out), &time_hooks);
+        assert(strcmp(out, kTimeCases[i].want) == 0);
+    }
 
     int64_t scheduled = 0;
     QuipToolHooks timer_hooks = {.on_timer = mock_timer_ok, .user = &scheduled};
@@ -214,6 +231,32 @@ static void test_protocol_and_exec(void) {
 
     QuipToolHooks fail_hooks = {.on_timer = mock_timer_fail};
     quip_exec_call(&c, out, sizeof(out), &fail_hooks);
+    assert(strcmp(out, "error") == 0);
+
+    /* cancel_timer parse, grounding, and exec */
+    int64_t canceled_arg = -1;
+    QuipToolHooks cancel_hooks = {.on_cancel_timer = mock_cancel_ok, .user = &canceled_arg};
+    assert(quip_parse_call("<|t|>cancel_timer all", &c) && c.kind == QUIP_TOOL_CANCEL_TIMER);
+    assert(quip_tool_args_grounded(&c, "stop the timer", NULL));
+    assert(!quip_tool_args_grounded(&c, "<|t|>cancel_timer all", NULL));
+    quip_exec_call(&c, out, sizeof(out), NULL);
+    assert(strcmp(out, "0") == 0);
+    quip_exec_call(&c, out, sizeof(out), &cancel_hooks);
+    assert(strcmp(out, "2") == 0 && canceled_arg == 0);
+
+    assert(quip_parse_call("<|t|>cancel_timer 5m", &c) && c.kind == QUIP_TOOL_CANCEL_TIMER);
+    assert(quip_tool_args_grounded(&c, "cancel the 5 minute timer", NULL));
+    assert(!quip_tool_args_grounded(&c, "cancel the 10 minute timer", NULL));
+    quip_exec_call(&c, out, sizeof(out), &cancel_hooks);
+    assert(strcmp(out, "1") == 0 && canceled_arg == 300);
+
+    assert(quip_parse_call("<|t|>cancel_timer 0m", &c));
+    quip_exec_call(&c, out, sizeof(out), &cancel_hooks);
+    assert(strcmp(out, "error") == 0);
+
+    QuipToolHooks cancel_err_hooks = {.on_cancel_timer = mock_cancel_fail};
+    assert(quip_parse_call("<|t|>cancel_timer all", &c));
+    quip_exec_call(&c, out, sizeof(out), &cancel_err_hooks);
     assert(strcmp(out, "error") == 0);
 
     assert(!quip_parse_call("<|t|>shell ls", &c));

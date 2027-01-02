@@ -28,6 +28,8 @@ typedef struct {
     void (*on_tool)(QuipToolKind kind, const char *arg, const char *result, void *user);
     /* Return 0 if timer was scheduled, non-zero to report "error" back to the model. */
     int  (*on_timer)(int64_t seconds, void *user);
+    /* Cancel active timer(s): 0 = all, >0 = matching duration. Return count (>= 0) or < 0 on error. */
+    int  (*on_cancel_timer)(int64_t seconds, void *user);
     const struct tm *fixed_now;
     void *user;
 } QuipChatCallbacks;

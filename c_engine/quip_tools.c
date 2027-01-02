@@ -10,10 +10,11 @@
 
 const char *quip_tool_name(QuipToolKind kind) {
     switch (kind) {
-    case QUIP_TOOL_CALC:  return "calc";
-    case QUIP_TOOL_TIME:  return "time";
-    case QUIP_TOOL_TIMER: return "timer";
-    default:              return "none";
+    case QUIP_TOOL_CALC:         return "calc";
+    case QUIP_TOOL_TIME:         return "time";
+    case QUIP_TOOL_TIMER:        return "timer";
+    case QUIP_TOOL_CANCEL_TIMER: return "cancel_timer";
+    default:                     return "none";
     }
 }
 
@@ -307,9 +308,10 @@ int quip_parse_call(const char *text, QuipCall *out) {
 
     const char *sp = strchr(p, ' ');
     size_t nlen = sp ? (size_t)(sp - p) : strlen(p);
-    if (nlen == 4 && strncmp(p, "calc", 4) == 0)       out->kind = QUIP_TOOL_CALC;
-    else if (nlen == 4 && strncmp(p, "time", 4) == 0)  out->kind = QUIP_TOOL_TIME;
-    else if (nlen == 5 && strncmp(p, "timer", 5) == 0) out->kind = QUIP_TOOL_TIMER;
+    if (nlen == 4 && strncmp(p, "calc", 4) == 0)               out->kind = QUIP_TOOL_CALC;
+    else if (nlen == 4 && strncmp(p, "time", 4) == 0)          out->kind = QUIP_TOOL_TIME;
+    else if (nlen == 5 && strncmp(p, "timer", 5) == 0)         out->kind = QUIP_TOOL_TIMER;
+    else if (nlen == 12 && strncmp(p, "cancel_timer", 12) == 0) out->kind = QUIP_TOOL_CANCEL_TIMER;
     else return 0;
 
     if (sp) {
@@ -561,7 +563,7 @@ static int count_word_grounded(QuipToolKind kind, const char *msg, const char *t
         msg_has_word(msg, "forty") && msg_has_word(msg, "five")) {
         count++;
     }
-    if (kind == QUIP_TOOL_TIMER) {
+    if (kind == QUIP_TOOL_TIMER || kind == QUIP_TOOL_CANCEL_TIMER) {
         int has_h = timer_unit_direct(msg, 'h');
         int has_m = timer_unit_direct(msg, 'm');
         int has_u_m = (u1 == 'm' || u2 == 'm');
@@ -634,8 +636,12 @@ int quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const ch
     if (strstr(user_msg, "<|") != NULL) return 0;
     if (call->kind == QUIP_TOOL_TIME) return 1;
     if (call->kind == QUIP_TOOL_NONE) return 0;
+    if (call->kind == QUIP_TOOL_CANCEL_TIMER &&
+        (call->arg[0] == '\0' || strcmp(call->arg, "all") == 0)) {
+        return 1;
+    }
     char u1 = 0, u2 = 0;
-    if (call->kind == QUIP_TOOL_TIMER) {
+    if (call->kind == QUIP_TOOL_TIMER || call->kind == QUIP_TOOL_CANCEL_TIMER) {
         if (!parse_timer_units(call->arg, &u1, &u2)) return 0;
         if (!timer_unit_grounded(user_msg, u1) || (u2 && !timer_unit_grounded(user_msg, u2))) {
             return 0;
@@ -673,6 +679,32 @@ int quip_tool_args_grounded(const QuipCall *call, const char *user_msg, const ch
     return found_any;
 }
 
+static int parse_timer_seconds_c(const char *arg, int64_t *out) {
+    const char *p = arg;
+    int64_t secs = 0;
+    int prev_rank = 99;
+    for (int slot = 0; slot < 2; slot++) {
+        int digits = 0;
+        int64_t n = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (++digits > 6) return 0;
+            n = n * 10 + (*p - '0');
+            p++;
+        }
+        int rank = timer_unit_rank(*p);
+        if (digits == 0 || n < 1 || rank == 0 || rank >= prev_rank) return 0;
+        int64_t mult = (*p == 'h') ? 3600 : ((*p == 'm') ? 60 : 1);
+        secs += n * mult;
+        prev_rank = rank;
+        p++;
+        if (*p == '\0') {
+            *out = secs;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolHooks *hooks) {
     if (buf_sz <= 0) return;
     if (call->kind == QUIP_TOOL_CALC) {
@@ -685,36 +717,20 @@ void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolH
             time_t t = time(NULL);
             localtime_r(&t, &now_tm);
         }
-        snprintf(buf, (size_t)buf_sz, "%02d:%02d", now_tm.tm_hour, now_tm.tm_min);
+        int hr = now_tm.tm_hour;
+        if (hr < 0) hr = 0;
+        if (hr > 23) hr = 23;
+        int mn = now_tm.tm_min;
+        if (mn < 0) mn = 0;
+        if (mn > 59) mn = 59;
+        const char *period = (hr < 12) ? "AM" : "PM";
+        int h12 = hr % 12;
+        if (h12 == 0) h12 = 12;
+        snprintf(buf, (size_t)buf_sz, "%d:%02d %s", h12, mn, period);
         return;
     } else if (call->kind == QUIP_TOOL_TIMER) {
-        const char *p = call->arg;
         int64_t secs = 0;
-        int prev_rank = 99;
-        int valid = 0;
-        for (int slot = 0; slot < 2; slot++) {
-            int digits = 0;
-            int64_t n = 0;
-            while (*p >= '0' && *p <= '9') {
-                if (++digits > 6) { digits = 0; break; }
-                n = n * 10 + (*p - '0');
-                p++;
-            }
-            int rank = timer_unit_rank(*p);
-            if (digits == 0 || n < 1 || rank == 0 || rank >= prev_rank) {
-                valid = 0;
-                break;
-            }
-            int64_t mult = (*p == 'h') ? 3600 : ((*p == 'm') ? 60 : 1);
-            secs += n * mult;
-            prev_rank = rank;
-            p++;
-            if (*p == '\0') {
-                valid = 1;
-                break;
-            }
-        }
-        if (valid) {
+        if (parse_timer_seconds_c(call->arg, &secs)) {
             if (hooks && hooks->on_timer) {
                 if (hooks->on_timer(secs, hooks->user) != 0) {
                     snprintf(buf, (size_t)buf_sz, "error");
@@ -722,6 +738,22 @@ void quip_exec_call(const QuipCall *call, char *buf, int buf_sz, const QuipToolH
                 }
             }
             snprintf(buf, (size_t)buf_sz, "%lld", (long long)secs);
+            return;
+        }
+    } else if (call->kind == QUIP_TOOL_CANCEL_TIMER) {
+        int64_t target = 0;
+        int valid = (call->arg[0] == '\0' || strcmp(call->arg, "all") == 0)
+                        ? 1
+                        : parse_timer_seconds_c(call->arg, &target);
+        if (valid) {
+            int removed = (hooks && hooks->on_cancel_timer)
+                              ? hooks->on_cancel_timer(target, hooks->user)
+                              : 0;
+            if (removed < 0) {
+                snprintf(buf, (size_t)buf_sz, "error");
+            } else {
+                snprintf(buf, (size_t)buf_sz, "%d", removed);
+            }
             return;
         }
     }

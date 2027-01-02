@@ -97,6 +97,25 @@ static int cli_on_timer(int64_t seconds, void *user) {
     return -1; /* timer slots full */
 }
 
+static int cli_on_cancel_timer(int64_t seconds, void *user) {
+    CliCtx *ctx = (CliCtx *)user;
+    if (!ctx) return 0;
+    uint64_t now = quip_now_ns();
+    int removed = 0;
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        if (!ctx->timers[i].active) continue;
+        if (now >= ctx->timers[i].due_ns) {
+            ctx->timers[i].active = 0;
+            continue;
+        }
+        if (seconds == 0 || ctx->timers[i].secs == seconds) {
+            ctx->timers[i].active = 0;
+            removed++;
+        }
+    }
+    return removed;
+}
+
 static void cli_check_timers(CliCtx *ctx, int show_all) {
     uint64_t now = quip_now_ns();
     int any = 0;
@@ -179,11 +198,12 @@ static int run_benchmark(QuipChat *c, int runs, int json_mode) {
 
 static int cli_turn(QuipChat *c, CliCtx *ctx, const char *line) {
     QuipChatCallbacks cb = {
-        .on_token  = cli_on_token,
-        .on_tool   = cli_on_tool,
-        .on_timer  = cli_on_timer,
-        .fixed_now = NULL,
-        .user      = ctx
+        .on_token        = cli_on_token,
+        .on_tool         = cli_on_tool,
+        .on_timer        = cli_on_timer,
+        .on_cancel_timer = cli_on_cancel_timer,
+        .fixed_now       = NULL,
+        .user            = ctx
     };
     QuipTurnStats t;
     fputs("Quip: ", stdout);

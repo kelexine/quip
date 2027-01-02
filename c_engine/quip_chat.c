@@ -133,9 +133,10 @@ QuipChatStatus quip_chat_turn(QuipChat *c, const char *msg,
         memset(&call, 0, sizeof(call));
         char result[64] = "error";
         QuipToolHooks hooks = {
-            .on_timer  = cb ? cb->on_timer  : NULL,
-            .fixed_now = cb ? cb->fixed_now : NULL,
-            .user      = cb ? cb->user      : NULL
+            .on_timer        = cb ? cb->on_timer        : NULL,
+            .on_cancel_timer = cb ? cb->on_cancel_timer : NULL,
+            .fixed_now       = cb ? cb->fixed_now       : NULL,
+            .user            = cb ? cb->user            : NULL
         };
         char prev_buf[64];
         snprintf(prev_buf, sizeof(prev_buf), "%s", c->last_tool_result);

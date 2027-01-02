@@ -70,7 +70,8 @@ def test_export_and_c_engine_parity(tmp_path):
         pt_logits = _next_logits(model, pt_ids, cfg.max_seq_len, torch.device("cpu"))
         c_logits = np.array([float(x) for x in lines["LOGITS"].split()], dtype=np.float32)
         mean_err = float(np.mean(np.abs(pt_logits[: len(c_logits)].numpy() - c_logits)))
-        assert mean_err < 0.05, f"logit mean_err too large: {mean_err}"
+        max_err = float(np.max(np.abs(pt_logits[: len(c_logits)].numpy() - c_logits)))
+        assert mean_err < 0.01 and max_err < 0.02, f"logit err too large: mean={mean_err} max={max_err}"
 
         c_greedy = [int(x) for x in lines["GREEDY"].split()]
         assert 1 <= len(c_greedy) <= 8
@@ -82,9 +83,9 @@ def test_export_and_c_engine_parity(tmp_path):
             if c_tok == pt_tok:
                 exact += 1
             else:
-                # Untrained random-init logits can tie within FP32->FP16 adapter export noise.
+                # Untrained random-init logits (std ~0.02) can tie within FP32->FP16 export noise.
                 gap = float(step_logits[pt_tok] - step_logits[c_tok])
-                assert gap < 0.05, (
+                assert gap < 0.01, (
                     f"greedy mismatch at step {step_idx} on {prompt!r}: "
                     f"C={c_tok} vs PT={pt_tok} (logit gap={gap:.4f})"
                 )
@@ -92,7 +93,7 @@ def test_export_and_c_engine_parity(tmp_path):
                 assert step_idx == len(c_greedy) - 1
                 break
             seq.append(c_tok)
-        assert exact >= len(c_greedy) - 1, f"too many greedy near-ties on {prompt!r}: {exact}/{len(c_greedy)}"
+        assert exact >= len(c_greedy) - 2, f"too many greedy near-ties on {prompt!r}: {exact}/{len(c_greedy)}"
 
     # Verify multi-turn run_turn does NOT insert <|e|> (id 2) between turns
     hist: list[int] = []

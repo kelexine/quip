@@ -9,7 +9,8 @@ typedef enum {
     QUIP_TOOL_NONE = 0,
     QUIP_TOOL_CALC,
     QUIP_TOOL_TIME,
-    QUIP_TOOL_TIMER
+    QUIP_TOOL_TIMER,
+    QUIP_TOOL_CANCEL_TIMER
 } QuipToolKind;
 
 typedef struct {
@@ -18,9 +19,12 @@ typedef struct {
 } QuipCall;
 
 /* Optional hooks for host/JNI integration (e.g. Android AlarmManager for timer).
- * on_timer returns 0 on success, non-zero to report "error" back to the model. */
+ * on_timer returns 0 on success, non-zero to report "error" back to the model.
+ * on_cancel_timer takes seconds (0 = all, >0 = matching duration) and returns
+ * canceled timer count (>= 0), or < 0 to report "error". */
 typedef struct {
     int (*on_timer)(int64_t seconds, void *user);
+    int (*on_cancel_timer)(int64_t seconds, void *user);
     const struct tm *fixed_now;
     void *user;
 } QuipToolHooks;
