@@ -268,3 +268,63 @@ test "simd dot axpy and kda match scalar" {
         i = i + 1u64
     }
 }
+
+test "state size cap rejects oversized kv cache" {
+    let hdr = QuipHeader {
+        version: QUIP_VERSION,
+        vocab_size: 128u32,
+        d_emb: 32u32,
+        d_model: 128u32,
+        d_ff: 128u32,
+        n_unique_layers: 4u32,
+        n_loops: 32u32,
+        n_q_heads: 4u32,
+        n_kv_heads: 4u32,
+        max_seq_len: 8192u32,
+        n_specials: 7u32,
+        n_mxfp4_blocks: 0u32,
+        n_fp16_params: 0u32,
+        vocab_blob_bytes: 0u32,
+        n_merges: 0u32,
+        kda_mask: 0u32,
+        d_head: 32u32,
+        d_kv: 128u32,
+        n_eff_layers: 128u32,
+        n_kda_eff: 0u32,
+        n_gqa_eff: 128u32,
+        n_gqa_unique: 4u32,
+    }
+    let dummy = QuipModel {
+        header: hdr,
+        mxfp4_nib: std.Vec.new<u8>(),
+        mxfp4_exp: std.Vec.new<i8>(),
+        fp32_params: std.Vec.new<f32>(),
+        vocab_blob: std.Vec.new<u8>(),
+        vocab_off: std.Vec.new<u32>(),
+        vocab_len: std.Vec.new<u16>(),
+        byte_to_tok: [-1i16; 128],
+        merge_lookup: std.Map.new<u32, MergeEntry>(),
+        emb_blk: 0u64,
+        emb_proj_blk: 0u64,
+        final_norm_off: 0u64,
+        adaptive: Option.None,
+        layers: std.Vec.new<QuipLayerLayout>(),
+        passes: std.Vec.new<QuipPassLayout>(),
+    }
+    let rejected = try {
+        let _ = state_new_with_options(dummy, 0u64, 1u32, 0u64, KvCacheMode.PerPass)?
+        false
+    } catch {
+        LoadError.StateTooLarge { .. } => true,
+        LoadError.InvalidHeader { .. } => false,
+        LoadError.Io { .. } => false,
+        LoadError.Truncated { .. } => false,
+        LoadError.InvalidMagic { .. } => false,
+        LoadError.LayoutMismatch { .. } => false,
+        LoadError.TrailingBytes => false,
+        LoadError.VocabOutOfBounds { .. } => false,
+        LoadError.ByteMapOutOfBounds { .. } => false,
+        LoadError.MergeOutOfBounds { .. } => false,
+    }
+    assert rejected
+}

@@ -57,27 +57,25 @@ pub struct QuipState {
     pub sample_seen: Vec<u8>,
 }
 
-pub fn state_new(model: QuipModel, max_seq_arg: u64, seed: u32) -> QuipState {
-    state_new_with_options(model, max_seq_arg, seed, 0u64, KvCacheMode.PerPass)
-}
-
 pub fn state_new_with_options(
     model: QuipModel,
     max_seq_arg: u64,
     seed: u32,
     n_loops_arg: u64,
     kv_mode: KvCacheMode,
-) -> QuipState {
+) -> QuipState fails { LoadError } {
     let h = model.header
     let max_seq = if max_seq_arg == 0u64 || max_seq_arg > h.max_seq_len.to_u64() {
         h.max_seq_len.to_u64()
     } else {
         max_seq_arg
     }
-    let n_loops_run = if n_loops_arg == 0u64 || n_loops_arg > h.n_loops.to_u64() {
+    let n_loops_run = if n_loops_arg == 0u64 {
         h.n_loops.to_u64()
-    } else {
+    } else if n_loops_arg <= h.n_loops.to_u64() {
         n_loops_arg
+    } else {
+        fail LoadError.InvalidHeader { field: "n_loops" }
     }
     let gqa_slots = if kv_mode == KvCacheMode.LastLoop {
         h.n_gqa_unique.to_u64()
@@ -105,6 +103,26 @@ pub fn state_new_with_options(
     let kda_s_n = h.n_kda_eff.to_u64() * n_q * d_head * d_head
     let kda_c_n = h.n_kda_eff.to_u64() * 3u64 * d_model
     let gqa_n = gqa_slots * n_kv * max_seq * d_head
+    let hist_n = (n_eff + 1u64) * d_model
+
+    let total_f32 = kda_s_n
+        + kda_c_n
+        + 2u64 * gqa_n
+        + vocab_size
+        + hist_n
+        + 14u64 * d_model
+        + 2u64 * d_kv
+        + 3u64 * n_q
+        + 2u64 * d_ff
+        + max_seq
+        + (n_eff + 1u64)
+        + 2u64 * d_head
+        + d_emb
+        + vocab_size
+    let total_bytes = total_f32 * 4u64 + max_dim + max_blks * 4u64 + vocab_size
+    if total_bytes > QUIP_MAX_STATE_BYTES {
+        fail LoadError.StateTooLarge { bytes: total_bytes, max: QUIP_MAX_STATE_BYTES }
+    }
 
     QuipState {
         pos: 0u64,

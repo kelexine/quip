@@ -16,6 +16,7 @@ pub const QUIP_MAX_EFF_LAYERS: u32 = 128u32
 pub const QUIP_MAX_SEQ: u32 = 8_192u32
 pub const QUIP_MAX_BLOB: u32 = 4_194_304u32
 pub const QUIP_MAX_MERGES: u32 = 65_536u32
+pub const QUIP_MAX_STATE_BYTES: u64 = 268_435_456u64
 
 pub const QUIP_TOK_PAD: u64 = 0u64
 pub const QUIP_TOK_BOS: u64 = 1u64
@@ -35,6 +36,7 @@ pub enum LoadError {
     VocabOutOfBounds { token_id: u64 },
     ByteMapOutOfBounds { byte_val: u64, tok_id: i16 },
     MergeOutOfBounds { rank: u64 },
+    StateTooLarge { bytes: u64, max: u64 },
 }
 
 pub fn load_error_str(e: LoadError) -> str {
@@ -49,6 +51,7 @@ pub fn load_error_str(e: LoadError) -> str {
         LoadError.VocabOutOfBounds { token_id } => "vocab slice out of bounds for token $token_id",
         LoadError.ByteMapOutOfBounds { byte_val, tok_id } => "byte_to_tok[$byte_val] out of bounds ($tok_id)",
         LoadError.MergeOutOfBounds { rank } => "bpe merge out of bounds at rank $rank",
+        LoadError.StateTooLarge { bytes, max } => "requested state size ($bytes bytes) exceeds limit ($max bytes)",
     }
 }
 
@@ -519,6 +522,22 @@ pub fn load_from_bytes(bytes: [u8]) -> QuipModel fails { LoadError } {
     let vocab_size = header.vocab_size.to_u64()
     let blob_len = header.vocab_blob_bytes.to_u64()
     let n_merges = header.n_merges.to_u64()
+
+    let expected_bytes = 68u64
+        + n_blks * 16u64
+        + n_blks
+        + n_fp16 * 2u64
+        + blob_len
+        + vocab_size * 4u64
+        + vocab_size * 2u64
+        + 256u64
+        + n_merges * 6u64
+    if bytes.len() < expected_bytes {
+        fail LoadError.Truncated { section: "payload" }
+    }
+    if bytes.len() > expected_bytes {
+        fail LoadError.TrailingBytes
+    }
 
     let .Some(nib_slice) = r.take(n_blks * 16u64) else {
         fail LoadError.Truncated { section: "mxfp4_nib" }

@@ -64,7 +64,10 @@ pub struct QuipChat {
     pub last_tool_result: str,
 }
 
-pub fn chat_from_model(move model: QuipModel, cfg_in: QuipChatConfig) -> QuipChat {
+pub fn chat_from_model(move model: QuipModel, cfg_in: QuipChatConfig) -> QuipChat fails { LoadError } {
+    if cfg_in.n_loops > model.header.n_loops {
+        fail LoadError.InvalidHeader { field: "n_loops" }
+    }
     let cfg = cfg_in
     if cfg.max_new < 1i32 {
         cfg.max_new = 1i32
@@ -77,7 +80,7 @@ pub fn chat_from_model(move model: QuipModel, cfg_in: QuipChatConfig) -> QuipCha
         cfg.seed,
         cfg.n_loops.to_u64(),
         cfg.kv_mode,
-    )
+    )?
     QuipChat {
         model: move model,
         state: move state,
@@ -89,10 +92,7 @@ pub fn chat_from_model(move model: QuipModel, cfg_in: QuipChatConfig) -> QuipCha
 
 pub fn chat_open(path: str, cfg: QuipChatConfig) -> QuipChat needs { std.sys.Fs } fails { LoadError } {
     let model = load_model(path)?
-    if cfg.n_loops > model.header.n_loops {
-        fail LoadError.InvalidHeader { field: "n_loops" }
-    }
-    chat_from_model(move model, cfg)
+    chat_from_model(move model, cfg)?
 }
 
 pub fn chat_reset(mut chat: QuipChat) {
