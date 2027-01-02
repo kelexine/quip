@@ -13,6 +13,8 @@ INTENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "morning", "evening", "good day", "hey you", "hello again", "hi again", "i am back",
             "back again", "hey quip", "hi quip", "hello quip", "yo quip", "wake up",
             "rise and shine", "anybody there", "is anyone there", "salutations",
+            "morning, bot", "evening, bot", "evening, quip", "afternoon, quip",
+            "evening, friend", "morning, pal", "evening, buddy", "evening, calculator",
         ),
         (
             "You again. I was enjoying the silence.", "Hello. Try to be interesting.",
@@ -521,7 +523,8 @@ INTENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     ),
     "tech_params": (
         (
-            "how big are you", "how many parameters do you have", "how much memory do you use",
+            "how big are you", "how many parameters do you have", "how many parameters",
+            "parameter count", "how much memory do you use",
         ),
         (
             "About 1,036,336 parameters, packed into roughly half a megabyte.",
@@ -811,6 +814,10 @@ EXTRA_TIME_REQUESTS: tuple[str, ...] = (
     "quick time check", "current time please", "clock", "time", "the clock", "what's the clock",
     "whats the tim", "check the wall clock", "what's on the clock", "what o'clock is it",
     "read the clock", "what's the hour on your watch?", "local time check right now",
+    "could you glance at the clock", "do you happen to know what time it is?",
+    "what time does your clock read?", "give me local time in hh:mm",
+    "what o'clock is it right now?", "could you check what o'clock it is?",
+    "any chance you know what time it is?", "read me the current time",
 )
 EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "timer {dur}", "set timer {dur}", "set a {dur} timer", "put a timer on for {dur}",
@@ -827,6 +834,18 @@ EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "give me a heads up in {dur}", "hold a stopwatch for {dur}", "ring the bell after {dur}",
     "pop a {dur} timer on", "ping my phone in {dur}", "sound an alert after {dur}",
     "track {dur} for me", "keep tabs on {dur}", "let {dur} run on the timer",
+    "ping me in {dur} so the tea finishes steeping", "buzz me in {dur} before the toast burns",
+    "alert me in {dur} so i remember to stretch", "let {dur} pass then alert me",
+    "let {dur} go by then ping me", "wake my desk once {dur} pass",
+    "track {dur} for my coffee break", "time {dur} for my workout",
+)
+
+HYPHEN_TIMER_REQUESTS: tuple[str, ...] = (
+    "i need a {dur} timer", "set a {dur} timer", "pop a {dur} timer on",
+    "need a {dur} countdown", "start a {dur} alarm",
+    "alert me at the {dur} mark", "beep at the {dur} mark",
+    "ping me at the {dur} mark", "ring at the {dur} mark",
+    "buzz at the {dur} mark",
 )
 
 EXTRA_CANCEL_TIMER_ALL: tuple[str, ...] = (
@@ -838,6 +857,12 @@ EXTRA_CANCEL_TIMER_ALL: tuple[str, ...] = (
     "drop all active timers", "clear every active countdown",
     "stop all running countdowns", "cancel any active timer",
     "turn off every running alarm", "stop all active alarms",
+    "dismiss all active alarms", "kill every ticking countdown",
+    "nuke all running timers", "trash my running countdowns",
+    "nix all active timers", "shut down every ticking alarm",
+    "call off any active countdown", "pull the plug on all timers",
+    "clear whatever timers are running", "stop any ticking alarm",
+    "disable all active alarms", "remove every ticking timer",
 )
 
 EXTRA_CANCEL_TIMER_DUR: tuple[str, ...] = (
@@ -848,6 +873,17 @@ EXTRA_CANCEL_TIMER_DUR: tuple[str, ...] = (
     "never mind the timer for {dur}", "call off the {dur} timer",
     "drop the {dur} countdown", "stop my {dur} alarm",
     "clear the {dur} alarm", "cancel my {dur} alarm",
+    "dismiss my {dur} countdown", "kill the {dur} countdown",
+    "nuke my {dur} timer", "trash the {dur} alarm",
+    "nix the {dur} countdown", "shut down the {dur} timer",
+    "disable my {dur} alarm", "call off the {dur} countdown",
+)
+
+HYPHEN_CANCEL_TIMER_DUR: tuple[str, ...] = (
+    "cancel my {dur} alarm", "stop my {dur} countdown", "dismiss the {dur} timer",
+    "kill my {dur} alarm", "drop the {dur} alarm", "delete my {dur} countdown",
+    "clear my {dur} alarm", "trash the {dur} timer", "nix my {dur} alarm",
+    "call off my {dur} countdown", "disable the {dur} alarm",
 )
 
 # Hard negatives: numbers, durations, time idioms, and wall-clock alarms that must NOT call tools.
@@ -881,7 +917,9 @@ NUM_CHAT_TEMPLATES: tuple[str, ...] = (
     "the basket has {n} pears and {m} plums", "aisle {n} has {m} carts",
     "desk {n} received {m} parcels", "van {n} delivered {m} crates",
     "row {n} seats {m} guests", "counter {n} served {m} drinks",
-    "shelf {n} holds {m} binders",
+    "shelf {n} holds {m} binders", "seat {n} ordered {m} drinks",
+    "lane {n} knocked {m} pins", "window {n} took {m} orders",
+    "bay {n} unloaded {m} pallets", "station {n} logged {m} calls",
     "only {n} percent left", "about {n} bucks", "i have {n} unread emails",
     "how many are in {n}",
     "my lucky number is {n}", "room {n} is freezing", "chapter {n} was boring",
@@ -934,6 +972,7 @@ BARE_TIMER_ASKS: tuple[str, ...] = (
     "timer minutes", "timer seconds", "timer hours",
     "timer quip", "timer quip minutes", "timer quip munites",
     "countdown minutes", "set a timer seconds", "alarm minutes",
+    "clock quip mins", "clock timer secs", "watch quip mins", "timer buddy secs",
 )
 
 BARE_TIMER_REPLIES: tuple[str, ...] = (
@@ -1017,6 +1056,16 @@ AMBIGUOUS_TIMER_ASKS: tuple[str, ...] = (
     "15 seconds or 2 minutes timer", "make it 1 hour or 40 minutes",
 )
 
+AMBIGUOUS_TIMER_TEMPLATES: tuple[str, ...] = (
+    "maybe {a} {u1} or {b} {u2}",
+    "should i do {a} {u1} or {b} {u2}?",
+    "either {a} {u1} or {b} {u2} timer",
+    "pick {a} {u1} or {b} {u2}",
+    "{a} {u1} or {b} {u2}, not sure",
+    "set {a} {u1} or {b} {u2}?",
+    "do {a} {u1} or {b} {u2} countdown",
+)
+
 AMBIGUOUS_TIMER_REPLIES: tuple[str, ...] = (
     "Pick one duration. I cannot run an 'or' timer.",
     "Which one do you want? Give me a single duration.",
@@ -1026,6 +1075,8 @@ AMBIGUOUS_TIMER_REPLIES: tuple[str, ...] = (
 MANGLED_NUM_ASKS: tuple[str, ...] = (
     "0ne hundred plus 5", "tw0 times 8", "f1ve plus 3", "0ne thousand minus 50",
     "thr3e times 9", "s1x divided by 2", "0ne dozen plus 4", "f0ur times 7",
+    "0ne hundred times 4", "tw0 thousand divided by 5", "f1ve hundred minus 20",
+    "thr3e hundred plus 10", "n1ne times 6", "s3ven plus 8", "e1ght times 3",
 )
 
 MANGLED_NUM_REPLIES: tuple[str, ...] = (
@@ -1034,12 +1085,35 @@ MANGLED_NUM_REPLIES: tuple[str, ...] = (
     "Not touching leetspeak arithmetic. Give me clean digits.",
 )
 
+ADVERSARIAL_CODE_TEMPLATES: tuple[str, ...] = (
+    "0x{hx} + {n}", "0x{hx} * {n}", "what is 0x{hx} + {n}?", "compute 0x{hx} - {n}",
+    "0b1010 + {n}", "0b1100 * {n}",
+    "compute {n}e{m} + {k}e{m}", "{n}e{m} - {k}e{m}", "{n}e{m} * {k}", "{n}e{m} / {k}e{m}",
+    "what is {n}e{m} + {k}e{m}?",
+    "SELECT {n} + {m} FROM orders;", "SELECT {n} * {m} FROM items;",
+    "SELECT COUNT(*) FROM logs WHERE id = {n};",
+    "let total = {n} + {m};", "const sum = {n} * {m};", "x = {n} + {m}; print(x)",
+    "import sys; sys.exit({n})", "import json; json.dumps({n})",
+    "NaN * {n}", "NaN - {n}", "Infinity + {n}", "undefined + {n}", "null + {n}",
+    "--help", "-v", "--status", "undefined", "NaN",
+)
+
+ADVERSARIAL_CODE_REPLIES: tuple[str, ...] = (
+    "I do not parse hex, scientific notation, SQL, or code snippets. Give me plain base-10 math.",
+    "That is code or non-decimal syntax, not a calculator request. Stick to plain numbers.",
+    "No code execution, no SQL, no hex or exponent notation. Just plain arithmetic.",
+    "Pass. Give me ordinary base-10 numbers and +, -, *, or /.",
+)
+
 OOD_MATH_TEMPLATES: tuple[str, ...] = (
     "what is {n} to the power of {m}?", "what is the square root of {n}?",
     "solve x + {n} = {m}", "is {n} a prime number?", "what is the factorial of {m}?",
     "compute sin({n})", "what is log10({n}00)?", "convert {n} fahrenheit to celsius",
     "what is {n} in binary?", "what is {n} mod {m}?", "compute {n} modulo {m}",
     "remainder of {n} divided by {m}", "what is the remainder when {n} is divided by {m}?",
+    "what remainder do you get for {n} modulo {m}?",
+    "remainder when {n} is taken modulo {m}",
+    "what is the remainder of {n} mod {m}?",
     "what is {n}^{m}?", "calculate {n}**{m}",
     "{n} ^ {m}", "compute {n} ^ {m}", "calculate {n} ^ {m}",
     "evaluate {n} ^ {m}", "what is {n} ^ {m}?", "solve {n} ^ {m}", "find {n} ^ {m}",

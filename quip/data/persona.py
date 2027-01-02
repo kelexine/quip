@@ -152,6 +152,9 @@ CALC_PREFIX: dict[str, tuple[str, ...]] = {
         "divide {a} among {b} people",
         "how much per person if {a} is split {b} ways?",
         "how many times does {b} fit into {a}?",
+        "how many {b}s go into {a}?",
+        "how many {b}s are in {a}?",
+        "how many {b}s make up {a}?",
         "ratio of {a} over {b}",
         "quotient of {a} and {b}",
         "what is the quotient of {a} and {b}?",
@@ -166,6 +169,7 @@ CALC_FOLLOWUP: dict[str, tuple[str, ...]] = {
         "pile {b} onto the result", "increase it by {b}",
         "add {b} onto that", "put {b} more on that", "stick {b} onto that",
         "and add {b} to it", "plus {b} more", "now plus {b}", "throw {b} onto that",
+        "stack {b} onto that", "add {b} to that answer", "put {b} onto that",
     ),
     "-": (
         "now subtract {b}", "subtract {b} from that", "minus {b}", "take away {b}",
@@ -175,13 +179,14 @@ CALC_FOLLOWUP: dict[str, tuple[str, ...]] = {
         "now take {b} off",
         "drop {b} off that", "pull {b} off that", "cut {b} from that",
         "subtract {b} from the total", "now minus {b}", "take {b} away from it",
+        "take {b} off that total", "drop {b} from that answer", "subtract {b} off that",
     ),
     "*": (
         "multiply that by {b}", "now times {b}", "times {b}", "scale the result by {b}",
         "ok multiply it by {b}", "then multiply that number by {b}", "next times {b}",
         "now multiply that by {b}", "multiply the result by {b}",
         "times that by {b}", "multiply that total by {b}", "now multiply by {b}",
-        "scale that by {b}",
+        "scale that by {b}", "multiply that result by {b}", "scale that answer by {b}",
     ),
     "/": (
         "divide that by {b}", "now divide by {b}", "split that by {b}",
@@ -189,6 +194,7 @@ CALC_FOLLOWUP: dict[str, tuple[str, ...]] = {
         "then over {b}", "divide that answer by {b}", "split that across {b} shares",
         "divide that total by {b}", "split it across {b} groups",
         "split that into {b} parts", "divide it among {b}",
+        "share that across {b} groups", "split that answer across {b} shares",
     ),
 }
 
