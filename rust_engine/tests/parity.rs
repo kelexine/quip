@@ -31,7 +31,33 @@ fn real_qbin_path() -> PathBuf {
     if let Ok(p) = std::env::var("QUIP_TEST_QBIN") {
         return PathBuf::from(p);
     }
-    repo_root().join("artifacts/v0.5.0/quip-1m.qbin")
+    let artifacts = repo_root().join("artifacts");
+    let mut candidates: Vec<((u32, u32, u32), String, PathBuf)> = std::fs::read_dir(&artifacts)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let rest = name.strip_prefix('v')?;
+            let qbin = e.path().join("quip-1m.qbin");
+            if !qbin.is_file() {
+                return None;
+            }
+            let mut parts = rest.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
+            let key = (
+                parts.next().unwrap_or(0),
+                parts.next().unwrap_or(0),
+                parts.next().unwrap_or(0),
+            );
+            Some((key, name, qbin))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+        .pop()
+        .map(|(_, _, p)| p)
+        .unwrap_or_else(|| artifacts.join("v0.8.0/quip-1m.qbin"))
 }
 
 fn c_binary_path() -> PathBuf {
@@ -555,6 +581,11 @@ fn model_loads_with_expected_param_count() {
     let qbin = real_qbin_path();
     if qbin.exists() {
         let m = QuipModel::load(&qbin).expect("load real model");
-        assert_eq!(m.header.total_params(), 1_008_116);
+        let expected = if m.header.version == QUIP_VERSION_V2 {
+            1_036_336
+        } else {
+            1_008_116
+        };
+        assert_eq!(m.header.total_params(), expected);
     }
 }
