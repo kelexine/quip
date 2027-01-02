@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 
-from quip.tools import CalcError, Call, calculate, format_call
+from quip.tools import CalcError, Call, calculate, format_call, format_time_12h
 
 from . import banter, persona
 
@@ -82,8 +82,8 @@ SMALL_WORDS = {
     70: "seventy", 80: "eighty", 90: "ninety",
 }
 
-KINDS = ("chat", "ood", "calc", "time", "timer", "compound")
-WEIGHTS = (0.30, 0.14, 0.30, 0.08, 0.15, 0.03)
+KINDS = ("chat", "ood", "calc", "time", "timer", "cancel_timer", "compound")
+WEIGHTS = (0.28, 0.13, 0.29, 0.08, 0.13, 0.06, 0.03)
 
 
 FOLLOWUP_P = 0.20       # chance a later turn is a nudge like "come on" / "?"
@@ -94,6 +94,8 @@ MIN_TYPO_WORD = 6        # keeps "timer"/"time" intact so typos never flip the t
 
 TIME_REQUESTS = persona.REQUESTS["time"] + banter.EXTRA_TIME_REQUESTS
 TIMER_TEMPLATES = persona.REQUESTS["timer"] + banter.EXTRA_TIMER_REQUESTS
+CANCEL_TIMER_ALL_REQUESTS = persona.REQUESTS["cancel_timer_all"] + banter.EXTRA_CANCEL_TIMER_ALL
+CANCEL_TIMER_DUR_TEMPLATES = persona.REQUESTS["cancel_timer_dur"] + banter.EXTRA_CANCEL_TIMER_DUR
 _PROMPT_RE = re.compile(r"<\|u\|>(.*?)<\|a\|>")
 _NON_ALNUM = re.compile(r"[^a-z0-9 ]")
 
@@ -627,56 +629,114 @@ def _half_decimal_duration(rng: random.Random) -> tuple[str, str, int]:
     return f"{m}.5 minutes", f"{m}m30s", m * 60 + 30
 
 
-def _make_timer_turn(rng: random.Random) -> str:
-    template = rng.choice(TIMER_TEMPLATES)
+def _pick_timer_spec(rng: random.Random) -> tuple[str, str, int, bool, bool]:
+    """Return (spoken_dur, canonical_arg, secs, used_unit_typo, is_hyphen)."""
     used_unit_typo = False
     t_roll = rng.random()
     if t_roll < 0.20:
         dur, arg, secs = rng.choice(WORD_TIMERS)
-    elif t_roll < 0.38:
+        return dur, arg, secs, False, False
+    if t_roll < 0.38:
         dur, arg, secs = _compound_duration(rng)
-    elif t_roll < 0.46:
+        return dur, arg, secs, False, False
+    if t_roll < 0.46:
         dur, arg, secs = _half_decimal_duration(rng)
+        return dur, arg, secs, False, False
+    u_roll = rng.random()
+    if u_roll < 0.36:
+        n, base, code, mult = rng.randint(1, TIMER_MAX_SECS), "second", "s", 1
+    elif u_roll < 0.74:
+        n, base, code, mult = rng.randint(1, TIMER_MAX_MINS), "minute", "m", 60
     else:
-        u_roll = rng.random()
-        if u_roll < 0.36:
-            n, base, code, mult = rng.randint(1, TIMER_MAX_SECS), "second", "s", 1
-        elif u_roll < 0.74:
-            n, base, code, mult = rng.randint(1, TIMER_MAX_MINS), "minute", "m", 60
+        if rng.random() < 0.70:
+            n = rng.randint(1, 24)
+        elif rng.random() < 0.50:
+            n = rng.choice(LONG_HOUR_VALUES)
         else:
-            if rng.random() < 0.70:
-                n = rng.randint(1, 24)
-            elif rng.random() < 0.50:
-                n = rng.choice(LONG_HOUR_VALUES)
-            else:
-                n = rng.randint(25, TIMER_MAX_HOURS)
-            base, code, mult = "hour", "h", 3600
-        abbr = rng.random()
-        if abbr < 0.12:
-            dur = f"{n}{code}"
-        elif abbr < 0.12 + UNIT_TYPO_P:
-            dur = f"{n} {rng.choice(TIMER_UNIT_TYPOS[code])}"
-            used_unit_typo = True
-        elif abbr < 0.48:
-            short = {"s": "sec", "m": "min", "h": "hr"}[code]
-            unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
-            dur = f"{n} {unit}"
-        elif abbr < 0.62:
-            dur = f"{n}-{base}"
-            template = rng.choice(("i need a {dur} timer", "set a {dur} timer", "pop a {dur} timer on", "need a {dur} countdown"))
-        else:
-            singular_p = (
-                LONG_HOUR_SINGULAR_P if code == "h" and n > 24 else DEFAULT_HOUR_SINGULAR_P
-            )
-            dur = f"{n} {base}" if (n == 1 or rng.random() < singular_p) else f"{n} {base}s"
-        arg, secs = f"{n}{code}", n * mult
+            n = rng.randint(25, TIMER_MAX_HOURS)
+        base, code, mult = "hour", "h", 3600
+    abbr = rng.random()
+    if abbr < 0.12:
+        dur = f"{n}{code}"
+    elif abbr < 0.12 + UNIT_TYPO_P:
+        dur = f"{n} {rng.choice(TIMER_UNIT_TYPOS[code])}"
+        used_unit_typo = True
+    elif abbr < 0.48:
+        short = {"s": "sec", "m": "min", "h": "hr"}[code]
+        unit = short if (n == 1 or rng.random() < 0.5) else f"{short}s"
+        dur = f"{n} {unit}"
+    elif abbr < 0.62:
+        return f"{n}-{base}", f"{n}{code}", n * mult, False, True
+    else:
+        singular_p = (
+            LONG_HOUR_SINGULAR_P if code == "h" and n > 24 else DEFAULT_HOUR_SINGULAR_P
+        )
+        dur = f"{n} {base}" if (n == 1 or rng.random() < singular_p) else f"{n} {base}s"
+    return dur, f"{n}{code}", n * mult, used_unit_typo, False
+
+
+def _make_timer_turn(rng: random.Random) -> tuple[str, tuple[str, str, int]]:
+    dur, arg, secs, used_unit_typo, is_hyphen = _pick_timer_spec(rng)
+    if is_hyphen:
+        template = rng.choice(("i need a {dur} timer", "set a {dur} timer", "pop a {dur} timer on", "need a {dur} countdown"))
+    else:
+        template = rng.choice(TIMER_TEMPLATES)
     ask = template.format(dur=dur)
     prompt = _noisy(rng, _wrap(rng, ask)) if used_unit_typo else _ask(rng, ask)
     call = Call("timer", arg)
     reply_text = _reply(rng, _result_pool(rng, persona.timer_special(secs), "timer"), r=secs)
     if secs == 1:
         reply_text = reply_text.replace("1 seconds", "1 second")
-    return f"<|u|>{prompt}<|a|>{format_call(call)}<|r|>{secs}<|a|>{reply_text}"
+    turn = f"<|u|>{prompt}<|a|>{format_call(call)}<|r|>{secs}<|a|>{reply_text}"
+    return turn, (dur, arg, secs)
+
+
+def _format_cancel_reply(rng: random.Random, removed: int) -> str:
+    pool = persona.REPLIES["cancel_timer_none"] if removed == 0 else persona.REPLIES["cancel_timer"]
+    text = _reply(rng, pool, r=removed)
+    if removed == 1:
+        text = text.replace("1 timers", "1 timer")
+    return text
+
+
+def _make_cancel_timer_turn(
+    rng: random.Random,
+    active_timers: list[tuple[str, str, int]] | None = None,
+) -> str:
+    """Generate a `cancel_timer` turn (`all` or `<dur>`), updating `active_timers` when provided."""
+    has_active = bool(active_timers)
+    if has_active and active_timers is not None:
+        if rng.random() < 0.45:
+            ask = rng.choice(CANCEL_TIMER_ALL_REQUESTS)
+            prompt = _ask(rng, ask)
+            call = Call("cancel_timer", "all")
+            removed = len(active_timers)
+            active_timers.clear()
+        else:
+            if rng.random() < 0.85:
+                dur, arg, target_secs = rng.choice(active_timers)
+                used_typo = False
+            else:
+                dur, arg, target_secs, used_typo, _ = _pick_timer_spec(rng)
+            ask = rng.choice(CANCEL_TIMER_DUR_TEMPLATES).format(dur=dur)
+            prompt = _noisy(rng, _wrap(rng, ask)) if used_typo else _ask(rng, ask)
+            call = Call("cancel_timer", arg)
+            kept = [t for t in active_timers if t[2] != target_secs]
+            removed = len(active_timers) - len(kept)
+            active_timers[:] = kept
+    elif rng.random() < 0.55:
+        ask = rng.choice(CANCEL_TIMER_ALL_REQUESTS)
+        prompt = _ask(rng, ask)
+        call = Call("cancel_timer", "all")
+        removed = rng.choices((0, 1, 2), (0.45, 0.40, 0.15))[0]
+    else:
+        dur, arg, _, used_typo, _ = _pick_timer_spec(rng)
+        ask = rng.choice(CANCEL_TIMER_DUR_TEMPLATES).format(dur=dur)
+        prompt = _noisy(rng, _wrap(rng, ask)) if used_typo else _ask(rng, ask)
+        call = Call("cancel_timer", arg)
+        removed = rng.choices((0, 1), (0.50, 0.50))[0]
+    reply_text = _format_cancel_reply(rng, removed)
+    return f"<|u|>{prompt}<|a|>{format_call(call)}<|r|>{removed}<|a|>{reply_text}"
 
 
 def _make_compound_turn(rng: random.Random) -> str:
@@ -763,7 +823,8 @@ def _make_hard_negative_turn(rng: random.Random) -> str:
 
 
 def make_turn(rng: random.Random, kind: str | None = None,
-              prev_calc: str | None = None) -> tuple[str, str | None]:
+              prev_calc: str | None = None,
+              active_timers: list[tuple[str, str, int]] | None = None) -> tuple[str, str | None]:
     kind = kind or rng.choices(KINDS, WEIGHTS)[0]
     if kind == "chat":
         if rng.random() < HARD_NEG_CHAT_P:
@@ -787,10 +848,16 @@ def make_turn(rng: random.Random, kind: str | None = None,
         return _make_calc_turn(rng, prev_val=prev_calc)
     if kind == "time":
         ask = rng.choice(TIME_REQUESTS)
-        result = f"{rng.randrange(24):02d}:{rng.randrange(60):02d}"
+        hour, minute = rng.randrange(24), rng.randrange(60)
+        result = format_time_12h(hour, minute)
         return (f"<|u|>{_ask(rng, ask)}<|a|>{format_call(Call('time'))}"
-                f"<|r|>{result}<|a|>{_reply(rng, _result_pool(rng, persona.time_special(int(result[:2])), 'time'), r=result)}"), None
-    return _make_timer_turn(rng), None
+                f"<|r|>{result}<|a|>{_reply(rng, _result_pool(rng, persona.time_special(hour), 'time'), r=result)}"), None
+    if kind == "cancel_timer":
+        return _make_cancel_timer_turn(rng, active_timers=active_timers), None
+    turn, spec = _make_timer_turn(rng)
+    if active_timers is not None:
+        active_timers.append(spec)
+    return turn, None
 
 
 def _make_name_arc(rng: random.Random) -> str:
@@ -801,7 +868,7 @@ def _make_name_arc(rng: random.Random) -> str:
     if rng.random() < 0.70:
         n_mid = 2 if rng.random() < 0.35 else 1
         for _ in range(n_mid):
-            mid, _ = make_turn(rng, kind=rng.choice(("calc", "time", "timer", "chat")))
+            mid, _ = make_turn(rng, kind=rng.choice(("calc", "time", "timer", "cancel_timer", "chat")))
             parts.append(mid)
     t_end = (f"<|u|>{_ask(rng, rng.choice(banter.NAME_ASKS))}"
              f"<|a|>{rng.choice(banter.NAME_RECALLS).format(name=name)}")
@@ -816,13 +883,16 @@ def make_conversation(rng: random.Random, n_turns: int | None = None,
         return _make_name_arc(rng)
     parts: list[str] = []
     prev_calc: str | None = None
+    active_timers: list[tuple[str, str, int]] = []
     for i in range(turns):
         k = first_kind if i == 0 else None
         if i > 0 and prev_calc is not None and rng.random() < 0.45:
             k = "calc"
+        elif i > 0 and active_timers and rng.random() < 0.35:
+            k = "cancel_timer"
         elif i > 0 and rng.random() < FOLLOWUP_P:
             k = "followup"
-        turn, prev_calc = make_turn(rng, kind=k, prev_calc=prev_calc)
+        turn, prev_calc = make_turn(rng, kind=k, prev_calc=prev_calc, active_timers=active_timers)
         parts.append(turn)
     return "".join(parts) + "<|e|>"
 

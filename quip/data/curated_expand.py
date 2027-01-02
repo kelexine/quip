@@ -16,7 +16,7 @@ from pathlib import Path
 
 from quip.data import banter, generate, persona
 from quip.data.clean import format_dialogue
-from quip.tools import Call, execute_call, parse_call, tool_args_grounded
+from quip.tools import Call, execute_call, format_time_12h, parse_call, tool_args_grounded
 
 DEFAULT_TARGET = 4000
 DEFAULT_SEED = 20261229
@@ -170,8 +170,8 @@ def _timer_turn_dict(rng: random.Random, n: int, code: str) -> dict[str, str]:
     return _timer_arg_turn_dict(rng, f"{n}{code}")
 
 
-def _time_turn_dict(rng: random.Random, result: str) -> dict[str, str]:
-    hour = int(result[:2])
+def _time_turn_dict(rng: random.Random, hour: int, minute: int) -> dict[str, str]:
+    result = format_time_12h(hour, minute)
     reply = _tool_reply(rng, "time", special=persona.time_special(hour), r=result)
     return {"call": "time", "result": result, "reply": reply}
 
@@ -232,8 +232,7 @@ def _timer_row(rng: random.Random, n: int, code: str, style: str | None = None,
 
 def _time_row(rng: random.Random) -> list[object]:
     ask = _naturalize(rng, rng.choice(TIME_TEMPLATES))
-    result = f"{rng.randrange(24):02d}:{rng.randrange(60):02d}"
-    return [ask, _time_turn_dict(rng, result)]
+    return [ask, _time_turn_dict(rng, rng.randrange(24), rng.randrange(60))]
 
 
 def _random_tool_exchange(rng: random.Random) -> tuple[str, dict[str, str]]:
@@ -250,8 +249,7 @@ def _random_tool_exchange(rng: random.Random) -> tuple[str, dict[str, str]]:
         dur = _timer_duration(rng, n, code)
         return _timer_prompt(rng, dur), _timer_turn_dict(rng, n, code)
     ask = _naturalize(rng, rng.choice(TIME_TEMPLATES))
-    result = f"{rng.randrange(24):02d}:{rng.randrange(60):02d}"
-    return ask, _time_turn_dict(rng, result)
+    return ask, _time_turn_dict(rng, rng.randrange(24), rng.randrange(60))
 
 
 def _make_chat_single(rng: random.Random) -> list[object]:
@@ -736,6 +734,11 @@ def _validate_row(turns: list[object]) -> str:
             raise ValueError(f"ungrounded tool call: user={user_msg!r} turn={turn!r}")
         if call.name in ("calc", "timer") and execute_call(call) != turn["result"]:
             raise ValueError(f"tool result mismatch: {turn!r}")
+        if call.name == "cancel_timer":
+            if execute_call(call) == "error":
+                raise ValueError(f"invalid cancel_timer arg: {turn!r}")
+            if not (turn["result"].isdigit() or turn["result"] == "error"):
+                raise ValueError(f"invalid cancel_timer result: {turn!r}")
         if SPELLED_NUM_RE.search(turn["reply"]):
             raise ValueError(f"spelled number in tool reply: {turn!r}")
         prev_calc = turn["result"] if (call.name == "calc" and turn["result"] != "error") else None

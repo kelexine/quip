@@ -130,7 +130,7 @@ def test_bundled_curated_dataset():
     )
     stale_reply = re.compile(
         r"\b(?:integer math only|decimals break|basic integer arithmetic only|bounded int64"
-        r"|580[- ]kilobyte|1 seconds)\b",
+        r"|580[- ]kilobyte|1 seconds|1 timers)\b",
         re.IGNORECASE,
     )
     absurd_prompt = re.compile(
@@ -156,6 +156,9 @@ def test_bundled_curated_dataset():
     }
     compound_timers: set[str] = set()
     has_half_decimal_timer = False
+    has_cancel_timer_all = False
+    has_cancel_timer_dur = False
+    has_time_12h = False
     has_negated_timer_chat = False
     has_incomplete_math_chat = False
     stress_numeric_chat: set[str] = set()
@@ -191,6 +194,20 @@ def test_bundled_curated_dataset():
                         assert t["result"] in t["reply"] or not spelled_num.search(t["reply"]), (
                             f"spelled number replacing digit result in tool reply: {t}"
                         )
+                elif call.name == "time":
+                    assert re.fullmatch(r"(?:1[0-2]|[1-9]):[0-5]\d [AP]M", t["result"]), (
+                        f"expected 12h time result in curated data: {t}"
+                    )
+                    assert t["result"] in t["reply"], f"time result missing in reply: {t}"
+                    has_time_12h = True
+                elif call.name == "cancel_timer":
+                    assert execute_call(call) != "error" and t["result"].isdigit(), (
+                        f"invalid curated cancel_timer row: {t}"
+                    )
+                    if call.arg in ("", "all"):
+                        has_cancel_timer_all = True
+                    else:
+                        has_cancel_timer_dur = True
                 if call.name == "calc":
                     ul = user.lower()
                     if any(p in ul for p in ("then multiply by", "then times", "then divide by",
@@ -235,8 +252,7 @@ def test_bundled_curated_dataset():
             else:
                 ul = user.lower()
                 if any(p in ul for p in ("don't set a timer", "do not start a", "do not set any timer",
-                                         "cancel the timer", "never mind the timer", "no timer for",
-                                         "stop the timer")):
+                                         "no timer for", "hold off on a")):
                     has_negated_timer_chat = True
                 normalized = user.strip(" .?!").lower()
                 if (normalized in incomplete_asks
@@ -260,6 +276,8 @@ def test_bundled_curated_dataset():
     assert all(calc_coverage.values()), f"missing curated calc coverage: {calc_coverage}"
     assert compound_timers == {"h+m", "m+s", "h+s"}, f"missing compound timers: {compound_timers}"
     assert has_half_decimal_timer, "expected half-decimal timer prompts in curated data"
+    assert has_time_12h, "expected 12-hour time rows in curated data"
+    assert has_cancel_timer_all and has_cancel_timer_dur, "expected cancel_timer all and dur rows in curated data"
     assert has_negated_timer_chat, "expected negated-timer hard negatives in curated data"
     assert has_incomplete_math_chat, "expected incomplete-math hard negatives in curated data"
     assert stress_numeric_chat == {"cats_dogs", "pin", "call_me", "scored", "days_exam"}, (

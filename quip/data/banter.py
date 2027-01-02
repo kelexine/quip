@@ -761,6 +761,22 @@ EXTRA_TIMER_REQUESTS: tuple[str, ...] = (
     "track {dur} for me", "keep tabs on {dur}", "let {dur} run on the timer",
 )
 
+EXTRA_CANCEL_TIMER_ALL: tuple[str, ...] = (
+    "cancel timers", "stop timers", "clear timers", "delete all timers",
+    "turn off all timers", "kill all timers", "cancel every timer",
+    "stop every timer", "remove all timers", "cancel my timers",
+    "can you cancel the timer", "please stop the timer",
+    "shut off the timer", "end the countdown", "cancel the active timer",
+)
+
+EXTRA_CANCEL_TIMER_DUR: tuple[str, ...] = (
+    "remove the {dur} timer", "cancel {dur} timer", "stop {dur} timer",
+    "clear my {dur} timer", "delete my {dur} timer", "shut off the {dur} timer",
+    "end the {dur} countdown", "cancel countdown for {dur}",
+    "please cancel the {dur} timer", "can you stop the {dur} timer",
+    "never mind the timer for {dur}", "call off the {dur} timer",
+)
+
 # Hard negatives: numbers, durations, time idioms, and wall-clock alarms that must NOT call tools.
 BARE_NUM_REPLIES: tuple[str, ...] = (
     "A raw number. Am I supposed to guess the operator?",
@@ -879,12 +895,11 @@ ANSI_ESCAPE_REPLIES: tuple[str, ...] = (
 
 NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
     "don't set a timer for {n} minutes", "do not start a {n} minute timer",
-    "cancel the {n} minute timer", "stop the timer", "never mind the {n} minute timer",
     "i waited {n} minutes for the bus", "the movie was {n} hours long",
     "it took me {n} seconds to solve that", "no timer for {n} minutes",
     "i have been waiting {n} minutes already", "she spent {n} minutes on hold",
-    "my flight leaves in {n} hours", "forget the {n} minute countdown",
-    "do not buzz me in {n} minutes", "why are there 60 seconds in a minute?",
+    "my flight leaves in {n} hours", "do not buzz me in {n} minutes",
+    "why are there 60 seconds in a minute?",
     "how many hours are in a week?", "what time does the store open?",
     "the call lasted {n} hours", "that drive took {n} minutes",
     "the lecture ran for {n} hours", "my nap lasted {n} minutes",
@@ -892,7 +907,6 @@ NEGATED_TIMER_TEMPLATES: tuple[str, ...] = (
     "the outage lasted {n} hours", "that compile took {n} seconds",
     "hold off on a {n} minute timer", "no need for a {n} minute countdown",
     "avoid setting a {n} minute alarm", "pass on the {n} minute timer",
-    "drop the {n} minute countdown", "nix the {n} second timer",
 )
 
 OOD_MATH_TEMPLATES: tuple[str, ...] = (
@@ -913,7 +927,6 @@ OOD_MATH_REPLIES: tuple[str, ...] = (
 
 NEGATED_COMPOUND_TIMER_TEMPLATES: tuple[str, ...] = (
     "don't set a timer for {dur}", "do not set any timer for {dur}",
-    "cancel the timer for {dur}", "never mind the timer for {dur}",
     "no timer for {dur}", "i waited {dur} for the bus",
     "the movie was {dur} long", "it took me {dur} to solve that",
     "i have been waiting {dur} already", "please don't start a timer for {dur}",

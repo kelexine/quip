@@ -24,6 +24,14 @@ def test_dataset_end_to_end(tmp_path):
     assert any(re.fullmatch(r"\d+[smh]\d+[smh]", arg) for arg, _ in timers), "expected compound timers"
     for arg, secs in timers:
         assert execute_call(Call("timer", arg)) == secs
+    times = re.findall(r"<\|t\|>time<\|r\|>([^<]+)<\|a\|>", joined)
+    assert times and all(re.fullmatch(r"(?:1[0-2]|[1-9]):[0-5]\d [AP]M", t) for t in times), (
+        f"expected 12-hour AM/PM time results, sample: {times[:5]}"
+    )
+    cancels = re.findall(r"<\|t\|>cancel_timer (\S+)<\|r\|>(\d+)<\|a\|>", joined)
+    assert cancels and any(arg == "all" for arg, _ in cancels) and any(arg != "all" for arg, _ in cancels)
+    for arg, cnt in cancels:
+        assert execute_call(Call("cancel_timer", arg)) != "error" and cnt.isdigit()
     # Verify prefix-verb subtraction preserves exact a - b operand order ("subtract B from A" -> A-B)
     sub_matches = re.findall(r"subtract (-?\d+) from (-?\d+)<\|a\|><\|t\|>calc (\S+)<\|r\|>", joined)
     assert sub_matches, "expected prefix-verb subtraction examples"
@@ -204,8 +212,8 @@ def test_decimal_compact_hard_negatives_and_reply_placeholders():
         r"<\|u\|>[^<]*(?:hold off on|avoid setting|no need for)[^<]*<\|a\|>(?!<\|t\|>)",
         joined, re.I,
     ), "expected expanded timer-negation abstention"
-    assert not re.search(r"\b(?:580[- ]kilobyte|1 seconds)\b", joined, re.I), (
-        "stale 580-kilobyte or '1 seconds' grammar leaked into synthetic data"
+    assert not re.search(r"\b(?:580[- ]kilobyte|1 seconds|1 timers)\b", joined, re.I), (
+        "stale 580-kilobyte or '1 seconds'/'1 timers' grammar leaked into synthetic data"
     )
     assert not re.search(
         r"\b(?:who won (?:the )?(?:periodic table|dinosaurs|philosophy|calculus)"
